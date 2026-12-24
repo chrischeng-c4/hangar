@@ -333,7 +333,7 @@ impl Guard {
     }
 
     /// One that follows conversations only, and asks about no process: it
-    /// answers [`Self::takes_up`].
+    /// answers [`Self::went_on`].
     pub(crate) fn transcripts_of(places: &Places, profile: &str) -> Self {
         Self::empty(
             Self::configs(places, profile),
@@ -607,15 +607,6 @@ impl Guard {
     /// itself when that cannot be told.
     pub(crate) fn went_on(&mut self, id: &str) -> Vec<String> {
         self.chain(id, false).unwrap_or_else(|| vec![id.to_owned()])
-    }
-
-    /// Whether a tab that shows `seen`, in a process that was told to open
-    /// `resumed`, took up the conversation `id`.
-    pub(crate) fn takes_up(&mut self, id: &str, seen: &str, resumed: Option<&str>) -> bool {
-        let chain = self.went_on(id);
-        chain
-            .iter()
-            .any(|member| member == seen || resumed.is_some_and(|from| names(from, member)))
     }
 
     /// Copies into `config` what another folder has more of (4.9).

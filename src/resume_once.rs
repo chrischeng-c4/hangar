@@ -11,6 +11,7 @@ use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
 use crate::held_text::{NO_PROMPT, TAKEN};
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Free, Guard, Places, Why, WATCH};
+use crate::resume_look::Held;
 use crate::resume_notice::State;
 use crate::sessions::Sessions;
 use crate::terminal::Prompt;
@@ -498,8 +499,36 @@ impl Rusterm {
     }
 
     /// Types what was found free, into a tab that the user has not used since.
-    /// The others keep their id.
+    /// The others keep their id. While the ids of a tab wait for the disk, what
+    /// was found waits too: it is about those ids.
     pub(crate) fn resume_confirmed(&mut self, found: Vec<(Pending, Found)>, sessions: &Sessions) {
+        let mut now = Vec::new();
+        for found in found {
+            let tab_id = found.0.tab_id.clone();
+            match self.hold(&tab_id, Held::Found(Box::new(found))) {
+                Some(Held::Found(found)) => now.push(*found),
+                _ => self.start_was_checked(&tab_id),
+            }
+        }
+        self.resume_is_confirmed(now, sessions);
+    }
+
+    /// A Claude was seen in the tab, so its screen is shown when it is there.
+    fn start_was_checked(&mut self, tab_id: &str) {
+        let all = self.profiles.iter_mut().flat_map(|p| &mut p.workspaces);
+        let mut all = all.flat_map(|w| &mut w.sessions);
+        let tab = all.find(|tab| tab.tab_id == tab_id);
+        if let Some(start) = tab.and_then(|tab| tab.starting.as_mut()) {
+            start.checked = true;
+        }
+    }
+
+    /// The same, for tabs whose ids are decided.
+    pub(crate) fn resume_is_confirmed(
+        &mut self,
+        found: Vec<(Pending, Found)>,
+        sessions: &Sessions,
+    ) {
         let mut sent = Vec::new();
         for (wait, found) in found {
             if let Found::Sent {
@@ -511,7 +540,7 @@ impl Rusterm {
             let elsewhere = |end: &str| {
                 self.profiles.iter().flat_map(|p| &p.workspaces).any(|w| {
                     w.sessions.iter().any(|tab| {
-                        tab.tab_id != wait.tab_id && tab.claude_session_id.as_deref() == Some(end)
+                        tab.tab_id != wait.tab_id && crate::resume_look::has_by_now(tab, end)
                     })
                 })
             };
@@ -673,7 +702,7 @@ impl Rusterm {
             .iter()
             .flat_map(|profile| &profile.workspaces)
             .flat_map(|workspace| &workspace.sessions)
-            .any(|tab| tab.claude_session_id.as_deref() == Some(id))
+            .any(|tab| crate::resume_look::has_by_now(tab, id))
     }
 }
 

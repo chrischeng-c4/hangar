@@ -163,6 +163,18 @@ Kept input is not saved. Whenever it is dropped, one line goes to the log with t
 | The window is quit or restarted | The quit question counts the tab. The kept input is dropped. The saved tab is started again by the next window, or it finds the shell that `rustermd` started for it by the tab id |
 | A `tab send` or `msg send` by tab id names it | A plain shell tab makes the command wait for the shell, as for part B1. A resuming tab holds the text, as for #217. A command that names it by its name or number is refused with `has not started`, because it has no shell yet |
 
+## The conversation of a tab (#298)
+
+A tab can wait for a conversation ([rename.md](rename.md), 4.6). When a Claude shows another one in it, only the transcripts say whether the one that the tab waits for went on there. The window read them itself, so a slow disk stopped it, at each wake for as long as the profile was not signed in. Now a thread reads them (`conversations`, `src/resume_look.rs`):
+
+- **One question for each new conversation in a tab**, and not one for each wake. It names the conversations that the tab holds and asks where each of them went on. There is no question when none is needed: the tab waits for nothing, or the conversation is its own. A tab that has none of its own needs none either when the conversation is the one it waits for, or the process was told to resume that one.
+- **The tab keeps its ids until the answer is there.** Then they, the name and the notice change in one step, by the same rules as before. The state, the title and the progress of the tab do not wait. The thread that draws reads no transcript.
+- **What happens meanwhile waits in a queue of the tab, in the order in which it was seen**: another conversation, the end of the Claude or of the shell, a sign-in that was found, and the answer of a resume. The first one is decided first, also when a later answer comes earlier. So a tab ends up with the same ids as with a quick disk.
+- **The queue has a limit.** It holds at most 32 changes, and each waits at most 60 s (the window looks at that every 2 s). Then the first one is decided without the disk, and the log says so. A look that fails, or whose thread ends, counts as "it went on nowhere". This can keep a conversation that is no longer needed, and in one case it forgets one; [restart-window.md](restart-window.md#when-the-disk-does-not-answer-before-a-stop-298) names it.
+- **A tab that is closed** takes its queue along. The answer is applied in the list of closed tabs, and also after ⌘⇧T brought the tab back with its shell. A tab that gets a *new* shell has to know at once what to resume, so it is decided without the disk then.
+- **Another tab** gives up a conversation only when this one has it, so not before the answer. A tab whose own changes wait gives up nothing.
+- **A quit or a restart that leaves the tabs running** saves the ids as they are, and the next window sees the conversation again. It waits for the disk in the same second in which `rustermd` gets the last words, not one second more. How "Stop all" waits is in [restart-window.md](restart-window.md#when-the-disk-does-not-answer-before-a-stop-298).
+
 ## Control commands (part 3)
 
 A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status` and the like) answer from the mirror at once, with no request. `workspace list` and the other commands that answer with a workspace need a worker for one thing, the kind of its folder.
@@ -258,6 +270,7 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | the shell, the plugin, the context record and the Claude settings for a new shell, which are files | each `spawn_session` above | the worker that asks for the shell | #298 |
 | the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | the checkout of a folder for the [pull request line](pull-request-lookup.md#the-window-does-not-read-the-checkout-itself-298), which only reads files | a switch to a tab of an agent while the Inspector is open, an answer that came in or expired | a thread, only the newest folder | #298 |
+| the transcripts of the conversations of a tab, to see [where they went on](#the-conversation-of-a-tab-298) | a tab that waits for a conversation shows another one | a thread, once for each new conversation | #298 |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
@@ -335,7 +348,7 @@ Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach th
 
 ## Shutdown of the window
 
-Closing the window does not stop `rustermd`. The input in the queues, the last layout and the end of tabs that were just closed are still sent, for at most one second in all. After that the window ends and the rest is lost; the last keys before a quit then get lost only when `rustermd` is late by more than that. The readers hold nothing that has to be saved.
+Closing the window does not stop `rustermd`. The input in the queues, the last layout and the end of tabs that were just closed are still sent, for at most one second in all. After that the window ends and the rest is lost; the last keys before a quit then get lost only when `rustermd` is late by more than that. The readers hold nothing that has to be saved. In the same second the window takes the answers about [the conversations of its tabs](#the-conversation-of-a-tab-298).
 
 ## Tests
 
@@ -353,6 +366,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The resume guard does not type when a key came first, from this window or from another client.
 - A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
 - Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
+- A disk that is late for the conversation of a tab: the window reads nothing itself, each new conversation is asked about once, and many changes with answers in any order give the same ids as a quick disk. Also a tab that is closed and reopened, a stop and a quit meanwhile (`src/resume_look_tests.rs`, `tests/resume_look.rs`).
 - Commands that start a shell, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). The tab picker: `tests/quick_tabs.rs`. A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
 - The telemetry switches, removing a profile, and the two looks at the disk (`tests/small_waits.rs`).
 - New tabs by mouse or key with a `rustermd` that takes 2 s: each action is answered in less than 100 ms, the window thread makes no request, and what is typed right after it arrives in the new tab in order; and each row of the table above (`tests/new_tabs.rs`).

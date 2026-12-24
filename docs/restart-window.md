@@ -204,6 +204,25 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 - **Only this app.** The restart and the update check accept only `<bundle>.app/Contents/MacOS/<exe>`, whose `CFBundleIdentifier` is the one of the channel.
 - **Written before rustermd stops.** After the look and before ⌘Q stop-all or the update stop-all, the writer of the window writes the newest tabs (file synced, then renamed) off the window thread, waits at most 5 s, and writes again if tabs or ids changed meanwhile. A failed or late write, or a writer that has ended, stops nothing: the dialog says why. The next press tries again and then stops. On the upgrade screen a look that cannot use the saved file is said the same way.
 
+### When the disk does not answer before a stop (#298)
+
+Where a conversation went on is read from the transcripts on a thread ([window-and-rustermd.md](window-and-rustermd.md#the-conversation-of-a-tab-298)). Before "Stop all" and the update, the look waits for these answers too, within the same 5 s. Without them it ends like any look that ran out of time: *Rusterm could not check the Claude conversations. Some may not be resumed automatically.* Nothing stops until the user presses again.
+
+If the user goes on, the shells end, and no later window can see again what ran in them. So the file gets the conversation that was **seen last** as the one of the tab, and the one that the tab **waited for** goes on waiting (decided on 2026-12-25). An answer that comes before the file is written, or while it is written, still counts. When the stop is called off or fails, the tab keeps its ids and goes on waiting for the answer.
+
+The tab waits for X, and Y is seen in it:
+
+| The tab's own | With the answer | Without it |
+|---|---|---|
+| none | Y; X waits only if it did not go on in Y | Y, and X waits: nothing is lost |
+| A, and Y *is* X | X; A waits only if it did not go on in X | X, and A waits: nothing is lost |
+| A, and X did not go on in Y | Y, and X waits | the same |
+| A, and X went on in Y | Y, and A waits | Y, and X waits: **the tab forgets A** |
+
+The last row is the one case that is worse. The file has room for two conversations, and nothing says without the disk which one can go. A is still in the list of conversations of its folder. The same choice is made for a change that has waited 60 s, for the first of more than 32 changes, and for a closed tab that comes back with a new shell before the answer. It is one function for all of them, and for the decision with the answer (`decide` in `src/resume_look.rs`): a transcript that is not known counts as "it went on nowhere".
+
+A quit or a restart that leaves the tabs running is different: the file keeps the ids that the tab had (A, and X), because the next window sees Y again and asks then. A limit: when the disk is late by more than that one second, and Y or `rustermd` ends or the Mac restarts before the next window, that window cannot see Y. Then Y is in no tab, and when the shell still runs, A goes as after any Claude that ended.
+
 New sentences, approved by the user on 2026-12-20, as was stopping on the second press when the write still fails:
 
 - 「分頁資料沒有存到（<原因>）。停止後，分頁和 Claude 對話可能無法接回。」
@@ -216,7 +235,7 @@ New sentences, approved by the user on 2026-12-20, as was stopping on the second
 
 A tab is *resuming* from the moment `--resume` is asked for its conversation until a Claude is seen in it (by a look or by its own status report) or its shell ends. A resuming tab keeps its id and name, also when the command is missing or fails and when its shell could not start. The state is saved (`resume_pending`), so a window that is closed or restarted meanwhile does not take the absence of Claude for an end of the conversation.
 
-What else removes an id or a name: the shell of the tab ends (not by a stop); a look or a wake finds a plain shell, not resuming, without a status report; another tab is seen to run the same conversation (a tab that has no shell keeps its name then, and waits for the conversation; a tab that waits goes on waiting); the upgrade screen, for the same reason; closing the tab (reopening brings it back); an id that is not well formed, on load.
+What else removes an id or a name: the shell of the tab ends (not by a stop); a look or a wake finds a plain shell, not resuming, without a status report (after what was seen before it is [decided](window-and-rustermd.md#the-conversation-of-a-tab-298)); another tab is seen to run the same conversation (a tab that has no shell keeps its name then, and waits for the conversation; a tab that waits goes on waiting); the upgrade screen, for the same reason; closing the tab (reopening brings it back); an id that is not well formed, on load.
 
 The update check runs the installed program only after no staging file is left and the signature holds, and it keeps the answer while `Info.plist` and the executable stay as they are.
 

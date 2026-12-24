@@ -106,7 +106,7 @@ fn binding(profile: &str) -> Binding {
 
 /// What happens in the shell of a tab.
 #[derive(Clone, Debug)]
-enum Event {
+enum Happens {
     Claude(&'static str, Option<&'static str>),
     /// Plain output, and no Claude.
     Shell,
@@ -118,9 +118,9 @@ enum Event {
     SignedIn,
 }
 
-use Event::{Claude, Exit, Kept, Reports, Shell, SignedIn};
+use Happens::{Claude, Exit, Kept, Reports, Shell, SignedIn};
 
-fn happens(shown: &mut Rusterm, event: &Event) {
+fn happens(shown: &mut Rusterm, event: &Happens) {
     let see = |shown: &mut Rusterm, exit, report: Option<&ProgramStatus>, claude, keep| {
         let claude: Option<ClaudeSessionInfo> = claude;
         // As a wake does it.
@@ -294,7 +294,7 @@ impl Numbers {
     }
 }
 
-fn any_event(numbers: &mut Numbers) -> Event {
+fn any_event(numbers: &mut Numbers) -> Happens {
     const IDS: [&str; 6] = ["own", "x", "y", "z", "new", "other"];
     match numbers.below(12) {
         0 => Shell,
@@ -336,7 +336,7 @@ fn many_quick_changes_come_out_as_with_a_quick_disk() {
     let mut late = 0;
     for seed in 1..400 {
         let mut numbers = Numbers(seed * 7919);
-        let events: Vec<Event> = (0..12).map(|_| any_event(&mut numbers)).collect();
+        let events: Vec<Happens> = (0..12).map(|_| any_event(&mut numbers)).collect();
         let (mut quick, mut slow) = (any_window(seed), any_window(seed));
         let disk = Disk::under(&mut slow);
         for (n, event) in events.iter().enumerate() {
@@ -580,7 +580,8 @@ fn a_stop_without_an_answer_can_forget_the_first_of_three() {
 
 // ----- other ways to the ids of a tab ---------------------------------------------
 
-/// The Claude that the shell `live` of the window shows.
+/// The Claude that the shell `live` of the window shows. The shell is real, and
+/// what watches it finds none: so it is said again right before it counts.
 fn runs(sessions: &Sessions, live: SessionId, claude: Option<ClaudeSessionInfo>) {
     let live = sessions.live(live).unwrap();
     *live.claude_slot().lock().unwrap() = claude;
@@ -629,6 +630,7 @@ fn a_tab_that_is_closed_meanwhile_keeps_its_ids_and_comes_back_with_them() {
         runs(&sessions, live, Some(info("y", None)));
         see(state, &sessions, live);
         let before = reads();
+        runs(&sessions, live, Some(info("y", None)));
         close_first(state, &sessions);
         let entry = |h: &Rusterm| ids(&h.closed_tabs[0].session);
         assert_eq!(state.0.with(entry), both(Some("own"), Some("x")));
@@ -636,11 +638,12 @@ fn a_tab_that_is_closed_meanwhile_keeps_its_ids_and_comes_back_with_them() {
             state.1.update(|h| disk.catch_up(h));
             assert_eq!(state.0.with(entry), both(Some("y"), Some("own")));
         }
+        runs(&sessions, live, Some(info("y", None)));
         let back = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
         assert!(back.revived_live);
         state.1.update(|h| disk.catch_up(h));
         assert_eq!(reads(), before, "the window has read the disk");
-        let back = state.0.with(|h| ids(first(h)));
+        let back = state.0.with(|h| ids(&h.workspaces[0].sessions[back.index]));
         assert_eq!(back, both(Some("y"), Some("own")), "{closed}");
     }
 }
@@ -725,6 +728,72 @@ fn the_answer_of_a_resume_waits_for_the_ids() {
     assert_eq!(now, (both(Some("new"), Some("x")), 0));
 }
 
+/// The tab was in no list when that answer went on, as while it is reopened.
+/// It does not stop what happens in the tab after that.
+#[test]
+fn an_answer_of_a_resume_that_is_gone_stops_nothing() {
+    let home = Home::new();
+    chains(&home);
+    let tabs = vec![tab(Some("own"), Some("x")), tab(None, None)];
+    let (_harness, state, sessions, live, disk) = live_window(tabs);
+    runs(&sessions, live, Some(info("y", None)));
+    see(state, &sessions, live);
+    let id = state.0.with(tab_id);
+    let told = Held::Found(Box::new((
+        Pending {
+            tab_id: id.clone(),
+            live,
+            binding: binding(DEFAULT),
+            places: home.places(),
+            input_seq: 0,
+            seen: None,
+            look: crate::resume_once::Look::First {
+                tab: Box::new(tab(None, Some("x"))),
+                held: std::collections::HashSet::new(),
+                gone: None,
+                left: None,
+            },
+        },
+        Found::InUse,
+    )));
+    state.1.update(|h| {
+        assert!(h.hold(&id, told).is_none());
+        let mut tab = h.workspaces[0].sessions.remove(0);
+        h.go_on_after_looks(&sessions);
+        h.ask_afresh(&mut tab);
+        h.workspaces[0].sessions.insert(0, tab);
+        disk.catch_up(h);
+        assert_eq!(h.waiting_changes(&id), 0);
+        assert_eq!(ids(first(h)), both(Some("y"), Some("own")));
+    });
+}
+
+/// The open tab has own only until the disk answers, so the closed one does
+/// not give it up.
+#[test]
+fn a_closed_tab_keeps_what_another_one_is_about_to_leave() {
+    let home = Home::new();
+    chains(&home);
+    let tabs = vec![tab(Some("own"), Some("x"))];
+    let (_harness, state, sessions, live, disk) = live_window(tabs);
+    runs(&sessions, live, Some(info("new", None)));
+    see(state, &sessions, live);
+    state.1.update(|h| {
+        h.closed_tabs.push(ClosedTab {
+            workspace_name: "home".to_owned(),
+            workspace_folder: None,
+            tab_index: 1,
+            session: tab(Some("own"), None),
+            closed_at: Instant::now(),
+        });
+    });
+    let back = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    state.1.update(|h| disk.catch_up(h));
+    let of = |at: usize| state.0.with(|h| ids(&h.workspaces[0].sessions[at]));
+    assert_eq!(of(back.index), both(Some("own"), None));
+    assert_eq!(of(1 - back.index), both(Some("new"), Some("x")));
+}
+
 /// Another tab keeps its id until this one has it.
 #[test]
 fn no_tab_loses_a_conversation_before_the_other_one_has_it() {
@@ -737,9 +806,11 @@ fn no_tab_loses_a_conversation_before_the_other_one_has_it() {
     runs(&sessions, live, Some(info("new", None)));
     see(state, &sessions, live);
     let second = |h: &Rusterm| ids(&h.workspaces[0].sessions[1]);
+    runs(&sessions, live, Some(info("new", None)));
     crate::stop_check::settle(state, &sessions, live);
     assert_eq!(state.0.with(second), both(Some("new"), None));
     disk.answer(0);
+    runs(&sessions, live, Some(info("new", None)));
     looked(state, &sessions);
     assert_eq!(
         state.0.with(|h| ids(first(h))),
@@ -809,6 +880,7 @@ fn stop_all_says_so_when_the_disk_does_not_answer() {
         ScanOutcome::TimedOut,
     );
     assert_eq!(state.0.with(ask).check, Check::Failed);
+    assert!(state.0.with(|h| h.looks.stop.is_none()));
     assert!(!state.0.with(|h| h.quit_confirmed));
     assert_eq!(state.0.with(saved_ids), both(Some("own"), Some("x")));
     // The second press looks again, and says the same.

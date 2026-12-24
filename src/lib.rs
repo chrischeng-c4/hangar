@@ -536,13 +536,29 @@ struct SessionUpdate {
     subtasks: usize,
     claude_session_id: Option<String>,
     session_name: Option<String>,
-    resume_pending: bool,
     restored_status_pending: bool,
     reported: bool,
 }
 
 /// Takes what `next` says of the report, before the status of `session`
 /// changes: the time starts again only when the state is another one.
+impl SessionUpdate {
+    /// Shows all of it but the conversation.
+    fn show_in(self, session: &mut Session, now: Instant) {
+        restart_status_clock(session, &self, now);
+        session.exit = self.exit;
+        session.program = self.program;
+        session.status = self.status;
+        session.block_kind = self.block_kind;
+        session.task_title = self.task_title;
+        session.task_message = self.task_message;
+        session.task_summary = self.task_summary;
+        session.progress = self.progress;
+        session.subtasks = self.subtasks;
+        session.restored_status_pending = self.restored_status_pending;
+    }
+}
+
 fn restart_status_clock(session: &mut Session, next: &SessionUpdate, now: Instant) {
     if !next.reported {
         session.status_since = None;
@@ -552,6 +568,42 @@ fn restart_status_clock(session: &mut Session, next: &SessionUpdate, now: Instan
     session.reported = next.reported;
 }
 
+/// The conversation that a tab holds after a look at it, before the one that
+/// it waits for is looked at.
+pub(crate) struct HeldClaude {
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) resume_pending: bool,
+}
+
+/// `reports` says whether the program that reports is Claude Code.
+pub(crate) fn resolved_claude(
+    session: &Session,
+    ended: bool,
+    reports: Option<bool>,
+    detected: Option<&ClaudeSessionInfo>,
+) -> HeldClaude {
+    if let Some(info) = detected {
+        let own = session.claude_session_id.as_deref() == Some(info.id.as_str());
+        let kept = session.session_name.as_ref().filter(|_| own);
+        return HeldClaude {
+            id: Some(info.id.clone()),
+            name: info.name.as_ref().or(kept).cloned(),
+            resume_pending: false,
+        };
+    }
+    let resume_pending = session.resume_pending && !ended && reports != Some(true);
+    let stays = !ended && (resume_pending || reports.is_some());
+    let had_one = session.claude_session_id.is_some();
+    HeldClaude {
+        id: session.claude_session_id.clone().filter(|_| stays),
+        // Only a conversation that the tab held can have ended: a look also
+        // tells a tab that never had one that no Claude runs there.
+        name: (session.session_name.clone()).filter(|_| stays || !ended && !had_one),
+        resume_pending,
+    }
+}
+
 fn resolved_session_update(
     session: &Session,
     exit: Option<ExitStatus>,
@@ -559,12 +611,11 @@ fn resolved_session_update(
     detected_claude: Option<&ClaudeSessionInfo>,
 ) -> SessionUpdate {
     let detected_claude_id = detected_claude.map(|info| info.id.as_str());
-    let report_is_claude = report.and_then(|r| r.app.as_deref()) == Some("claude-code");
-    let resume_pending = if detected_claude_id.is_some() || report_is_claude || exit.is_some() {
-        false
-    } else {
-        session.resume_pending
-    };
+    let reports_claude = report.map(|r| r.app.as_deref() == Some("claude-code"));
+    let resume_pending = session.resume_pending
+        && detected_claude_id.is_none()
+        && reports_claude != Some(true)
+        && exit.is_none();
     let claude_exited = session.claude_session_id.is_some()
         && !resume_pending
         && detected_claude_id.is_none()
@@ -614,46 +665,7 @@ fn resolved_session_update(
             )
         };
 
-    let claude_session_id = match detected_claude_id {
-        Some(id) => Some(id.to_owned()),
-        None => {
-            if exit.is_some() {
-                None
-            } else if resume_pending {
-                session.claude_session_id.clone()
-            } else if program == Program::Shell && report.is_none() {
-                None
-            } else {
-                session.claude_session_id.clone()
-            }
-        }
-    };
-
-    let session_name = match detected_claude {
-        Some(info) => match &info.name {
-            Some(name) => Some(name.clone()),
-            None if session.claude_session_id.as_deref() == Some(info.id.as_str()) => {
-                session.session_name.clone()
-            }
-            None => None,
-        },
-        None => {
-            if exit.is_some() {
-                None
-            } else if resume_pending {
-                session.session_name.clone()
-            // Only a conversation that the tab held can have ended: a look
-            // also tells a tab that never had one that no Claude runs there.
-            } else if program == Program::Shell
-                && report.is_none()
-                && session.claude_session_id.is_some()
-            {
-                None
-            } else {
-                session.session_name.clone()
-            }
-        }
-    };
+    let claude = resolved_claude(session, exit.is_some(), reports_claude, detected_claude);
 
     SessionUpdate {
         exit,
@@ -665,9 +677,8 @@ fn resolved_session_update(
         task_summary,
         progress,
         subtasks,
-        claude_session_id,
-        session_name,
-        resume_pending,
+        claude_session_id: claude.id,
+        session_name: claude.name,
         restored_status_pending: preserve_restored_status,
         reported: report.is_some(),
     }
@@ -724,6 +735,8 @@ pub struct Session {
     /// What the Claude in the tab was told to resume, once that was counted:
     /// after a `/resume` or `/clear` it says nothing any more. For this run.
     counted_resume: Option<String>,
+    /// What was seen in the tab and waits for its transcripts. For this run.
+    changes: resume_look::Changes,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
     /// The last session name the tab had, for Start Claude.
@@ -780,6 +793,7 @@ impl Session {
             waiting_claude_session_id: None,
             taken_up_early: None,
             counted_resume: None,
+            changes: Default::default(),
             session_name: None,
             former_name: None,
             tty_parent: None,
@@ -2226,14 +2240,14 @@ impl Rusterm {
         let font_size =
             ((self.font_size - FONT_SIZE_DEFAULT).abs() > f32::EPSILON).then_some(self.font_size);
         Saved {
-            active: Self::save_desk(self, &self.reopening),
+            active: self.save_desk(self),
             profile_index: self.profile_index,
             inactive: self
                 .profiles
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != self.profile_index)
-                .map(|(_, p)| Self::save_desk(p, &self.reopening))
+                .map(|(_, p)| self.save_desk(p))
                 .collect(),
             features: self.features,
             font_size,
@@ -2241,8 +2255,8 @@ impl Rusterm {
             plain_terminal: self.plain_terminal,
         }
     }
-    fn save_desk(desk: &ProfileState, reopening: &[Reopened]) -> SavedDesk {
-        let tab = |session: &Session| SavedTab {
+    fn save_desk(&self, desk: &ProfileState) -> SavedDesk {
+        let saved_tab = |session: &Session| SavedTab {
             auth_source: session.auth_source,
             tab_id: Some(session.tab_id.clone()),
             folder: session.path.clone(),
@@ -2263,10 +2277,16 @@ impl Rusterm {
             task_summary: session.task_summary.clone(),
             features: session.features,
         };
+        // The ids that wait for the disk are decided first, when they must be.
+        let tab = |session: &Session| match self.to_save(session) {
+            Some(decided) => saved_tab(&decided),
+            None => saved_tab(session),
+        };
         let workspace = |workspace: &Workspace| {
             let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
             let mut selected = workspace.persistent_selection();
-            let back = reopening
+            let back = self
+                .reopening
                 .iter()
                 .filter(|back| back.workspace == workspace.key.number());
             for back in back {
@@ -2455,14 +2475,10 @@ impl Rusterm {
                 if session.live != Some(id) {
                     return false;
                 }
-                let next = resolved_session_update(session, exit, report, detected_claude);
-                let resumed = detected_claude.and_then(|info| info.resumed.as_ref());
-                if self.takes_up_waiting(session, detected_claude)
-                    || self.notice_is_over(session, detected_claude)
-                    || session.counted_resume.as_ref() != resumed
-                {
+                if self.sees_something_new(session, exit, report, detected_claude) {
                     return true;
                 }
+                let next = self.shown_update(session, exit, report, detected_claude);
                 (
                     session.exit,
                     (session.program, session.status, session.reported),
@@ -2472,9 +2488,6 @@ impl Rusterm {
                     session.task_summary.as_deref(),
                     session.progress,
                     session.subtasks,
-                    session.claude_session_id.as_deref(),
-                    session.session_name.as_deref(),
-                    session.resume_pending,
                     session.restored_status_pending,
                 ) != (
                     next.exit,
@@ -2485,19 +2498,24 @@ impl Rusterm {
                     next.task_summary.as_deref(),
                     next.progress,
                     next.subtasks,
-                    next.claude_session_id.as_deref(),
-                    next.session_name.as_deref(),
-                    next.resume_pending,
                     next.restored_status_pending,
                 )
             })
     }
 
-    /// Whether `detected` shows that `tab` took up the conversation that it
-    /// waits for, and may forget it. A custom profile must have been seen
-    /// signed in: until then the next start tries again.
-    fn takes_up_waiting(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
-        self.is_signed_in(&self.profile.id) && self.shows_waiting(tab, detected)
+    /// What the tab shows after a look at it. What waits for the disk counts as
+    /// far as it is known.
+    fn shown_update(
+        &self,
+        tab: &Session,
+        exit: Option<ExitStatus>,
+        report: Option<&ProgramStatus>,
+        detected: Option<&ClaudeSessionInfo>,
+    ) -> SessionUpdate {
+        if tab.changes.is_empty() {
+            return resolved_session_update(tab, exit, report, detected);
+        }
+        resolved_session_update(&self.without_the_disk(tab), exit, report, detected)
     }
 
     /// Whether the profile needs no sign-in, or was seen signed in.
@@ -2505,61 +2523,16 @@ impl Rusterm {
         profile == profiles::DEFAULT || self.signed_in.contains(profile)
     }
 
-    fn shows_waiting(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
-        let waiting = tab.waiting_claude_session_id.as_deref();
-        waiting.is_some_and(|waiting| self.shows(tab, waiting, detected))
-    }
-
-    /// Whether the Claude `detected` in the tab has the conversation `id`.
-    fn shows(&self, tab: &Session, id: &str, detected: Option<&ClaudeSessionInfo>) -> bool {
-        let Some(info) = detected else {
-            return false;
-        };
-        if info.id == *id {
-            return true;
-        }
-        // Only a conversation that is new in the tab says more than its id.
-        if tab.claude_session_id.as_deref() == Some(info.id.as_str()) {
-            return false;
-        }
-        let resumed = info.resumed.as_deref();
-        let resumed = resumed.filter(|_| tab.counted_resume != info.resumed);
-        resumed.is_some_and(|from| claude_session::names(from, id))
-            || self.leads_to(id, &info.id, resumed)
-    }
-
-    /// Whether the conversation `id` went on in `seen`, or in what a process
-    /// was told to resume.
-    fn leads_to(&self, id: &str, seen: &str, resumed: Option<&str>) -> bool {
-        let places = resume_guard::Places::current();
-        let mut guard = resume_guard::Guard::transcripts_of(&places, &self.profile.id);
-        guard.takes_up(id, seen, resumed)
-    }
-
-    /// The conversation of the tab that waits on when the tab takes up the
-    /// other one. None when it went on in what the tab shows now.
-    fn other_of_two(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> Option<String> {
-        let own = tab.claude_session_id.as_ref()?;
-        let two = tab.waiting_claude_session_id.as_ref() != Some(own);
-        let waits =
-            two && self.shows_waiting(tab, detected) && !self.leads_to(own, &detected?.id, None);
-        waits.then(|| own.clone())
-    }
-
     /// Asks once whether the profile of a tab is signed in, when only that
     /// keeps its waiting id.
-    fn ask_sign_in(&mut self, ws: usize, tab: usize, detected: Option<&ClaudeSessionInfo>) {
-        let id = self.profile.id.clone();
-        let session = &self.workspaces[ws].sessions[tab];
-        if self.signed_in.contains(&id)
-            || !self.may_ask_sign_in(&id, Instant::now())
-            || !self.wants_sign_in(session, detected)
-        {
+    pub(crate) fn ask_sign_in(&mut self, profile: usize, auth_source: AuthSource) {
+        let id = self.profiles[profile].profile.id.clone();
+        if self.signed_in.contains(&id) || !self.may_ask_sign_in(&id, Instant::now()) {
             return;
         }
         let binding = profiles::Binding {
             profile_id: id.clone(),
-            auth_source: session.auth_source,
+            auth_source,
         };
         let Some(tx) = self.sign_in_tx.clone() else {
             return;
@@ -2569,11 +2542,6 @@ impl Rusterm {
             let ok = auth::Job::Check.execute(&binding).is_ok();
             tx.send((binding.profile_id, ok));
         });
-    }
-
-    /// Whether an id of the tab depends on the sign-in of its profile.
-    fn wants_sign_in(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
-        self.shows_waiting(tab, detected) || detected.is_some() && tab.taken_up_early.is_some()
     }
 
     fn may_ask_sign_in(&self, profile: &str, now: Instant) -> bool {
@@ -2596,11 +2564,7 @@ impl Rusterm {
                 continue;
             }
             for tab in desk.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
-                let early = tab.taken_up_early.take();
-                let waiting = &mut tab.waiting_claude_session_id;
-                if *waiting == tab.claude_session_id || early.is_some() && *waiting == early {
-                    *waiting = None;
-                }
+                Self::is_signed_in_now(tab);
             }
         }
         self.signed_in.insert(profile);
@@ -2621,88 +2585,19 @@ impl Rusterm {
             let prev_name = self.workspaces[ws_idx].sessions[tab_idx]
                 .session_name
                 .clone();
-            let mut next = resolved_session_update(
-                &self.workspaces[ws_idx].sessions[tab_idx],
-                exit,
-                report,
-                detected_claude,
-            );
-            if keep_claude {
-                // The shell ends with a stop or a lost daemon, and that is not
-                // Claude ending: the Claude values stay as they are.
-                let kept = &self.workspaces[ws_idx].sessions[tab_idx];
-                next.claude_session_id.clone_from(&kept.claude_session_id);
-                next.session_name.clone_from(&kept.session_name);
-                next.resume_pending = kept.resume_pending;
-            }
+            let mut tab = self.workspaces[ws_idx].sessions[tab_idx].clone();
+            let next = self.shown_update(&tab, exit, report, detected_claude);
+            // With `keep_claude` the shell ends with a stop or a lost daemon,
+            // and that is not Claude ending: its ids and its name stay.
+            self.see(&mut tab, exit, report, detected_claude, keep_claude);
             let status_changed = prev_status != next.status;
-            let name_changed = prev_name != next.session_name;
+            let name_changed = prev_name != tab.session_name;
             let seq = status_changed.then(|| self.next_activity_seq());
             let now = (self.clock)();
-            // With `keep_claude` the ids stay, whatever still runs there.
-            let seen = detected_claude.filter(|_| !keep_claude);
-            let taken_up = self.takes_up_waiting(&self.workspaces[ws_idx].sessions[tab_idx], seen);
-            if !taken_up {
-                self.ask_sign_in(ws_idx, tab_idx, detected_claude);
-            }
-            let tab = &self.workspaces[ws_idx].sessions[tab_idx];
-            let other = self.other_of_two(tab, seen);
-            let signed_in = self.is_signed_in(&self.profile.id);
-            let early = (tab.waiting_claude_session_id.clone())
-                .filter(|_| !signed_in && self.shows_waiting(tab, seen));
-            let waits_next = other.as_ref().or(tab.waiting_claude_session_id.as_ref());
-            let has_other = waits_next.is_some_and(|next| self.holds_elsewhere(id, next));
-            // The id of a profile that is not signed in stays, and the
-            // conversation is in the tab all the same.
-            let tab_id = &tab.tab_id;
-            if let Some(notice) = self.notices.get(tab_id) {
-                let shows = self.shows(tab, &notice.id, detected_claude);
-                if taken_up || shows || self.notice_is_over(tab, detected_claude) {
-                    let tab_id = tab_id.clone();
-                    self.notices.remove(&tab_id);
-                }
-            }
+            next.show_in(&mut tab, now);
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
-            if taken_up {
-                session.waiting_claude_session_id = None;
-            }
-            if other.is_some() {
-                session.waiting_claude_session_id = other;
-            }
-            if early.is_some() {
-                session.taken_up_early = early;
-            }
-            if !keep_claude {
-                session.counted_resume = seen.and_then(|info| info.resumed.clone());
-            }
-            if next.claude_session_id.is_none() {
-                // Its Claude has ended, perhaps because there was no sign-in.
-                let early = session.taken_up_early.take();
-                let back = !signed_in && next.exit.is_none();
-                if back && early.is_some() && early != session.waiting_claude_session_id {
-                    let other = std::mem::replace(&mut session.waiting_claude_session_id, early);
-                    next.claude_session_id = other.filter(|_| !has_other);
-                    next.resume_pending = next.claude_session_id.is_some();
-                }
-            }
-            restart_status_clock(session, &next, now);
-            session.exit = next.exit;
-            session.program = next.program;
-            session.status = next.status;
-            session.block_kind = next.block_kind;
-            session.task_title = next.task_title;
-            session.task_message = next.task_message;
-            session.task_summary = next.task_summary;
-            session.progress = next.progress;
-            session.subtasks = next.subtasks;
-            session.claude_session_id = next.claude_session_id;
-            if next.session_name.is_some() {
-                session.former_name.clone_from(&next.session_name);
-            }
-            session.session_name = next.session_name;
-            session.resume_pending = next.resume_pending;
-            session.restored_status_pending = next.restored_status_pending;
+            *session = tab;
             if let Some(seq) = seq {
                 session.last_active_seq = seq;
                 ws.last_active_seq = seq;
@@ -3357,6 +3252,13 @@ fn window(
         rusterm.resume_tx = Some(resume_tx);
         let (notice_tx, noticed) = cx.channel();
         rusterm.notice_tx = Some(notice_tx);
+        let (look_tx, looks) = cx.channel::<()>();
+        rusterm.looks.desk = Some(resume_look::Desk::reading(
+            resume_look::Question::read,
+            move || {
+                look_tx.send(());
+            },
+        ));
         let (sign_in_tx, signed_in) = cx.channel();
         rusterm.sign_in_tx = Some(sign_in_tx);
         rusterm.hive_link = hive_link.map(|link| hive_view::Link {
@@ -3389,6 +3291,11 @@ fn window(
             while_starting((state, set_state), &resume_sessions, |h| {
                 h.resume_confirmed(found, &resume_sessions);
             });
+        });
+        let look_sessions = Rc::clone(&sessions);
+        cx.receive(looks, move |()| {
+            redraws::arrived("transcripts");
+            resume_look::looked((state, set_state), &look_sessions);
         });
         let start_sessions = Rc::clone(&sessions);
         cx.receive(starts, move |told| {
@@ -3736,6 +3643,7 @@ fn window(
             redraws::arrived("system metrics");
             reap_sessions.reap_expired_parked(Instant::now());
             reap_sessions.take_details().into_iter().for_each(&*heard);
+            resume_look::give_up_late((state, set_state), &reap_sessions);
             set_state.update(|rusterm| {
                 rusterm.sys_metrics = Some(snapshot);
                 hive_view::refresh_if_open(rusterm);
@@ -3908,7 +3816,10 @@ fn view_of(
             + sessions.shells_on_the_way()
             + state.with(Rusterm::asked_shells);
         if live_sessions == 0 {
+            let end = Instant::now() + resume_look::AT_THE_END;
             sessions.flush();
+            resume_look::last_answers((state, set_state), sessions, end);
+            set_state.update(|h| h.tabs_end(true));
             return CloseDecision::Allow;
         }
         let daemon_connected = sessions.is_daemon_connected();
@@ -3982,13 +3893,20 @@ pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>)
 
 pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
     apply_details(state, sessions);
-    let set_state = state.1;
-    set_state.update(|rusterm| {
+    // The tabs run on in rustermd, and get what was typed last. The disk has
+    // the same time to say which conversations they have.
+    let end = Instant::now() + resume_look::AT_THE_END;
+    sessions.flush();
+    resume_look::last_answers(state, sessions, end);
+    // The next window sees the others again. Without rustermd nothing runs on.
+    let ends = resume_look::tabs_end_with_window(sessions);
+    state.1.update(|rusterm| {
         rusterm.quit_dialog = None;
         rusterm.quit_confirmed = true;
+        if ends {
+            rusterm.tabs_end(true);
+        }
     });
-    // The tabs run on in rustermd, and get what was typed last.
-    sessions.flush();
     end_window(state, sessions);
 }
 
@@ -4573,7 +4491,8 @@ fn open_tab_as((state, set_state): Shared, ui: &Ui, source: Option<AuthSource>) 
 
 /// Captures the latest live folder, branch, status, and Claude Code session
 /// metadata onto `session` right before soft-closing or right after revival.
-fn snapshot_live_session(session: &mut Session, sessions: &Sessions) {
+/// The tab is in no workspace then.
+fn snapshot_live_session(h: &mut Rusterm, session: &mut Session, sessions: &Sessions) {
     let Some(id) = session.live else {
         return;
     };
@@ -4586,30 +4505,11 @@ fn snapshot_live_session(session: &mut Session, sessions: &Sessions) {
     session.branch = live.branch();
     let live_exit = live.exit();
     let report = live.status();
-    let detected_claude = live.claude_session();
-    let next = resolved_session_update(
-        session,
-        live_exit,
-        report.as_ref(),
-        detected_claude.as_ref(),
-    );
-    restart_status_clock(session, &next, Instant::now());
-    session.exit = next.exit;
-    session.program = next.program;
-    session.status = next.status;
-    session.block_kind = next.block_kind;
-    session.task_title = next.task_title;
-    session.task_message = next.task_message;
-    session.task_summary = next.task_summary;
-    session.progress = next.progress;
-    session.subtasks = next.subtasks;
-    session.claude_session_id = next.claude_session_id;
-    if next.session_name.is_some() {
-        session.former_name.clone_from(&next.session_name);
-    }
-    session.session_name = next.session_name;
-    session.resume_pending = next.resume_pending;
-    session.restored_status_pending = next.restored_status_pending;
+    let claude = live.claude_session();
+    let keep = sessions.daemon_unreachable() || h.quit_confirmed || sessions.claude_unknown(id);
+    let next = h.shown_update(session, live_exit, report.as_ref(), claude.as_ref());
+    h.see(session, live_exit, report.as_ref(), claude.as_ref(), keep);
+    next.show_in(session, Instant::now());
 }
 
 /// Closes the tab at `index`, or the selected one. Pinned tabs are protected
@@ -4652,7 +4552,7 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         closed.starting = None;
         if let Some(sessions) = &ui {
             sessions.drop_kept(&closed.tab_id, None);
-            snapshot_live_session(&mut closed, sessions);
+            set_state.update(|h| snapshot_live_session(h, &mut closed, sessions));
             if let Some(id) = closed.live {
                 tty::cancel_children((state, set_state), sessions, id);
                 if closed.exit.is_some() {
@@ -4834,10 +4734,11 @@ pub(crate) fn take_closed_tab((state, set_state): Shared, ui: &Ui) -> Result<Reo
 
 impl Rusterm {
     pub(crate) fn begin_reopening(&mut self, closed: &Reopening) {
+        let mut session = closed.entry.session.clone();
+        self.decide_now(&mut session);
         let Some(workspace) = self.workspaces.get(closed.workspace) else {
             return;
         };
-        let mut session = closed.entry.session.clone();
         session.live = None;
         // No Claude is in the new shell yet.
         session.resume_pending = session.claude_session_id.is_some();
@@ -4877,6 +4778,7 @@ pub(crate) fn keep_closed_tab(set_state: WriteSignal<Rusterm>, closed: Reopening
     entry.session.live = None;
     set_state.update(|rusterm| {
         rusterm.end_reopening(&entry.session.tab_id);
+        rusterm.ask_afresh(&mut entry.session);
         let at = at.min(rusterm.closed_tabs.len());
         rusterm.closed_tabs.insert(at, entry);
     });
@@ -4903,12 +4805,17 @@ pub(crate) fn restore_closed_tab(
     let mut pending = Vec::new();
     let mut restored_session = if revived_live {
         if let Some(sessions) = ui {
-            snapshot_live_session(&mut entry.session, sessions);
+            set_state.update(|h| snapshot_live_session(h, &mut entry.session, sessions));
         }
         entry.session.pinned = false;
         entry.session.starting = None;
         entry.session
     } else {
+        // What was seen is of the old shell, and the new one has to know which
+        // conversation it resumes.
+        if !entry.session.changes.is_empty() {
+            set_state.update(|h| h.decide_now(&mut entry.session));
+        }
         let mut binding = state.with(|h| h.profile.binding());
         binding.auth_source = entry.session.auth_source;
         // What the new tab holds: the closed one, without what an open tab has.
@@ -4956,7 +4863,7 @@ pub(crate) fn restore_closed_tab(
                             .iter()
                             .flat_map(|p| &p.workspaces)
                             .flat_map(|w| &w.sessions)
-                            .filter_map(|tab| tab.claude_session_id.clone())
+                            .filter_map(resume_look::own_by_now)
                             .collect()
                     });
                     checking = true;
@@ -7270,7 +7177,7 @@ fn rpc_tab_close(
         sessions.drop_kept(&session.tab_id, None);
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
-            snapshot_live_session(&mut session, sessions);
+            set_state.update(|h| snapshot_live_session(h, &mut session, sessions));
             if force || session.exit.is_some() {
                 sessions.hard_close(session_id);
                 session.live = None;
