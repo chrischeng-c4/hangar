@@ -516,6 +516,7 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
 
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
+    slot.start_failed = started.start_failed;
     slot.folder = started.folder;
     slot.path = started.path;
     slot.branch = started.branch;
@@ -719,6 +720,8 @@ pub struct Session {
     pub(crate) last_used: Option<u64>,
     /// The tab is quiet and folded away.
     pub(crate) folded: bool,
+    /// The shell `live` could not start. `status` does not say it.
+    pub(crate) start_failed: bool,
     /// Active or restored Claude Code session ID for this tab, if any.
     pub claude_session_id: Option<String>,
     /// A conversation that was not resumed because it may still run. It is
@@ -778,6 +781,7 @@ impl Session {
             last_active_seq: 0,
             last_used: Some(quiet::now()),
             folded: false,
+            start_failed: false,
             claude_session_id: None,
             waiting_claude_session_id: None,
             session_name: None,

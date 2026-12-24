@@ -55,10 +55,11 @@ impl Session {
     /// Whether nobody uses the tab: see "When a tab is quiet" in the design.
     /// `shown` is the tab that its workspace shows.
     pub(crate) fn is_quiet(&self, shown: bool, now: u64) -> bool {
-        // A time in the future is from before the clock was set back.
+        // A time a little in the future is from before the clock was set back.
+        // One that is far ahead is from a wrong clock and says nothing.
         let used = self
             .last_used
-            .is_some_and(|used| now.saturating_sub(used) < QUIET_AFTER);
+            .is_some_and(|used| now.abs_diff(used) < QUIET_AFTER);
         self.may_stay_folded(shown) && !used
     }
 
@@ -67,6 +68,7 @@ impl Session {
         !shown
             && !self.pinned
             && self.tty_parent.is_none()
+            && !(self.start_failed && self.live.is_some())
             && matches!(self.status, Status::Done | Status::Idle)
     }
 }
@@ -76,7 +78,14 @@ impl Workspace {
     /// at which the user has changed the tab or the workspace.
     pub(crate) fn fold_quiet(&mut self, now: u64) {
         let selected = self.selected;
-        self.fold_where(|index, tab| tab.is_quiet(index == selected, now));
+        let tabs = self.sessions.iter().enumerate();
+        let quiet: Vec<bool> = tabs
+            .map(|(index, tab)| tab.is_quiet(index == selected, now))
+            .collect();
+        let enough = quiet.iter().filter(|quiet| **quiet).count() >= FEWEST;
+        for (tab, quiet) in self.sessions.iter_mut().zip(quiet) {
+            tab.folded = enough && quiet;
+        }
     }
 
     /// Whether a folded tab has to come out.
@@ -85,18 +94,13 @@ impl Workspace {
         tabs.any(|(index, tab)| tab.folded && !tab.may_stay_folded(index == self.selected))
     }
 
-    /// Lets the tabs out that work or need the user. It never folds one.
+    /// Lets the tabs out that work or need the user, and only these: the
+    /// others stay folded, also when they are fewer than [`FEWEST`]. Else a
+    /// message to one tab would put several into the strip.
     pub(crate) fn unfold(&mut self) {
         let selected = self.selected;
-        self.fold_where(|index, tab| tab.folded && tab.may_stay_folded(index == selected));
-    }
-
-    fn fold_where(&mut self, quiet: impl Fn(usize, &Session) -> bool) {
-        let tabs = self.sessions.iter().enumerate();
-        let quiet: Vec<bool> = tabs.map(|(index, tab)| quiet(index, tab)).collect();
-        let enough = quiet.iter().filter(|quiet| **quiet).count() >= FEWEST;
-        for (tab, quiet) in self.sessions.iter_mut().zip(quiet) {
-            tab.folded = enough && quiet;
+        for (index, tab) in self.sessions.iter_mut().enumerate() {
+            tab.folded &= tab.may_stay_folded(index == selected);
         }
     }
 }

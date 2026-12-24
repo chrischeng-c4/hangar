@@ -30,14 +30,15 @@ So a list that folds does not help while the strip still has 50 tabs. That is th
 All of these:
 
 - it is not shown and not pinned;
-- it is `Done`, `Idle` or not started. `Waiting`, `Failed` and `Running` are never quiet;
+- it is `Done`, `Idle` or not started. `Waiting`, `Failed` and `Running` are never quiet, and neither is a tab whose shell could not start;
+- it is no private terminal (`rusterm tty`);
 - **the user** has not shown it or typed in it for 30 minutes.
 
 **What a program sends is no use by the user.** A tab that a program gives work to comes out while it works or needs the user, and goes back afterwards. Else every tab that is answered automatically would stay in the strip.
 
 The time of the last use is saved (section 10), so a restart changes nothing. A tab from the file of an older version has no time and counts as not used. A new tab counts as used when it is opened. A plain shell reports no state and counts as `Idle`, also while a server runs in it. Folding stops nothing, and a pin keeps such a tab in the strip.
 
-**Fewer than 5 quiet tabs are not folded.** A small workspace stays as it is today.
+**Fewer than 5 quiet tabs are not folded.** A small workspace stays as it is today. The number is looked at only when the user changes the tab or the workspace. When a tab comes out in between, the others stay folded, also when they are fewer than 5 then. Else a message to one of 5 quiet tabs would put all 5 into the strip.
 
 **Not the same as finished** (#241). Quiet says only that nobody uses the tab. It ends nothing and offers nothing.
 
@@ -86,8 +87,8 @@ Not chosen, on the page `Archive`:
 
 **Rule**
 - [ ] A tab is quiet only when all hold: not pinned, not shown, `Done`, `Idle` or not started, and the user has not shown it or typed in it for 30 minutes. A text or a message from a program does not count as use.
-- [ ] `Waiting`, `Failed` and `Running` are never quiet. The shown tab of each workspace is never folded, whatever its state.
-- [ ] Nothing is folded while a workspace has fewer than 5 quiet tabs. With 5 tabs in all, the strip and the list look and work as before.
+- [ ] `Waiting`, `Failed`, `Running` and a tab whose shell could not start are never quiet. The shown tab of each workspace is never folded, whatever its state.
+- [ ] Nothing is newly folded while a workspace has fewer than 5 quiet tabs. When a folded tab comes out, only that one does; the others stay until the user changes the tab or the workspace. With 5 tabs in all, the strip and the list look and work as before.
 
 **Strip and list**
 - [ ] With 50 tabs of which 44 are quiet, the strip has 6 tabs and `44 quiet`, and the list shows every tab that needs the user without scrolling at a window height of 700 px.
@@ -129,7 +130,7 @@ One value for #279 and #241: **`last_used` of the tab**, in `Session` and in `Sa
 - **The same way in `SavedWorkspace`:** `keep_quiet_tabs` (true when folding is off) and `quiet_open`, both left out when false.
 - **Where it has to be copied:** `saved_tab_session` and the attaching of live tabs, else a restart that keeps the terminals loses it. The layout in `rustermd` is the same document and needs no change.
 - **For #241:** "used in the last 10 minutes" reads the same value. Its warning about the 30 days must **not**: Claude Code counts from the last use of the conversation, also by a program.
-- A clock that was set back gives a time in the future. It counts as used now.
+- A clock that was set back gives a time in the future. Less than 30 minutes ahead it counts as used. Further ahead it is from a wrong clock and counts as not known, else the tab would never be folded.
 
 ## 11. The line of the fold in Surface
 
