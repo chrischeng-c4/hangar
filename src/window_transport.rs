@@ -481,9 +481,11 @@ impl Readers {
 
     fn show(&self, id: SessionId, shown: bool) {
         let mut work = lock(&self.shared.work);
-        let mut due = false;
+        let (mut due, mut reads) = (false, false);
         if let Some(tab) = work.tabs.get_mut(&id) {
             due = shown && tab.details;
+            // What `Work::take` gives a reader for a shown and a hidden tab.
+            reads = if shown { tab.screen_due } else { tab.state_due };
             // What a hidden tab printed is still marked. The rest is current.
             if shown && !tab.shown && (tab.screen_due || tab.screen_asked) {
                 tab.mirror.old.store(true, Ordering::Release);
@@ -495,7 +497,9 @@ impl Readers {
             work.details_due = Some(Instant::now());
         }
         drop(work);
-        self.shared.changed.notify_all();
+        if due || reads {
+            self.shared.changed.notify_all();
+        }
     }
 }
 
@@ -1095,6 +1099,122 @@ mod tests {
         assert!(told.recv_timeout(Duration::from_millis(500)).is_err());
         tab.set_shown(true);
         assert!(told.recv_timeout(Duration::from_millis(500)).is_ok());
+        server.shutdown();
+    }
+
+    fn in_window(tab: WindowTransport) -> std::rc::Rc<crate::live::Live> {
+        crate::live::Live::from_transport(
+            tab.id,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(tab),
+            surface_platform::Clipboard::memory(),
+        )
+    }
+
+    /// No reader has or gets a question for the tab.
+    fn is_quiet(readers: &Readers, id: SessionId) -> bool {
+        let work = lock(&readers.shared.work);
+        let tab = &work.tabs[&id];
+        !(tab.state_due || tab.state_asked || tab.screen_due || tab.screen_asked)
+    }
+
+    /// Each build of the view says of every tab whether it is shown.
+    #[test]
+    fn a_tab_that_stays_shown_or_hidden_does_not_wait_for_the_readers() {
+        let (server, _client, readers, tab) = attached("stays");
+        let live = in_window(tab);
+        for shown in [true, false] {
+            live.set_visible(shown);
+            let shared = Arc::clone(&readers.shared);
+            let (tell, is_held) = std::sync::mpsc::channel();
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            let holder = thread::spawn(move || {
+                let _work = lock(&shared.work);
+                tell.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(1));
+            });
+            is_held.recv().unwrap();
+            let start = Instant::now();
+            live.set_visible(shown);
+            let took = start.elapsed();
+            let _ = go.send(());
+            holder.join().unwrap();
+            assert!(took < Duration::from_millis(500), "shown {shown}: {took:?}");
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_tab_wakes_the_readers_only_when_it_has_something_to_read() {
+        let (server, _client, readers, tab) = attached("work");
+        let id = tab.id;
+        let live = in_window(tab);
+        until("the first reads", || is_quiet(&readers, id));
+        let wakes = |act: &dyn Fn()| {
+            let shared = Arc::clone(&readers.shared);
+            let (tell, waits) = std::sync::mpsc::channel();
+            let waiter = thread::spawn(move || {
+                let work = lock(&shared.work);
+                tell.send(()).unwrap();
+                let (_work, end) = shared
+                    .changed
+                    .wait_timeout(work, Duration::from_millis(500))
+                    .unwrap();
+                !end.timed_out()
+            });
+            waits.recv().unwrap();
+            // The waiter gives the lock back only when it waits.
+            drop(lock(&readers.shared.work));
+            act();
+            waiter.join().unwrap()
+        };
+        assert!(!wakes(&|| live.set_visible(true)), "shown without news");
+        assert!(!wakes(&|| live.set_visible(false)), "hidden without news");
+        // The state of a hidden tab is read, and its screen waits.
+        readers.mark(id);
+        until("the state", || {
+            let work = lock(&readers.shared.work);
+            let tab = &work.tabs[&id];
+            tab.screen_due && !tab.state_due && !tab.state_asked
+        });
+        assert!(wakes(&|| live.set_visible(true)), "shown with news");
+        until("the screen", || is_quiet(&readers, id));
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_shown_tab_gets_its_screens_after_a_broken_subscription_and_attached_again() {
+        let (server, client, readers, tab) = attached("again-shown");
+        let id = tab.id;
+        let push = Arc::clone(&readers);
+        let listener = Listener::start(&client, &readers, move |message| {
+            if let DaemonPush::Wake { session_id } = message {
+                push.mark(session_id);
+            }
+        })
+        .unwrap();
+        let types = |live: &crate::live::Live, text: &str| {
+            client.write_user(id, text.as_bytes()).unwrap();
+            until(text, || live.transport().snapshot().text().contains(text));
+        };
+        let live = in_window(tab);
+        live.set_visible(true);
+        types(&live, "first");
+        let broken = lock(&listener.0.now).0.take().unwrap();
+        broken.shutdown(Shutdown::Both).unwrap();
+        until("a new subscription", || lock(&listener.0.now).0.is_some());
+        live.set_visible(true);
+        types(&live, "second");
+        let info = client.status().unwrap().sessions.remove(0);
+        let again =
+            WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        let newer = in_window(again);
+        newer.set_visible(true);
+        drop(live);
+        types(&newer, "third");
+        drop(listener);
         server.shutdown();
     }
 
