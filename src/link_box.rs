@@ -2,7 +2,7 @@
 //! rules are in `docs/terminal-input-and-rendering.md`.
 
 use surface::CellMetrics;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 /// The box: its place from the top left of the grid, and the lines of its text.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +20,9 @@ pub(crate) const FONT_SIZE: f32 = 12.;
 pub(crate) const LINE_HEIGHT: f32 = 16.;
 /// Beside the text, and above and below it.
 pub(crate) const PADDING: (f32, f32) = (10., 6.);
+/// The layout has whole pixels. A line that gets less than it needs is painted
+/// as two, and the second one is outside the box.
+const SPARE: f32 = 1.;
 /// Between the box and the row of the link.
 const GAP: f32 = 10.;
 
@@ -39,11 +42,14 @@ pub(crate) fn place(
     // the terminal has a larger size, so no line is too long.
     let character = cell.width.max(FONT_SIZE * 0.6);
     let fits = |width: f32| {
-        let room = (width - 2. * PADDING.0) / character;
+        let room = (width - 2. * PADDING.0 - SPARE) / character;
         // A cast saturates. A wide character needs two.
         let lines = wrap(text, (room as usize).max(2));
-        let longest = lines.iter().map(|line| line.width()).max()?;
-        let width = longest as f32 * character + 2. * PADDING.0;
+        let longest = lines
+            .iter()
+            .map(|line| line.chars().map(columns_of).sum::<usize>());
+        let longest = longest.max()?;
+        let width = (longest as f32 * character + 2. * PADDING.0).ceil() + SPARE;
         let height = lines.len() as f32 * LINE_HEIGHT + 2. * PADDING.1;
         let below = (f32::from(last) + 1.) * cell.height + GAP;
         let above = f32::from(first) * cell.height - GAP - height;
@@ -62,13 +68,23 @@ pub(crate) fn place(
     fits(WIDTH.min(terminal.0)).or_else(|| fits(terminal.0))
 }
 
+/// The room for a character. One that is not ASCII can come from another font,
+/// where a symbol of one column is wider than that.
+fn columns_of(c: char) -> usize {
+    match c.width() {
+        None | Some(0) => 0,
+        Some(_) if c.is_ascii() => 1,
+        Some(_) => 2,
+    }
+}
+
 /// `text` in lines of at most `columns`, broken at any character. The lines
 /// together are `text`.
 fn wrap(text: &str, columns: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let mut used = 0;
     for c in text.chars() {
-        let width = c.width().unwrap_or(0);
+        let width = columns_of(c);
         if used + width > columns {
             lines.push(String::new());
             used = 0;

@@ -438,23 +438,46 @@ fn file_path(rest: &str) -> Option<String> {
         });
     }
     let path = String::from_utf8(bytes).ok()?;
-    if has_unseen_character(&path) || path.ends_with(' ') || can_ask_a_server(Path::new(&path)) {
+    if has_unseen_character(&path)
+        || path.contains(is_right_to_left)
+        || path.ends_with(' ')
+        || can_ask_a_server(Path::new(&path))
+    {
         return None;
     }
     Some(path)
 }
 
 /// Whether only looking at `path` can mount a folder of a server that the path
-/// names. A path with `..` can lead there too.
+/// names. A path with `..` can lead there too, and so can the names that the
+/// start volume has for itself. No volume is looked at: `/net` on another one is
+/// refused too.
 fn can_ask_a_server(path: &Path) -> bool {
-    let path = path.strip_prefix("/System/Volumes/Data").unwrap_or(path);
-    let mut names = path
-        .components()
-        .filter(|part| !matches!(part, Component::RootDir));
-    let first = names.clone().next().map(Component::as_os_str);
-    first.is_some_and(|name| {
-        name.eq_ignore_ascii_case("net") || name.eq_ignore_ascii_case("network")
-    }) || names.any(|part| part == Component::ParentDir)
+    // As the disk compares names: without case, and `ſ` is an `s`.
+    let fold = |name: &str| name.to_uppercase().to_lowercase();
+    let mut names = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return true,
+            Component::Normal(name) => names.push(fold(&name.to_string_lossy())),
+            _ => {}
+        }
+    }
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    loop {
+        names = match names.as_slice() {
+            ["system", "volumes", "data", rest @ ..] | ["volumes", _, rest @ ..] => rest.to_vec(),
+            _ => break,
+        };
+    }
+    matches!(names.first(), Some(&("net" | "network" | "home")))
+}
+
+/// A letter or a mark of a script that is written from right to left. The box
+/// would show its path in another order than it has.
+fn is_right_to_left(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'
+        | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
 }
 
 /// The OSC 8 link whose run is `index`, when the window may open it. When the
@@ -780,7 +803,9 @@ pub(crate) fn open_with(
         LinkTarget::BangCommand(_) => return,
     };
     let mut command = Command::new(program);
+    // `open` takes an address for a file when its folder has one of that name.
     command
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

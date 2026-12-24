@@ -385,11 +385,8 @@ impl Shown {
                 } else {
                     self.look.files.forget();
                 }
-                let size = self.snapshot.size;
-                let rows = (cells.first()?.row, cells.last()?.row);
                 // Without room for all of it the link is refused.
-                let place =
-                    link_box::place(to.shown(), self.cell, (size.columns, size.rows), rows)?;
+                let place = self.place_of(&to, &cells)?;
                 let told = Some(Told { to, place });
                 Some(Found { cells, told })
             }
@@ -402,6 +399,17 @@ impl Shown {
                 None
             }
         }
+    }
+
+    /// Where the box for a link with these cells is, when it fits.
+    fn place_of(
+        &self,
+        to: &links::Destination,
+        cells: &[links::LinkCells],
+    ) -> Option<link_box::Place> {
+        let size = self.snapshot.size;
+        let rows = (cells.first()?.row, cells.last()?.row);
+        link_box::place(to.shown(), self.cell, (size.columns, size.rows), rows)
     }
 
     fn redraw(&mut self) {
@@ -429,6 +437,10 @@ impl Shown {
         self.redraws += 1;
     }
 }
+
+/// A box with a destination has to be there this long before a press opens it: a
+/// program can change the link right before the button goes down.
+const READ_AFTER: Duration = Duration::from_millis(300);
 
 /// The same query is searched again at most this often.
 const SEARCH_EVERY: Duration = Duration::from_millis(200);
@@ -1759,11 +1771,12 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
-            if let Some(links::Link::Told { to, .. }) =
+            if let Some(links::Link::Told { to, cells }) =
                 links::link_at(&screen, &self.folder(), row, col)
             {
-                self.press_told(&to, input.position);
-                return;
+                if self.press_told(&to, &cells, input.position) {
+                    return;
+                }
             }
             let found =
                 links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
@@ -1900,27 +1913,42 @@ impl Live {
     }
 
     /// ⌘+Click on a link whose text is not its address. It opens the string that
-    /// the window shows. Without that the press only lets it be shown.
-    fn press_told(&self, to: &links::Destination, origin: (f32, f32)) {
-        let seen = self
-            .told
-            .borrow()
-            .as_ref()
-            .is_some_and(|(seen, _)| seen == to);
+    /// the window shows, once that was there long enough to be read. Before that
+    /// the press opens nothing. False when it is not taken: the link is refused,
+    /// or it is a file that no box has shown.
+    fn press_told(
+        &self,
+        to: &links::Destination,
+        cells: &[links::LinkCells],
+        origin: (f32, f32),
+    ) -> bool {
         let mut shown = self.shown.borrow_mut();
-        let told = shown.link.told.as_ref().is_some_and(|told| told.to == *to);
-        if self.transport.is_current() {
-            let target = to.target();
-            let there = match &target {
+        let has_box = shown.link.told.as_ref().is_some_and(|told| told.to == *to);
+        let target = to.target();
+        // Whether a file is there is not asked for a press: a server that is
+        // gone would hold the window.
+        let will_have_one =
+            || matches!(target, links::LinkTarget::Url(_)) && shown.place_of(to, cells).is_some();
+        if !self.transport.is_current() || !(has_box || will_have_one()) {
+            return false;
+        }
+        let read = has_box
+            && self
+                .told
+                .borrow()
+                .as_ref()
+                .is_some_and(|(last, since)| last == to && since.elapsed() >= READ_AFTER);
+        let opens = read
+            && match &target {
                 links::LinkTarget::File { path, .. } => shown.look.files.is_there(path),
                 _ => true,
             };
-            shown.gesture = Some(PointerGesture::CmdClick { origin });
-            shown.pressed_link = (seen && told && there).then_some(target);
-            shown.last_hover_cell = None;
-        }
+        shown.gesture = Some(PointerGesture::CmdClick { origin });
+        shown.pressed_link = opens.then_some(target);
+        shown.last_hover_cell = None;
         drop(shown);
         self.focus();
+        true
     }
 
     /// The box with the destination of the link under the pointer. It has no
@@ -2527,8 +2555,11 @@ impl Live {
         }
         let told = shown.link.told.as_ref();
         children.extend(told.map(|told| self.told_view(told)));
-        self.told
-            .replace(told.map(|told| (told.to.clone(), Instant::now())));
+        let mut last = self.told.borrow_mut();
+        if last.as_ref().map(|(to, _)| to) != told.map(|told| &told.to) {
+            *last = told.map(|told| (told.to.clone(), Instant::now()));
+        }
+        drop(last);
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
         )
@@ -3319,6 +3350,51 @@ mod tests {
     /// What is refused is no link: the press goes on as on any text.
     #[test]
     fn a_press_on_a_link_that_is_refused_is_not_taken() {
+        // Twelve rows have room for this one under the first row, and not when
+        // the link is in the middle.
+        let long = format!("https://a.example/{}", "x".repeat(400));
+        let middle = "printf '\\033[6;1H'; ";
+        let (live, wakes) = start_live(
+            &format!(
+                "{middle}{}echo; echo ONE; read x",
+                osc_line(&long).replace("\\033[H", "")
+            ),
+            60,
+            12,
+        );
+        wait_text(&live, &wakes, "ONE");
+        let to = links::destination(&long).expect("an address");
+        let shown = live.shown.borrow();
+        let run = |row| {
+            [links::LinkCells {
+                row,
+                start: 0,
+                end: 7,
+            }]
+        };
+        assert!(shown.place_of(&to, &run(0)).is_some());
+        assert!(shown.place_of(&to, &run(5)).is_none());
+        let down = 5.5 * shown.cell.height;
+        drop(shown);
+        let command = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        let button = Some(PointerButton::Primary);
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            button,
+            (4., down),
+            FIELD,
+            command,
+            1,
+        ));
+        let gesture = live.shown.borrow().gesture;
+        assert!(
+            !matches!(gesture, Some(PointerGesture::CmdClick { .. })),
+            "{gesture:?}"
+        );
+
         let long = format!("https://a.example/{}", "x".repeat(1500));
         for uri in ["file:///no/such/file", "ftp://a.example/", long.as_str()] {
             let script = format!("{}echo; echo ONE; read x", osc_line(uri));
@@ -3338,6 +3414,18 @@ mod tests {
         for font in crate::fonts() {
             fonts.add_font(font);
         }
+        // Emoji and symbols of a path come from the fonts of the Mac.
+        for path in look::system_fallback_font_paths() {
+            fonts.add_font_file(&path).expect("a font of the Mac");
+        }
+        let long = format!("https://a.example/{}", "sign-up/".repeat(20));
+        let mut uris: Vec<String> = (18..160).map(|end| long[..end].to_owned()).collect();
+        for letter in [
+            "中", "é", "e\u{301}", "😀", "⏺", "→", "⎿", "∑", "①", "ｱ", "Ж", "한",
+        ] {
+            let repeated = |count| format!("file:///a/{}", letter.repeat(count));
+            uris.extend([1, 5, 20, 33, 60].map(repeated));
+        }
         let mono = |size: f32, height: f32| {
             Style::default()
                 .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
@@ -3353,9 +3441,8 @@ mod tests {
                 height: cells::line_height(size),
                 ..fonts.cell_metrics(&mono(size, cells::line_height(size)))
             };
-            for length in 8..150 {
-                let uri = format!("https://a.example/{}", "sign-up/".repeat(20));
-                let to = links::destination(&uri[..length + 10]).expect("an address");
+            for uri in &uris {
+                let to = links::destination(uri).expect("a destination");
                 let place = link_box::place(to.shown(), cell, (90, 30), (0, 0)).expect("room");
                 let told = Told { to, place };
                 let (seen, view_live) = (told.clone(), Rc::clone(&live));
@@ -3385,7 +3472,7 @@ mod tests {
                     let inside =
                         ends.0 <= of_box.x + of_box.width && ends.1 <= of_box.y + of_box.height;
                     if height > link_box::LINE_HEIGHT || !inside {
-                        wrong.push((size, length, index, of_line.width, width, height));
+                        wrong.push((size, line.clone(), of_line.width, width, height));
                     }
                 }
             }
