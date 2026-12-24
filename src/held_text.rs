@@ -3,11 +3,11 @@
 //! "Resume a tab when it is first shown".
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::deliver::{self, For, Message, Tab as _, Watched, Why};
+use crate::deliver::{self, For, Message, Watched, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::sessions::{Sessions, Tab};
@@ -54,9 +54,9 @@ pub(crate) struct Awaits {
     into: Option<(SessionId, control::Call)>,
     /// What the user had typed into the shell before Claude was asked for.
     typed_before: u64,
-    /// Whether Claude worked already when the text before was typed. Set by its
-    /// thread; `None` before the first text.
-    worked: Option<Arc<AtomicBool>>,
+    /// The text before, which knows whether Claude worked already when it was
+    /// typed. `None` before the first text.
+    before: Option<control::Call>,
 }
 
 /// Why the last resume in a tab came to nothing, by tab id. Texts for the tab
@@ -96,7 +96,7 @@ impl Awaits {
             typing: None,
             into: None,
             typed_before: 0,
-            worked: None,
+            before: None,
         }
     }
 
@@ -442,13 +442,12 @@ impl Rusterm {
             whom,
         };
         awaits.into = Some((into, message.call.clone()));
-        let mine = Arc::<AtomicBool>::default();
-        let before = awaits.worked.replace(Arc::clone(&mine));
+        let before = awaits.before.replace(message.call.clone());
         let to = Arc::clone(live.transport());
         let tab = tab_id.to_owned();
         let typist = std::thread::Builder::new().name("held-text".into());
         let typed = typist.spawn(move || {
-            let answer = type_after(&*to, &message, before.as_deref(), &mine, until);
+            let answer = type_after(&*to, &message, before.as_ref(), until);
             let answer = match answer {
                 deliver::Answer::Not { why: Why::Gone, .. } => Err(CLOSED.to_owned()),
                 answer => Ok(Some(answer)),
@@ -520,33 +519,25 @@ impl Rusterm {
     }
 }
 
-/// Types a text when Claude has outlived the one before. `before` says whether
-/// it worked already when that one was typed, and `mine` gets the same for this
-/// one. What can pass by itself is tried again until the time is over.
+/// Types a text when Claude has outlived the one `before`. What can pass by
+/// itself is tried again until the time is over.
 fn type_after(
     to: &dyn SessionTransport,
     message: &Message,
-    before: Option<&AtomicBool>,
-    mine: &AtomicBool,
+    before: Option<&control::Call>,
     until: Instant,
 ) -> deliver::Answer {
     let call = &message.call;
-    let mut tab = Watched { to, call };
     if let Some(before) = before {
-        let worked = before.load(Ordering::Acquire);
-        if let Err(why) = deliver::outlived(&mut tab, worked, until) {
+        let mut tab = Watched { to, call };
+        if let Err(why) = deliver::outlived(&mut tab, deliver::worked(before), until) {
             return deliver::Answer::Not {
                 why: if call.is_gone() { Why::Gone } else { why },
                 stashed: false,
             };
         }
     }
-    // Before each try: it can begin to work while the text waits. Without an
-    // answer it counts as working, and the next text waits longer.
-    deliver::deliver_until(to, message, until, &mut || {
-        let works = tab.look().map_or(true, |now| deliver::works(&now));
-        mine.store(works, Ordering::Release);
-    })
+    deliver::deliver_until(to, message, until)
 }
 
 #[cfg(test)]
