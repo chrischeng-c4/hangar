@@ -171,7 +171,7 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
 /// read after them.
 fn shown_under(folder: &Folder, shell_pid: u32, table: &[(u32, u32)]) -> Option<ClaudeSessionInfo> {
     let tree = Children::of(table).under(shell_pid);
-    match detect(folder, &tree, &process_args, &mut Transcripts::default()) {
+    match detect_in_table(folder, &tree, &process_args, &mut Transcripts::default()) {
         Detection::Found(info) => Some(info),
         Detection::Unsure(before) => before,
         _ => None,
@@ -185,8 +185,9 @@ pub(crate) enum Detection {
     Found(ClaudeSessionInfo),
     /// No Claude Code session runs under the shell.
     Gone,
-    /// A session file of the shell's tree exists but cannot be read, so
-    /// nothing is known: whatever was known before still holds.
+    /// A session file of the shell's tree exists but cannot be read, or the
+    /// process that has its id now cannot be shown to be the one that wrote it,
+    /// so nothing is known: whatever was known before still holds.
     Unknown,
     /// Claude runs in the terminal, and its conversation is elsewhere and
     /// cannot be told. It has the one the terminal had before, if any.
@@ -257,7 +258,7 @@ pub(crate) fn detect_trees(
                 } else if nothing {
                     Detection::Gone
                 } else {
-                    detect(folder, &children.under(shell), &args, transcripts)
+                    detect_in_table(folder, &children.under(shell), &args, transcripts)
                 }
             })
             .collect(),
@@ -361,13 +362,11 @@ pub(crate) struct Folder {
     starts: fn(u32) -> Option<i64>,
 }
 
-/// When the process that has `pid` now started, as [`process_start`] says it.
-fn start_now(pid: u32) -> Option<i64> {
-    let start = process_start(pid);
-    // The tables of tests name processes that this Mac does not have.
-    #[cfg(test)]
-    let start = start.or(Some(0));
-    start
+/// The tables of tests name processes that this Mac does not have: nothing is
+/// said against these, unless a test does.
+#[cfg(test)]
+fn start_or_any(pid: u32) -> Option<i64> {
+    process_start(pid).or(Some(0))
 }
 
 impl Folder {
@@ -399,7 +398,10 @@ impl Folder {
                 .join("projects"),
             files: pids.into_iter().map(|pid| (pid, read(pid))).collect(),
             unreadable,
-            starts: start_now,
+            #[cfg(not(test))]
+            starts: process_start,
+            #[cfg(test)]
+            starts: start_or_any,
         };
         files.0.insert(sessions_dir.to_owned(), kept);
         folder
@@ -439,6 +441,14 @@ impl Folder {
             }
         }
         Some(found)
+    }
+
+    /// Whether the process that has `pid` now can be the one that wrote `file`.
+    /// The id can have been free when the file was read, or since the table was.
+    fn wrote(&self, pid: u32, file: &SessionFile) -> bool {
+        (self.starts)(pid)
+            .and_then(|start| u64::try_from(start).ok())
+            .is_some_and(|start| !is_of_before(&file.path, Some(&file.json), start))
     }
 
     /// Whether the terminal of `pid` shows a conversation that cannot be told.
@@ -499,6 +509,8 @@ pub(crate) fn opened_session(args: &[String]) -> Option<String> {
 /// One `<pid>.json`, as far as it matters here. The fields beside the id are
 /// not documented: one that is missing or of another form counts as absent.
 struct SessionFile {
+    path: PathBuf,
+    json: Arc<Value>,
     info: ClaudeSessionInfo,
     started_at: u64,
     /// A job of the background service, which belongs to no process tree.
@@ -569,6 +581,7 @@ fn session_file(
         return Err(());
     };
     Ok(Some(SessionFile {
+        path: path.to_owned(),
         info: ClaudeSessionInfo {
             id: id.to_owned(),
             name: text("name").map(str::to_owned),
@@ -582,6 +595,7 @@ fn session_file(
         spare: json
             .get("spare")
             .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))),
+        json,
     }))
 }
 
@@ -782,6 +796,31 @@ fn detect(
     args: &dyn Fn(u32) -> Vec<String>,
     transcripts: &mut Transcripts,
 ) -> Detection {
+    detect_if(folder, tree, args, transcripts, &|_, _| true)
+}
+
+/// As [`detect`], for a tree from the process table. The table and the session
+/// files are not of one moment, so the process whose file is taken is asked
+/// again.
+fn detect_in_table(
+    folder: &Folder,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Detection {
+    let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
+    detect_if(folder, tree, args, transcripts, &wrote)
+}
+
+/// As [`detect`]. Nothing is known when `wrote` does not hold for the process
+/// whose file is taken.
+fn detect_if(
+    folder: &Folder,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+    wrote: &dyn Fn(u32, &SessionFile) -> bool,
+) -> Detection {
     let mut own: Option<((u64, usize), u32, &SessionFile)> = None;
     let mut helpers = Vec::new();
     let mut unreadable = false;
@@ -803,6 +842,10 @@ fn detect(
     }
     if let Some((_, pid, file)) = own {
         let resumed = opened_session(&args(pid));
+        // After its arguments, so that these are of the same process.
+        if !wrote(pid, file) {
+            return Detection::Unknown;
+        }
         let found = |info: ClaudeSessionInfo| {
             Detection::Found(ClaudeSessionInfo {
                 resumed: resumed.clone(),
@@ -999,9 +1042,13 @@ pub(crate) fn mac_start() -> Option<u64> {
 /// written, but only from before the start of the Mac: these are not exact, and
 /// a conversation that runs must not count as gone.
 fn of_an_earlier_process(path: &Path, json: Option<&Value>, pid: u32) -> bool {
-    let Some(start) = process_start(pid).and_then(|s| u64::try_from(s).ok()) else {
-        return false;
-    };
+    process_start(pid)
+        .and_then(|start| u64::try_from(start).ok())
+        .is_some_and(|start| is_of_before(path, json, start))
+}
+
+/// [`of_an_earlier_process`] for a process that started at `start`.
+fn is_of_before(path: &Path, json: Option<&Value>, start: u64) -> bool {
     if let Some(written) = json.and_then(|j| j["procStart"].as_str()) {
         return !crate::old_install::same_start(written, start * 1_000_000);
     }
@@ -2042,6 +2089,8 @@ mod tests {
     /// read, and the test says what has it when the table is read.
     const SHELL: u32 = 300_100;
     const TERMINAL: u32 = 300_101;
+    const COMMAND: u32 = 300_102;
+    const HELPER: u32 = 300_103;
     const JOB: u32 = 300_111;
     /// A second in 2023, and one long after it.
     const THEN: i64 = 1_700_000_000;
@@ -2059,8 +2108,10 @@ mod tests {
         (dir, folder)
     }
 
-    fn look(folder: &Folder) -> (Option<Vec<Detection>>, Option<ClaudeSessionInfo>) {
-        let table = [(SHELL, 1), (TERMINAL, SHELL)];
+    /// The shell runs the terminal, which runs all others of `under`.
+    fn look(folder: &Folder, under: &[u32]) -> (Option<Vec<Detection>>, Option<ClaudeSessionInfo>) {
+        let mut table = vec![(SHELL, 1), (TERMINAL, SHELL)];
+        table.extend(under.iter().map(|pid| (*pid, TERMINAL)));
         let found = detect_trees_in(
             &[SHELL],
             folder,
@@ -2088,7 +2139,7 @@ mod tests {
         for (label, body) in [("race-start", by_start.as_str()), ("race-age", by_age)] {
             let (dir, mut folder) = loaded_while_free(label, body);
             folder.starts = |_| Some(LATER);
-            assert_eq!(look(&folder), unknown(), "{body}");
+            assert_eq!(look(&folder, &[]), unknown(), "{body}");
             fs::remove_dir_all(dir.parent().unwrap()).unwrap();
         }
     }
@@ -2098,7 +2149,7 @@ mod tests {
         let body = r#"{"sessionId":"old","parkedJobId":"gone"}"#;
         let (dir, mut folder) = loaded_while_free("race-unasked", body);
         folder.starts = |_| None;
-        assert_eq!(look(&folder), unknown());
+        assert_eq!(look(&folder, &[]), unknown());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -2132,7 +2183,7 @@ mod tests {
         folder.starts = |_| Some(THEN);
         let own = info("own", None);
         assert_eq!(
-            look(&folder),
+            look(&folder, &[]),
             (Some(vec![Detection::Found(own.clone())]), Some(own))
         );
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
@@ -2148,6 +2199,7 @@ mod tests {
                     JOB,
                     r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","name":"job"}"#,
                 ),
+                (HELPER, r#"{"sessionId":"p","entrypoint":"sdk-cli"}"#),
             ],
             &["bg-a"],
         );
@@ -2160,9 +2212,41 @@ mod tests {
         folder.starts = |pid| (pid == TERMINAL).then_some(THEN);
         let job = info("bg-a", Some("job"));
         assert_eq!(
-            look(&folder),
+            look(&folder, &[HELPER, JOB]),
             (Some(vec![Detection::Found(job.clone())]), Some(job))
         );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_that_moved_is_not_followed_for_another_process() {
+        let dir = claude_folder(
+            "race-moved",
+            &[(TERMINAL, r#"{"sessionId":"fg-a"}"#), (JOB, JOB_A)],
+            &["bg-a"],
+        );
+        // One that can be followed, and one that cannot be told.
+        for last in [moved("fg-a", "bg-a"), r#"{"type":"continued-in"}"#.into()] {
+            transcript(&dir, "fg-a", &[said("user"), last]);
+            let mut folder = Folder::load(&dir);
+            assert_ne!(look(&folder, &[]), unknown());
+            folder.starts = |_| None;
+            assert_eq!(look(&folder, &[]), unknown());
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_doubt_about_the_newest_file_does_not_give_an_older_one() {
+        let old = format!(
+            r#"{{"sessionId":"old","startedAt":2,"procStart":"{}"}}"#,
+            written_at(THEN)
+        );
+        let own = r#"{"sessionId":"own","startedAt":1}"#;
+        let dir = claude_folder("race-two", &[(TERMINAL, own), (COMMAND, &old)], &[]);
+        let mut folder = Folder::load(&dir);
+        folder.starts = |_| Some(LATER);
+        assert_eq!(look(&folder, &[COMMAND]), unknown());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
