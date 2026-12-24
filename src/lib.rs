@@ -24,6 +24,7 @@ pub mod claude_session;
 mod claude_tab;
 pub mod cli;
 mod closed_tabs;
+mod composed;
 pub(crate) mod context_usage;
 #[cfg(test)]
 mod context_usage_tests;

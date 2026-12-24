@@ -40,6 +40,12 @@ fn commit(text: &str) -> ImeEvent {
     ImeEvent::Commit(text.to_owned())
 }
 
+/// The cells of the terminal show the preedit. The field takes it too, but
+/// paints it in no color, so `draws` alone says nothing here.
+fn shows_preedit(window: &Window, session: u64) -> bool {
+    window.draws(PREEDIT) && window.grid_of(session).text().contains(PREEDIT)
+}
+
 /// Nothing of a composition is left.
 fn assert_no_preedit(window: &Window, session: u64) {
     assert!(!window.composing());
@@ -48,6 +54,7 @@ fn assert_no_preedit(window: &Window, session: u64) {
         .editor(&format!("terminal-input-{session}"));
     assert!(editor.is_none_or(|editor| editor.composition().is_none()));
     assert!(!window.draws(PREEDIT), "the preedit is still drawn");
+    assert!(!window.grid_of(session).text().contains(PREEDIT));
 }
 
 #[test]
@@ -57,15 +64,18 @@ fn a_preedit_is_shown_and_sends_nothing() {
     let before = window.grid().text();
     window.preedit(PREEDIT);
     assert!(window.composing());
-    assert!(window.draws(PREEDIT));
+    assert!(shows_preedit(&window, 0));
     assert_eq!(
         window.runtime().editor("terminal-input-0").unwrap().value(),
         ""
     );
     window.settle(Duration::from_millis(200));
-    assert_eq!(window.grid().text(), before);
+    // Nothing but the preedit itself, at the cursor (issue 225).
+    let composed = before.replacen("ready\n", &format!("ready\n{PREEDIT}"), 1);
+    assert_eq!(window.grid().text(), composed);
 
     window.ime(ImeEvent::Cancel);
+    assert_eq!(window.grid().text(), before);
     assert_nothing_was_sent(&mut window, 0);
 }
 
@@ -113,9 +123,11 @@ fn a_cancel_sends_nothing_and_clears_the_preedit() {
         let mut window = Window::sh(&reads(1));
         window.see("ready");
         window.preedit(PREEDIT);
+        assert!(shows_preedit(&window, 0));
         window.ime(cancel);
         assert!(!window.composing());
         assert!(!window.draws(PREEDIT));
+        assert!(!window.grid().text().contains(PREEDIT));
         assert_nothing_was_sent(&mut window, 0);
     }
 }
@@ -163,7 +175,7 @@ fn keys_do_not_reach_the_program_during_a_preedit() {
     // Text that is not from the input method is not taken either.
     window.type_text("q");
     assert!(!window.has("session-1"));
-    assert!(window.composing() && window.draws(PREEDIT));
+    assert!(window.composing() && shows_preedit(&window, 0));
 
     window.ime(ImeEvent::Cancel);
     assert_nothing_was_sent(&mut window, 0);
@@ -219,7 +231,7 @@ fn output_during_a_preedit_keeps_it() {
 
     std::fs::write(&gate, "").unwrap();
     window.see("more");
-    assert!(window.composing() && window.draws(PREEDIT));
+    assert!(window.composing() && shows_preedit(&window, 0));
     // The preedit stays at the cursor, one row further down.
     let after = window.caret();
     assert_eq!(after.x, before.x);
@@ -248,9 +260,13 @@ fn the_exit_of_the_shell_leaves_the_preedit_harmless() {
     window.wait("exit notice", |w| w.has("shell-exit"));
     // Nothing ends the composition: the input method still has it.
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
-    assert!(window.composing() && window.draws(PREEDIT));
+    assert!(window.composing() && shows_preedit(&window, 0));
+    // A program that ended takes no keys, so there is no cursor.
+    assert_eq!(window.grid().cursor_state(), None);
     // The notice takes some rows, so the blank end of the screen is left out.
-    let screen = window.grid().text().trim_end().to_owned();
+    // The preedit goes away with the commit, and nothing comes for it.
+    let screen = window.grid().text().replace(PREEDIT, "");
+    let screen = screen.trim_end().to_owned();
     window.ime(commit("你"));
     assert_no_preedit(&window, 0);
     assert_eq!(window.grid().text().trim_end(), screen);
@@ -276,14 +292,19 @@ fn the_candidate_window_follows_the_terminal_cursor() {
     assert_eq!((caret.x, caret.y), (x, y), "at the prompt");
     assert!(caret.height > 0.);
 
-    // Within a preedit it follows the cursor of the input method.
+    // Within a preedit it is at the start of the part that is changing, and
+    // that is all of it when the input method names only a cursor (issue 225).
     window.preedit(PREEDIT);
-    assert_eq!(window.caret().x, x + 3. * 8.);
-    window.ime(ImeEvent::Preedit {
-        text: PREEDIT.to_owned(),
-        selection: Some((0, 0)),
-    });
-    assert_eq!(window.caret().x, x);
+    assert_eq!((window.caret().x, window.caret().y), (x, y));
+    // The cursor of the grid is behind it: two, two and one cell.
+    assert_eq!(cursor_at(&window), (x + 5. * 8., y));
+    for (part, cells) in [((3, 6), 2.), ((6, 8), 4.), ((0, 3), 0.), ((0, 0), 0.)] {
+        window.ime(ImeEvent::Preedit {
+            text: PREEDIT.to_owned(),
+            selection: Some(part),
+        });
+        assert_eq!(window.caret().x, x + cells * 8., "{part:?}");
+    }
     window.ime(ImeEvent::Cancel);
 
     window.enter();
@@ -447,7 +468,7 @@ fn zhuyin_typing_and_preedit_keep_their_own_keys() {
             KeyOutcome::Composing
         ));
     }
-    assert!(window.composing() && window.draws(PREEDIT));
+    assert!(window.composing() && shows_preedit(&window, 0));
     window.ime(commit("你"));
     window.type_text(".");
     window.see("end");
