@@ -65,6 +65,43 @@ pub(crate) fn detect_shown_at(
         .then_some(LinkTarget::BangCommand(block.command))
 }
 
+/// The cells of one row of the view that belong to a link. Both ends are
+/// included, and both halves of a wide character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinkCells {
+    pub row: u16,
+    pub start: u16,
+    pub end: u16,
+}
+
+/// A file that a link in the text can mean, and the cells of its text. Whether
+/// it exists is not known here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileLink {
+    pub path: PathBuf,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub cells: Vec<LinkCells>,
+}
+
+/// What an address or a path under the pointer is. [`detect_shown_at`] opens
+/// it, and the window underlines its cells while ⌘ is held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    Url {
+        url: String,
+        cells: Vec<LinkCells>,
+    },
+    /// The first one that exists is meant.
+    Files(Vec<FileLink>),
+}
+
+/// The link under a cell of the view. It reads `shown` and nothing else: not
+/// the terminal, and not the disk.
+pub(crate) fn link_at(_shown: &Snapshot, _cwd: &Path, _row: u16, _column: u16) -> Option<Link> {
+    None
+}
+
 /// Whether the terminal, as `now` has it, still shows `block` where `drawn` had
 /// it. It only decides whether to send: the command is the one drawn.
 pub(crate) fn still_shown(now: &Snapshot, drawn: &Snapshot, block: &VisibleBangBlock) -> bool {
@@ -2196,6 +2233,158 @@ mod tests {
     fn click(transport: &dyn SessionTransport, row: u16, column: u16) -> Option<LinkTarget> {
         let position = crate::cells::position(&transport.snapshot(), row, column);
         detect_at(transport, Path::new("/"), position)
+    }
+
+    /// The cells that are underlined for the pointer at a cell, and what a
+    /// click there opens.
+    fn held(shown: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<Vec<LinkCells>> {
+        match link_at(shown, cwd, row, column)? {
+            Link::Url { cells, .. } => Some(cells),
+            Link::Files(files) => {
+                let found = files.into_iter().find(|file| file.path.exists())?;
+                Some(found.cells)
+            }
+        }
+    }
+
+    /// For each cell of the view: it is underlined exactly when a click opens
+    /// an address or a file, the pointer is on the underline, and each of the
+    /// underlined cells opens the same. Returns the underlined texts.
+    fn underlines(columns: u16, rows: u16, cwd: &Path, bytes: &str) -> Vec<String> {
+        let tab = still(columns, rows, bytes);
+        let shown = tab.snapshot();
+        let mut found: Vec<Vec<LinkCells>> = Vec::new();
+        for row in 0..rows {
+            for column in 0..columns {
+                let at = |row, column| {
+                    let position = crate::cells::position(&shown, row, column);
+                    detect_shown_at(&tab, &shown, cwd, position)
+                        .filter(|target| !matches!(target, LinkTarget::BangCommand(_)))
+                };
+                let (cells, opens) = (held(&shown, cwd, row, column), at(row, column));
+                assert_eq!(cells.is_some(), opens.is_some(), "{bytes:?} {row} {column}");
+                let Some(cells) = cells else { continue };
+                let on = |c: &LinkCells| c.row == row && (c.start..=c.end).contains(&column);
+                assert!(cells.iter().any(on), "{bytes:?} {row} {column}: {cells:?}");
+                if found.contains(&cells) {
+                    continue;
+                }
+                for c in &cells {
+                    for column in c.start..=c.end {
+                        assert_eq!(at(c.row, column), opens, "{bytes:?} {c:?} {column}");
+                    }
+                }
+                found.push(cells);
+            }
+        }
+        let text = |cells: &Vec<LinkCells>| {
+            let rows = cells.iter().map(|c| {
+                shown.row(c.row)[usize::from(c.start)..=usize::from(c.end)]
+                    .iter()
+                    .filter(|cell| cell.character != '\0')
+                    .map(|cell| cell.character)
+                    .collect::<String>()
+            });
+            rows.collect::<Vec<_>>().join("|")
+        };
+        found.iter().map(text).collect()
+    }
+
+    #[test]
+    fn an_address_is_underlined_where_a_click_opens_it() {
+        let root = Path::new("/");
+        let a = "https://a.example/";
+        for (bytes, wanted) in [
+            ("nothing here", vec![]),
+            (
+                "see https://a.example/x, and more",
+                vec!["https://a.example/x"],
+            ),
+            (
+                "https://a.example/x https://b.example/y",
+                vec!["https://a.example/x", "https://b.example/y"],
+            ),
+            (
+                "[text](https://a.example/x)請看",
+                vec!["https://a.example/x"],
+            ),
+            (
+                "中文 https://a.example/wiki/中文 後",
+                vec!["https://a.example/wiki/中文"],
+            ),
+            // On three rows of 40.
+            (
+                "a https://a.example/0123456789012345678901234567890123456789012345678901234567 b",
+                vec![
+                    "https://a.example/01234567890123456789|\
+                     0123456789012345678901234567890123456789|01234567",
+                ],
+            ),
+            // The wide character does not fit in the last column.
+            (
+                "https://a.example/12345678901234567890/中文",
+                vec!["https://a.example/12345678901234567890/|中文"],
+            ),
+            // The program broke it.
+            (
+                "  https://a.example/0123456789012345678\r\n  /and/more?x=1",
+                vec![],
+            ),
+            ("! open https://a.example/x", vec!["https://a.example/x"]),
+            ("https://good。evil.com", vec![]),
+        ] {
+            assert_eq!(underlines(40, 8, root, bytes), wanted, "{bytes:?}");
+        }
+        for (bytes, wanted) in [
+            (osc(a, a), vec![a]),
+            (osc(a, "the page"), vec![]),
+            (osc("https://evil.example/", a), vec![]),
+            (osc("file:///etc/hosts", "file:///etc/hosts"), vec![]),
+            (
+                format!("{}.evil", osc("https://a.example", "https://a.example")),
+                vec![],
+            ),
+        ] {
+            assert_eq!(underlines(40, 8, root, &bytes), wanted, "{bytes:?}");
+        }
+        let long = "https://a.example/0123456789012345678901234567890123456789";
+        assert_eq!(
+            underlines(40, 8, root, &osc(long, long)),
+            ["https://a.example/0123456789012345678901|234567890123456789"]
+        );
+    }
+
+    #[test]
+    fn a_path_is_underlined_where_a_click_opens_it() {
+        let dir = scratch_dir("underlined-files");
+        std::fs::write(dir.join("main.rs"), "").unwrap();
+        std::fs::write(dir.join("中文.md"), "").unwrap();
+        let whole = format!("file://{}/main.rs", dir.display());
+        for (bytes, wanted) in [
+            ("at ./main.rs:42:7: error", vec!["./main.rs:42:7"]),
+            ("(main.rs:3) 'gone.rs'", vec!["main.rs:3"]),
+            ("FILE=main.rs, gone=./gone.rs", vec!["main.rs"]),
+            ("開 中文.md 看", vec!["中文.md"]),
+            ("中文.md:9", vec!["中文.md:9"]),
+            (whole.as_str(), vec![whole.as_str()]),
+        ] {
+            assert_eq!(underlines(200, 6, &dir, bytes), wanted, "{bytes:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_on_the_drawn_frame_is_found_without_the_disk() {
+        let shown = still(60, 6, "see ./no/such/file.rs:4").snapshot();
+        let Some(Link::Files(files)) = link_at(&shown, Path::new("/none"), 0, 8) else {
+            panic!("a path that may be a file");
+        };
+        let named = files.iter().map(|file| (file.path.as_path(), file.line));
+        let wanted = [
+            (Path::new("/none/./no/such/file.rs"), Some(4)),
+            (Path::new("/none/./no/such/file.rs:4"), None),
+        ];
+        assert_eq!(named.collect::<Vec<_>>(), wanted);
     }
 
     /// The command and whether it can run, from the screen of `bytes`.
