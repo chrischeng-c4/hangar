@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 # Part 1 is the unit tests, the doc tests and these files. Part 2 is every other
 # file in tests/, so a new file needs no change here. When the parts need
 # clearly different times on CI, move a file.
-part_1="bundle_script daemon_reopen hive move_in rush_pair start_on_show window_redraws"
+part_1="bundle_rush bundle_script control_starts daemon_reopen hive move_in rush_pair start_on_show window_redraws"
 
 list=""
 if [[ "${1:-}" == "--list" ]]; then
