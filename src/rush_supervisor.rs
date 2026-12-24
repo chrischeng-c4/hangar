@@ -186,7 +186,53 @@ fn protocol_handoff_and_rollback() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A program below `dir` that answers as the Rush of the commit `name` * 40.
+/// A rush that does not answer in time says nothing about its version. The app
+/// keeps what it knew and asks again soon, not after the usual 30 s.
+#[cfg(test)]
+#[test]
+fn a_rush_that_answers_late_changes_no_state_and_is_asked_again_soon() {
+    let dir = PathBuf::from(format!("/tmp/hv1-late-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let (old, new) = (stand_in(&dir, "a"), stand_in(&dir, "b"));
+    let previous = new.with_extension("previous");
+    symlink(old, &previous).unwrap();
+    fs::write(new.with_extension("sha"), "b".repeat(40)).unwrap();
+    // No daemon is there, so an update that is ready stays pending.
+    let running = TelemetrySnapshot {
+        ok: true,
+        state_ok: true,
+        build: json!({"build_id":"a".repeat(40),"protocol_version":2,"state_schema_version":1}),
+        ..Default::default()
+    };
+    let late = |program: &Path| {
+        let mut mark = program.as_os_str().to_owned();
+        mark.push(".late");
+        PathBuf::from(mark)
+    };
+    let soon = Instant::now().checked_sub(Duration::from_secs(3));
+
+    let mut supervisor = Supervisor::default();
+    assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
+    for program in [&new, &previous] {
+        fs::write(late(program), "").unwrap();
+        supervisor.check = None;
+        let state = supervisor.tick(&dir, &new, &running);
+        assert_eq!(state, "Update pending", "{} is late", program.display());
+        fs::remove_file(late(program)).unwrap();
+    }
+
+    // Late at the first question: nothing is known yet.
+    let mut supervisor = Supervisor::default();
+    fs::write(late(&new), "").unwrap();
+    assert_eq!(supervisor.tick(&dir, &new, &running), "Unavailable");
+    fs::remove_file(late(&new)).unwrap();
+    supervisor.check = soon;
+    assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A program below `dir` that answers as the Rush of the commit `name` * 40,
+/// and too late while there is a file `<program>.late`.
 #[cfg(test)]
 fn stand_in(dir: &Path, name: &str) -> PathBuf {
     let fixture = dir.join("daemon.py");
@@ -199,6 +245,7 @@ fn stand_in(dir: &Path, name: &str) -> PathBuf {
         format!(
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
+  [ -e "$0.late" ] && exec sleep 5
   echo '{info}'
   exit 0
 fi

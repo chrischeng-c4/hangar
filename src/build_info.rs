@@ -301,6 +301,49 @@ mod restart_probe_tests {
 }
 
 #[cfg(test)]
+mod revision_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A rush of the commit `c` * 40. `first` runs before each answer.
+    fn rush(name: &str, first: &str, after: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rusterm-revision-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rush");
+        let commit = "c".repeat(40);
+        let script = format!(
+            "#!/bin/sh\n{first}\nif [ \"$2\" = --json ]; then\n  \
+             echo '{{\"version\":\"0.9.0\",\"git_sha\":\"{commit}\",\"dirty\":false}}'\n\
+             else\n  echo 'rush 0.9.0'\nfi\n{after}\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The line for people has no commit, so it is no second try for the commit.
+    #[test]
+    fn a_rush_that_is_late_once_still_says_its_commit() {
+        let path = rush(
+            "late",
+            r#"mkdir "$0.asked" 2>/dev/null && exec sleep 5"#,
+            "",
+        );
+        assert_eq!(revision(&path), Some("c".repeat(40)));
+    }
+
+    /// Any program that the app starts at the same moment on another thread can
+    /// get a copy of the open output, and keeps it for as long as it runs.
+    #[test]
+    fn an_answer_counts_while_another_program_holds_the_output_open() {
+        let path = rush("held", "", "sleep 5 &");
+        assert_eq!(revision(&path), Some("c".repeat(40)));
+    }
+}
+
+#[cfg(test)]
 mod version_query_tests {
     use super::*;
 
