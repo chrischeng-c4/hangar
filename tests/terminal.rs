@@ -342,6 +342,7 @@ fn scrollback_is_bounded_and_can_be_viewed() {
 fn a_view_that_is_scrolled_up_stays_while_a_part_of_the_screen_scrolls() {
     // A file says when to go on: a key would move the view itself.
     let go_on = PathBuf::from(format!("/tmp/hg-part-{}", std::process::id()));
+    let _ = std::fs::remove_file(&go_on);
     let mut options = options(concat!(
         "i=1; while [ $i -le 15 ]; do echo line$i; i=$((i+1)); done; printf '\\033]0;ready\\007'; ",
         "until [ -e \"$GO_ON\" ]; do sleep 0.02; done; printf '\\033[3;8r\\033[8;1H'; ",

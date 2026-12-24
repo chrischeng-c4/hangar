@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Row, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags, LineLength};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
@@ -249,8 +249,21 @@ pub(super) struct Screen {
     /// The status that was last passed on.
     told: Option<ProgramStatus>,
     colors: Option<DefaultColors>,
+    /// Where the view of the main screen stood before the last output.
+    view: Option<View>,
     /// The last snapshot. `None` after a change.
     cached: Option<Arc<Snapshot>>,
+}
+
+/// A view that is scrolled up: how far, and the row at its top.
+///
+/// The row is known by the address of its cells, which it keeps when it moves
+/// in the history. The address is only compared. A row that leaves the history
+/// is used again for a new line, so what it holds must be the same too.
+struct View {
+    offset: usize,
+    address: usize,
+    top: Row<TermCell>,
 }
 
 impl Screen {
@@ -274,7 +287,57 @@ impl Screen {
             marks: Marks::default(),
             told: None,
             colors,
+            view: None,
             cached: None,
+        }
+    }
+
+    /// The row at the top of a view that is `offset` lines up, and the address
+    /// of its cells.
+    fn top_of(&self, offset: usize) -> (usize, &Row<TermCell>) {
+        let row = &self.term.grid()[Line(-(offset as i32))];
+        (std::ptr::from_ref(&row[Column(0)]).addr(), row)
+    }
+
+    /// Has the terminal carry out some output, and keeps a view that is
+    /// scrolled up on its lines.
+    ///
+    /// `alacritty_terminal` moves such a view up by each line that scrolls, also
+    /// when only a part of the screen below the top row does. Then no line goes
+    /// into the history, the view drifts away, and in the end it is above the
+    /// oldest line, where there is nothing to read. The other screen has no
+    /// history, so the view of the main one is put right on the way back. After
+    /// a new size in between it is only kept inside the history.
+    fn output(&mut self, run: impl FnOnce(&mut Term<Events>)) {
+        if !self.alternate() {
+            let offset = self.term.grid().display_offset();
+            self.view = (offset > 0).then(|| {
+                let (address, top) = self.top_of(offset);
+                View {
+                    offset,
+                    address,
+                    top: top.clone(),
+                }
+            });
+        }
+        run(&mut self.term);
+        if self.alternate() {
+            return;
+        }
+        let grid = self.term.grid();
+        let (now, history) = (grid.display_offset(), grid.history_size());
+        let right = match &self.view {
+            // Lines only go up, and never further than the terminal says.
+            Some(view) if now > view.offset => (view.offset..=now.min(history))
+                .rev()
+                .find(|&offset| self.top_of(offset) == (view.address, &view.top))
+                // It left the history, so the oldest lines are the nearest.
+                .unwrap_or(history),
+            _ => now.min(history),
+        };
+        if right != now {
+            self.term
+                .scroll_display(Scroll::Delta(right as i32 - now as i32));
         }
     }
 
@@ -293,7 +356,7 @@ impl Screen {
             // Up to the end of a sequence, so that its answer keeps its place
             // among those of the terminal.
             let (count, signal) = parser.status.read(bytes);
-            parser.ansi.advance(&mut self.term, &bytes[..count]);
+            self.output(|term| parser.ansi.advance(term, &bytes[..count]));
             self.keyboard
                 .sync_alt_screen(self.term.mode().contains(TermMode::ALT_SCREEN));
             self.cached = None;
@@ -393,7 +456,7 @@ impl Screen {
 
     /// Show a synchronized update that the program did not finish in time.
     pub(super) fn end_sync(&mut self, parser: &mut Parser) -> Vec<u8> {
-        parser.ansi.stop_sync(&mut self.term);
+        self.output(|term| parser.ansi.stop_sync(term));
         self.cached = None;
         self.handle_events()
     }
@@ -498,6 +561,8 @@ impl Screen {
 
     pub(super) fn resize(&mut self, size: Size) {
         self.size = size;
+        // The rows can be other ones after this.
+        self.view = None;
         self.term.resize(size);
         self.cached = None;
     }
@@ -1070,6 +1135,19 @@ mod tests {
             &format!("{PART}x\n\x1b[r\x1b[10;1H{whole}"),
         );
         assert_eq!(view(&mut screen), (6, 6, lines(5)));
+    }
+
+    #[test]
+    fn a_view_does_not_take_a_new_line_for_its_own() {
+        // The rows of the grid are used again after about a thousand lines, and
+        // one of these counts puts the row of the view back where it was.
+        for count in 1000..1030 {
+            let (mut screen, mut parser) = printed(15, 6);
+            screen.scroll(2);
+            print(&mut screen, &mut parser, &"new\r\n".repeat(count));
+            let new = ["new".to_owned(), "new".to_owned()];
+            assert_eq!(view(&mut screen), (6, 6, new), "{count}");
+        }
     }
 
     #[test]
