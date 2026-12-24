@@ -2501,3 +2501,23 @@ fn a_worktree_goes_to_the_same_place_from_the_command_and_mcp() {
         }
     }
 }
+
+/// A window without `rustermd` starts the shell itself (#268).
+#[test]
+fn without_rustermd_a_folder_that_is_gone_does_not_hide_the_older_closed_tabs() {
+    let dir = TempDir::new("gone");
+    let mut win = ControlWindow::open("gone", None);
+    let [older, gone] = ["older", "gone"].map(|name| dir.path().join(name));
+    for folder in [&older, &gone] {
+        fs::create_dir(folder).unwrap();
+        let tab = win.rpc_ok("tab.open", json!({"cwd": folder}));
+        let named = json!({"session_id": tab["session_id"], "force": true});
+        win.rpc_ok("tab.close", named);
+    }
+    fs::remove_dir(&gone).unwrap();
+    let failed = win.rpc_ok("tab.reopen", json!({}));
+    assert!(failed["shell_error"].is_string(), "{failed}");
+    let next = win.rpc_ok("tab.reopen", json!({}));
+    assert!(next["shell_error"].is_null(), "{next}");
+    assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
+}

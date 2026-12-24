@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rusterm::discover::{ensure_worktree_within, WorktreeLayout};
 
@@ -178,6 +178,8 @@ fn a_worktree_that_git_did_not_finish_is_refused_and_not_touched() {
     assert!(error.contains(place.to_str().unwrap()), "{error}");
     assert!(error.contains("not complete"), "{error}");
     assert!(error.contains("Look into the folder"), "{error}");
+    // Somebody could remove a checkout that is being made.
+    assert!(error.contains("can still be at work"), "{error}");
     assert!(!error.contains("-f"), "{error}");
     assert!(place.join(".git").exists(), "it was touched");
 }
@@ -202,6 +204,50 @@ fn two_calls_for_one_worktree_both_get_it_when_it_is_complete() {
             call.join().expect("a call");
         }
     });
+}
+
+/// The files are there before the hook runs, and an agent must not start in a
+/// folder that the hook still sets up.
+#[test]
+fn a_new_worktree_is_not_taken_while_its_hook_runs() {
+    let repo = Repo::new();
+    let (begun, done) = (repo.root.join("begun"), repo.root.join("done"));
+    let (first, last) = (begun.display(), done.display());
+    repo.hook(&format!("touch '{first}'; sleep 2; touch '{last}'"));
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| repo.ensure(PLENTY, "same"));
+        let deadline = Instant::now() + PLENTY;
+        while !begun.exists() {
+            assert!(Instant::now() < deadline, "no hook");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(repo.ensure(PLENTY, "same"), Ok(repo.place("same")));
+        assert!(done.exists(), "taken before the hook was done");
+        one.join().expect("a call").expect("made");
+    });
+}
+
+/// Another one is being made in the same repository.
+#[test]
+fn an_old_worktree_is_taken_at_once_and_a_new_one_when_nobody_makes_one() {
+    let repo = Repo::new();
+    for name in ["old", "new"] {
+        assert_eq!(repo.ensure(PLENTY, name), Ok(repo.place(name)));
+    }
+    let short = Duration::from_millis(300);
+    assert_eq!(repo.ensure(short, "new"), Ok(repo.place("new")));
+    let link = fs::File::options()
+        .append(true)
+        .open(repo.place("old").join(".git"))
+        .unwrap();
+    let made = SystemTime::now() - Duration::from_secs(3600);
+    link.set_modified(made).unwrap();
+    let common = fs::File::open(repo.main.join(".git")).unwrap();
+    // SAFETY: the file is open.
+    assert_eq!(unsafe { libc::flock(common.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(repo.ensure(short, "old"), Ok(repo.place("old")));
+    let error = repo.ensure(short, "new").expect_err("it may be this one");
+    assert!(error.contains("another worktree"), "{error}");
 }
 
 /// It has the output of git open, and it must not have the lock.

@@ -2828,6 +2828,9 @@ fn format_tab_reopen<W: Write>(result: &Value, out: &mut W) {
         }
         _ => write_pretty_fallback(result, out),
     }
+    if let Some(error) = result["shell_error"].as_str() {
+        let _ = writeln!(out, "Its shell did not start: {error}");
+    }
 }
 
 fn format_tab_closed<W: Write>(result: &Value, out: &mut W) {

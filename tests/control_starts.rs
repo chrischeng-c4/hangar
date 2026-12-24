@@ -6,6 +6,7 @@ mod support;
 
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -336,6 +337,30 @@ fn after_a_time_out_no_shell_is_left_without_a_tab() {
     shells_become(&mut app, 1);
     // For the worktree none was asked for.
     assert_eq!(app.daemon.asked("spawn_session", None), before + 1);
+}
+
+/// The worktree is complete, and the call waits for another one.
+#[test]
+fn the_time_out_for_a_new_worktree_that_is_there_says_what_it_waits_for() {
+    empty_home();
+    let folder = Folder::new();
+    let repo = folder.repo(0);
+    let mut app = App::open("another");
+    app.settle();
+    let side = json!({"cwd": repo, "worktree": "side", "focus": false});
+    app.call("tab.open", side.clone());
+    let common = fs::File::open(folder.0.join("repo/.git")).unwrap();
+    // SAFETY: the file is open.
+    assert_eq!(unsafe { libc::flock(common.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let asked = app.begin("tab.open", side);
+    let error = app.end(&asked).expect_err("a time-out");
+    let place = folder.0.join("repo-wt/side");
+    let there = format!("the worktree {} is there", place.display());
+    assert!(error.contains(&there), "{error}");
+    let waits = "waits because a worktree of this repository is being made";
+    assert!(error.contains(waits), "{error}");
+    assert!(!error.contains("git still works on"), "{error}");
+    assert!(error.contains("no tab was made yet"), "{error}");
 }
 
 /// A script that sends and leaves.
@@ -776,4 +801,104 @@ fn the_saved_file_keeps_the_shown_tab_while_an_earlier_one_is_reopened() {
     assert_eq!(workspace["tabs"][selected]["tab_id"], shown, "{workspace}");
     app.daemon.release();
     app.end(&asked).expect("opened");
+}
+
+/// A worktree that was removed is an everyday case. `rustermd` says why there
+/// is no shell, and would say it each time (#268).
+#[test]
+fn a_closed_tab_whose_folder_is_gone_does_not_hide_the_older_ones() {
+    empty_home();
+    let folder = Folder::new();
+    let file = folder.0.join("workspaces.json");
+    let (older, gone) = (folder.sub("older"), folder.sub("gone"));
+    let id = "11111111-1111-4111-8111-111111111111";
+    let talk = "99999999-9999-4999-8999-999999999999";
+    let saved = json!({
+        "version": 1, "selected": 0,
+        "workspaces": [{"name": "home", "folder": null, "selected": 0, "tabs": [
+            {"folder": folder.0, "tab_id": "22222222-2222-4222-8222-222222222222"},
+            {"folder": gone, "tab_id": id, "claude_session_id": talk, "session_name": "talk"},
+        ]}],
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+    let mut app = App::keeping("gone-reopen", Clipboard::memory(), Some(file), |_| {});
+    app.settle();
+    open_and_close(&mut app, "home", &older);
+    app.call("tab.close", json!({"session_id": id, "force": true}));
+    app.settle();
+    assert_eq!(closed_paths(&mut app), [gone.clone(), older.clone()]);
+    fs::remove_dir_all(&gone).unwrap();
+
+    let failed = app.call("tab.reopen", json!({}));
+    let why = failed["shell_error"].as_str().expect("the reason");
+    assert!(!why.is_empty() && failed["session_id"].is_u64(), "{failed}");
+    assert!(failed["claude_resume"].is_null(), "{failed}");
+    assert_eq!(closed_paths(&mut app), [older.as_str()]);
+    let list = app.ask("tab.list");
+    let all = list["tabs"].as_array().expect("tabs").iter();
+    let back: Vec<_> = all.filter(|tab| tab["tab_id"] == id).collect();
+    assert_eq!(back.len(), 1, "{list}");
+    assert_eq!(back[0]["session_id"], failed["session_id"]);
+    assert_eq!(back[0]["claude_session_id"], talk);
+    assert_eq!(back[0]["session_name"], "talk");
+    app.harness.draw();
+    assert!(app.harness.runtime().dom().by_id("try-again").is_some());
+
+    let next = app.call("tab.reopen", json!({}));
+    assert!(next["shell_error"].is_null(), "{next}");
+    assert!(closed_paths(&mut app).is_empty());
+    let list = app.ask("tab.list");
+    let mut all = list["tabs"].as_array().expect("tabs").iter();
+    let tab = all.find(|tab| tab["session_id"] == next["session_id"]);
+    assert_eq!(tab.expect("the tab")["path"], json!(older));
+}
+
+/// The entry is on its way to a thread that never runs.
+#[test]
+fn without_a_thread_a_closed_tab_is_in_the_list_again() {
+    empty_home();
+    let folder = Folder::new();
+    let (older, last) = (folder.sub("older"), folder.sub("last"));
+    let mut app = App::open("no-thread");
+    for path in [&older, &last] {
+        open_and_close(&mut app, "home", path);
+    }
+    app.settle();
+    rusterm::control::refuse_the_next_thread();
+    let asked = app.begin("tab.reopen", json!({}));
+    let error = app.end(&asked).expect_err("no thread");
+    assert!(error.contains("cannot start a thread"), "{error}");
+    // It is there when the caller has the answer.
+    assert_eq!(closed_paths(&mut app), [last, older]);
+    let again = app.call("tab.reopen", json!({}));
+    assert!(again["shell_error"].is_null(), "{again}");
+}
+
+/// What the error says is true when the caller reads it.
+#[test]
+fn the_time_out_of_a_reopen_says_where_the_tab_is() {
+    empty_home();
+    let folder = Folder::new();
+    let (older, last) = (folder.sub("older"), folder.sub("last"));
+    let mut app = App::open("where");
+    for path in [&older, &last] {
+        open_and_close(&mut app, "home", path);
+    }
+    app.settle();
+    app.daemon.hold(&["spawn_session"], HELD);
+    let asked = app.begin("tab.reopen", json!({}));
+    let error = app.end(&asked).expect_err("a time-out");
+    assert_eq!(closed_paths(&mut app), [older.as_str()]);
+    assert!(
+        error.contains("goes back to the list of closed tabs when"),
+        "{error}"
+    );
+    assert!(error.contains("next older"), "{error}");
+    app.daemon.release();
+    let deadline = Instant::now() + PATIENCE;
+    while closed_paths(&mut app).len() < 2 {
+        assert!(Instant::now() < deadline, "not in the list again");
+        app.serve(Duration::from_millis(20));
+    }
+    assert_eq!(closed_paths(&mut app), [last, older]);
 }

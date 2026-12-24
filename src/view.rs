@@ -58,7 +58,9 @@ const QUICK_TAB_SIZE: f32 = 28.;
 const TAB_LIST_WIDTH: f32 = 280.;
 const TAB_LIST_REOPEN_FOOTER_HEIGHT: f32 = 37.;
 const TAB_MENU_WIDTH: f32 = 176.;
-const WORKSPACE_MENU_WIDTH: f32 = 196.;
+/// "Unpin workspace" with its symbol and its checkmark needs 225. Surface counts
+/// each entry as one line, so an entry of two lines cuts off the last one.
+const WORKSPACE_MENU_WIDTH: f32 = 228.;
 const WORKSPACE_SORT_MENU_WIDTH: f32 = 188.;
 pub(crate) const TAB_ROW_HEIGHT: f32 = 36.;
 

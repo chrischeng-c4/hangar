@@ -163,9 +163,9 @@ impl Click {
     pub(crate) fn line(&self) -> Result<(String, String), State> {
         let (mut guard, free) = self.free()?;
         if !resume_once::bring(&mut guard, &self.places, &self.binding, &free) {
-            return Err(State::Unknown);
+            return Err(guard.unknown(&self.id));
         }
-        let line = resume_line(&free.end).ok_or(State::Unknown)?;
+        let line = resume_line(&free.end).ok_or_else(|| guard.unknown(&self.id))?;
         Ok((free.end, self.binding.auth_source.claude_line(&line)))
     }
 }
