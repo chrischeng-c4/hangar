@@ -371,14 +371,20 @@ pub(crate) type Starts = Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>;
 /// Asks the processes of this Mac.
 #[cfg(not(test))]
 pub(crate) fn starts() -> Starts {
-    Arc::new(process_start)
+    starts_of(process_start)
+}
+
+/// Asks `ask` for the start of a process.
+fn starts_of(ask: fn(u32) -> Option<i64>) -> Starts {
+    Arc::new(ask)
 }
 
 /// The tables of tests name processes that this Mac does not have: nothing is
 /// said against these, unless a test does.
 #[cfg(test)]
 pub(crate) fn starts() -> Starts {
-    Arc::new(|pid| process_start(pid).or(Some(0)))
+    let ask = starts_of(process_start);
+    Arc::new(move |pid| ask(pid).or(Some(0)))
 }
 
 impl Folder {

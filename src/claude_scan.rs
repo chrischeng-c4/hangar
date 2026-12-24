@@ -44,6 +44,15 @@ const PERIOD: Duration = Duration::from_secs(5);
 /// The shell pid of each daemon session, or `None` when the daemon cannot be
 /// asked. One call serves a whole pass.
 pub(crate) type Shells = Arc<dyn Fn() -> Option<HashMap<SessionId, u32>> + Send + Sync>;
+/// The shells that `status` lists.
+pub(crate) fn shells_of(status: &DaemonStatus) -> HashMap<SessionId, u32> {
+    status
+        .sessions
+        .iter()
+        .filter_map(|info| info.pid.map(|pid| (info.id, pid)))
+        .collect()
+}
+
 /// The process table: `(pid, ppid)` pairs.
 pub(crate) type Table = Arc<dyn Fn() -> Vec<(u32, u32)> + Send + Sync>;
 /// The value a tab shows: shared with its `Live`, which keeps it alive.
@@ -805,6 +814,7 @@ impl ScanLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::ExitStatus;
     use std::fs;
 
     #[test]
@@ -821,7 +831,7 @@ mod tests {
         assert_eq!(missing, ["waits", "also-waits"]);
     }
 
-    fn scratch(label: &str) -> PathBuf {
+    pub(super) fn scratch(label: &str) -> PathBuf {
         let dir = PathBuf::from(format!(
             "/tmp/hg-claude-scan-{}-{label}",
             std::process::id()
@@ -831,7 +841,7 @@ mod tests {
         dir
     }
 
-    fn info(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
+    pub(super) fn info(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
         ClaudeSessionInfo {
             id: id.to_owned(),
             name: name.map(str::to_owned),
@@ -839,18 +849,47 @@ mod tests {
         }
     }
 
-    fn slot(value: Option<ClaudeSessionInfo>) -> Slot {
+    pub(super) fn slot(value: Option<ClaudeSessionInfo>) -> Slot {
         Arc::new(Mutex::new(value))
     }
 
-    fn value(slot: &Slot) -> Option<ClaudeSessionInfo> {
+    pub(super) fn value(slot: &Slot) -> Option<ClaudeSessionInfo> {
         slot.lock().unwrap().clone()
     }
 
     /// A daemon that answers with these shell pids.
     fn daemon(pids: &[(SessionId, u32)]) -> Shells {
-        let pids: HashMap<SessionId, u32> = pids.iter().copied().collect();
-        Arc::new(move || Some(pids.clone()))
+        listed(
+            &pids
+                .iter()
+                .map(|&(id, pid)| (id, pid, None))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A daemon that answers with these shells: their pids, and how they ended.
+    pub(super) fn listed(shells: &[(SessionId, u32, Option<ExitStatus>)]) -> Shells {
+        let sessions = shells.iter().map(|&(id, pid, exit)| SessionInfo {
+            binding: crate::profiles::Binding::default(),
+            id,
+            tab_id: None,
+            workspace: "home".to_owned(),
+            folder: PathBuf::from("/p"),
+            branch: None,
+            fallback: None,
+            pid: Some(pid),
+            exit,
+            status: None,
+            user_input_seq: 0,
+        });
+        let status = DaemonStatus {
+            protocol_version: 1,
+            daemon_pid: 1,
+            uptime_secs: 1,
+            sessions: sessions.collect(),
+            layout: None,
+        };
+        Arc::new(move || Some(shells_of(&status)))
     }
 
     /// A daemon that cannot be asked.
@@ -873,7 +912,7 @@ mod tests {
         })
     }
 
-    fn scanner_for(dir: &std::path::Path, shells: Shells) -> Scanner {
+    pub(super) fn scanner_for(dir: &std::path::Path, shells: Shells) -> Scanner {
         let scanner = Scanner::new(shells, three_trees());
         scanner.set_dir(dir.to_path_buf());
         scanner
@@ -1181,7 +1220,7 @@ mod tests {
         let shells: Shells = Arc::new(move || {
             let _ = entered.send(());
             let _ = held.lock().unwrap().recv();
-            Some(HashMap::from([(1, 100)]))
+            daemon(&[(1, 100)])()
         });
         let scanner = Arc::new(scanner_for(&dir, shells));
         let a = slot(None);
