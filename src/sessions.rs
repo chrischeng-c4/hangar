@@ -1323,6 +1323,14 @@ impl Sessions {
                 .is_some_and(|scan| scan.scanner().unreachable())
     }
 
+    /// Whether the sampler runs at the rate of the open telemetry panel.
+    #[cfg(test)]
+    pub(crate) fn telemetry_sampling(&self) -> bool {
+        self.sys_metrics
+            .as_ref()
+            .is_some_and(SysMetricsSampler::is_panel_open)
+    }
+
     pub fn set_telemetry_open(&self, open: bool) {
         if let Some(daemon) = &self.daemon {
             daemon

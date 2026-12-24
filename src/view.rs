@@ -2024,6 +2024,10 @@ fn context_row(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
 
 /// Below this width the shortcut bar shows the short list.
 const NARROW: f32 = 1000.;
+/// From this width the shortcut bar has room for the keys of the profiles too,
+/// and beside a hint for Escape from the second one.
+const ROOM_FOR_PROFILES: f32 = 1180.;
+const ROOM_WITH_ESCAPE: f32 = 1280.;
 
 fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
     let mut hint_pairs = vec![
@@ -2035,6 +2039,14 @@ fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
         ("⌘F", "Find"),
         ("⌘I", "Inspector"),
     ];
+    let room = if app.telemetry_open || app.search_open {
+        ROOM_WITH_ESCAPE
+    } else {
+        ROOM_FOR_PROFILES
+    };
+    if app.profiles().len() > 1 && app.window.0 >= room {
+        hint_pairs.insert(4, ("⌃⌘1-9", "Profile"));
+    }
     // A narrow window has no room for all of them beside the size.
     if app.window.0 < NARROW {
         hint_pairs.retain(|(keys, _)| ["⌘T", "⌘P", "⌘J", "⌘I"].contains(keys));

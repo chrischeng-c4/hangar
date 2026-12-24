@@ -257,6 +257,7 @@ impl Rusterm {
         self.workspace_sort_menu = false;
         self.search_open = false;
         self.search_query.clear();
+        self.search_match = (0, 0);
         self.telemetry_open = false;
         self.hive = None;
         self.moves += 1;
