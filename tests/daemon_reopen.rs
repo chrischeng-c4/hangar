@@ -210,7 +210,11 @@ fn state_of(pid: libc::pid_t) -> String {
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .unwrap();
-    String::from_utf8_lossy(&shown.stdout).trim().to_owned()
+    let state = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+    // `ps` ends with 1 and says nothing when there is no such process.
+    let none = shown.status.code() == Some(1) && shown.stderr.is_empty();
+    assert!(none || !state.is_empty(), "ps does not work: {shown:?}");
+    state
 }
 
 /// A program that has ended keeps its process id until its parent, or the system
