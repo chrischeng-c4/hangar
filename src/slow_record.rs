@@ -39,6 +39,8 @@ struct Line {
     /// The time of day at `ended`.
     at: SystemTime,
     tab: Option<u64>,
+    /// How long the thread of a turn really ran.
+    cpu: Option<Duration>,
     times: Vec<(&'static str, Duration)>,
     /// The named parts of a turn.
     parts: Vec<(&'static str, Duration)>,
@@ -137,6 +139,7 @@ impl Line {
             ended,
             at: SystemTime::now(),
             tab: None,
+            cpu: None,
             times: Vec::new(),
             parts: Vec::new(),
             lost: 0,
@@ -152,6 +155,9 @@ impl Line {
         put("at", time_text(self.at).into());
         put("stage", self.stage.into());
         put("ms", ms(self.ended - self.began).into());
+        if let Some(cpu) = self.cpu {
+            put("cpu", ms(cpu).into());
+        }
         put("load", load().into());
         if let Some(tab) = self.tab {
             put("tab", tab.into());
@@ -268,10 +274,28 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
     file.write_all(line.as_bytes())
 }
 
+fn clock(which: libc::clockid_t) -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: macOS knows the clocks that are asked for here, and the pointer
+    // is to a local.
+    unsafe { libc::clock_gettime(which, &mut now) };
+    let second = u64::try_from(now.tv_sec).unwrap_or_default();
+    Duration::new(second, u32::try_from(now.tv_nsec).unwrap_or_default())
+}
+
+/// How long this thread has run on a processor so far.
+fn thread_ran() -> Duration {
+    clock(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
 /// The turn of a thread that goes on now.
 struct Turn {
     record: Record,
-    began: Option<Instant>,
+    /// When it began, and how long the thread had run until then.
+    began: Option<(Instant, Duration)>,
     /// Nobody could see the window at the end of the turn before.
     was_hidden: bool,
     /// Counts the turns, so that a part knows whether it began in this one.
@@ -293,7 +317,7 @@ fn in_turn<T>(act: impl FnOnce(&mut Turn) -> T) -> Option<T> {
 
 fn turn_begins() {
     in_turn(|turn| {
-        turn.began = Some(Instant::now());
+        turn.began = Some((Instant::now(), thread_ran()));
         turn.number += 1;
         turn.open.clear();
         turn.done.clear();
@@ -307,7 +331,7 @@ fn turn_ends() {
         if hidden {
             shared.hides.fetch_add(1, Ordering::AcqRel);
         }
-        let Some(began) = turn.began.take() else {
+        let Some((began, had_run)) = turn.began.take() else {
             return;
         };
         let now = Instant::now();
@@ -317,6 +341,7 @@ fn turn_ends() {
             return;
         }
         let mut line = Line::new("turn", began, now);
+        line.cpu = Some(thread_ran().saturating_sub(had_run));
         let named: Duration = turn.done.iter().map(|(_, time)| *time).sum();
         turn.done.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         let parts = turn.done.iter().take(MOST_PARTS);
@@ -872,14 +897,7 @@ mod macos {
             return Duration::ZERO;
         }
         // The clock of the time stamp: seconds since the start, without sleep.
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: the clock is one that macOS knows, and the pointer is to a
-        // local.
-        unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) };
-        let now = now.tv_sec as f64 + now.tv_nsec as f64 / 1e9;
+        let now = super::clock(libc::CLOCK_UPTIME_RAW).as_secs_f64();
         Duration::try_from_secs_f64(now - at).unwrap_or_default()
     }
 }

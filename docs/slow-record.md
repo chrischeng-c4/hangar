@@ -11,7 +11,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 ```
 
 ```json
-{"at":"2026-12-24T16:20:57.123+08:00","stage":"turn","ms":312,"load":74.2,"parts":{"control tab.list":250,"view":40},"rest":22}
+{"at":"2026-12-24T16:20:57.123+08:00","stage":"turn","ms":312,"cpu":295,"load":74.2,"parts":{"control tab.list":250,"view":40},"rest":22}
 {"at":"2026-12-24T16:20:58.004+08:00","stage":"key to rustermd","ms":420,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417}
 {"at":"2026-12-24T16:20:58.301+08:00","stage":"key to picture","ms":717,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417,"program":20,"reader":260,"window":17}
 {"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
@@ -19,7 +19,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 `at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
 
-**`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `parts` has up to four names with the most time, each without the parts inside it:
+**`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `cpu` is how long the thread really ran in that time. Near `ms`, it had much to do, and `parts` says what. Far below `ms`, it did not run: it waited for a lock, a file or another program, or macOS gave the processor to others. Then a part with much time is only where the thread stood, not what is slow. `parts` has up to four names with the most time, each without the parts inside it, and in the same time as `ms`:
 
 | Name | What it is |
 | --- | --- |

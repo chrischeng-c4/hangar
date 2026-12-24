@@ -93,6 +93,32 @@ fn time_without_a_name_is_the_rest() {
     assert!(ms(&line["rest"]) >= LATE.as_millis(), "{line}");
 }
 
+/// Whether the thread had much to do or did not get the processor.
+#[test]
+fn a_late_turn_has_the_time_that_its_thread_really_ran() {
+    let folder = Folder::new("cpu");
+    watch(&Record::start(folder.file()).unwrap());
+    turn(|| sleep(LATE));
+    let waits = first(&folder.file());
+    assert!(ms(&waits["cpu"]) < 50, "{waits}");
+    turn(|| {
+        let _busy = part("save");
+        // SAFETY: the clock is one that macOS knows.
+        let ran = || unsafe {
+            let mut now: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now);
+            Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+        };
+        let start = ran();
+        while ran() - start < LATE {}
+    });
+    let busy = until("the second line", || {
+        read(&folder.file()).into_iter().nth(1)
+    });
+    assert!(ms(&busy["cpu"]) >= LATE.as_millis(), "{busy}");
+    assert!(ms(&busy["cpu"]) <= ms(&busy["ms"]), "{busy}");
+}
+
 #[test]
 fn a_turn_in_time_and_a_part_outside_a_turn_write_nothing() {
     let folder = Folder::new("quick");
