@@ -44,7 +44,7 @@ One worktree at a time is made in each repository, also together with `tab open 
 
 ### A worktree that is not complete
 
-git that was killed while it made a worktree leaves the folder, and `tab open --worktree` and the tab picker do not use it. It is known by the state of the worktree's own git folder (`.git/worktrees/<name>`): it has a `locked` file with a reason, and no `index`. git locks a worktree while it makes it and writes the index when all files are there. The words of the reason are not read, because git translates them.
+git that was killed while it made a worktree leaves the folder, and `tab open --worktree` and the tab picker do not use it. It is known by the state of the worktree's own git folder (`.git/worktrees/<name>`): it has a `locked` file with a reason, and no `index`. git locks a worktree while it makes it and writes the index when all files are there. The words of the reason are not read, because git translates them. git can still be at work there, for example when somebody runs it by hand, so the refusal says that first, and names no command that removes the folder.
 
 A worktree that somebody locked (`git worktree lock`, with or without a reason) has its index and is used. One case is refused that is complete in its own way: a worktree made with `git worktree add --no-checkout --lock --reason <text>` has no index either.
 

@@ -322,6 +322,16 @@ impl Asker {
         folder: Option<&Path>,
         workspace: Option<&str>,
     ) -> Result<SessionInfo, String> {
+        let shell = self.ask_why(folder, workspace);
+        shell.map_err(|error| error.to_string())
+    }
+
+    /// [`Self::ask`], with the kind of the error.
+    pub(crate) fn ask_why(
+        self,
+        folder: Option<&Path>,
+        workspace: Option<&str>,
+    ) -> std::io::Result<SessionInfo> {
         let Self {
             client,
             window,
@@ -333,8 +343,7 @@ impl Asker {
         if let Some(workspace) = workspace {
             workspace.clone_into(&mut request.workspace);
         }
-        let shell = client.spawn_until(request, &mut || window.strong_count() == 0);
-        shell.map_err(|error| error.to_string())
+        client.spawn_until(request, &mut || window.strong_count() == 0)
     }
 }
 

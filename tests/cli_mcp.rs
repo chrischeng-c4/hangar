@@ -984,7 +984,11 @@ fn mcp_handshake_tools_list_and_calls_against_mock_socket() {
     let actual_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(actual_names, expected_names);
     for tool in tools {
-        assert!(!tool["description"].as_str().unwrap().is_empty());
+        let description = tool["description"].as_str().unwrap();
+        assert!(!description.is_empty());
+        if tool["name"] == "rusterm_reopen_tab" {
+            assert!(description.contains("shell_error"), "{description}");
+        }
         assert_eq!(tool["inputSchema"]["type"], json!("object"));
         assert!(tool["inputSchema"]["properties"].is_object());
     }
@@ -1378,6 +1382,36 @@ fn cli_tab_reopen_closed_and_close_force_roundtrip() {
         recorded[3],
         json!({"id": 1, "method": "tab.reopen", "params": {}})
     );
+}
+
+/// The tab is open, so the command has done its work.
+#[test]
+fn cli_tab_reopen_says_that_the_shell_did_not_start() {
+    let server = MockServer::start("reopen-failed", 1, |req| {
+        json!({
+            "id": req["id"],
+            "ok": true,
+            "result": {
+                "session_id": 12,
+                "workspace": "rusterm",
+                "workspace_index": 0,
+                "index": 1,
+                "revived_live": false,
+                "resumed_claude": false,
+                "shell_error": "working folder /gone is not a folder"
+            }
+        })
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let args = s(&["rusterm", "tab", "reopen"]);
+    let code = run_with_io(&args, &server.path, None, &mut out, &mut err);
+    assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Reopened tab #12 in 'rusterm' (cold)\n\
+         Its shell did not start: working folder /gone is not a folder\n"
+    );
+    server.finish();
 }
 
 #[test]
