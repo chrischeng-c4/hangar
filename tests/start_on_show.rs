@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
 use support::sh;
 use support::slow_daemon::{Cut, SlowDaemon};
-use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_app::{Event, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -333,6 +333,11 @@ impl Desk {
         format!("claude --resume {}\n", conversation(n))
     }
 
+    /// The line in a profile with its own sign-in.
+    fn resumed_in_work(n: usize) -> String {
+        format!("\"$RUSTERM_CLAUDE\" --resume {}\n", conversation(n))
+    }
+
     #[track_caller]
     fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + PATIENCE;
@@ -390,6 +395,19 @@ impl Desk {
         let press = KeyPress::new(key, Modifiers::default());
         let _ = self.window().runtime_mut().key(&press).expect("key");
         self.window().draw();
+    }
+
+    /// ⌃⌘ with a key, which goes to another profile (#218).
+    fn profile_key(&mut self, key: Key) {
+        let chord = Modifiers {
+            control: true,
+            meta: true,
+            ..Modifiers::default()
+        };
+        let window = self.window();
+        let outcome = window.key_stroke(&KeyStroke::new(Some(key), chord), None);
+        assert!(matches!(outcome, KeyOutcome::Consumed), "{outcome:?}");
+        window.draw();
     }
 
     fn name(&self, id: &str) -> String {
@@ -615,6 +633,72 @@ fn showing_a_tab_starts_it_once_and_the_window_does_not_wait() {
     desk.key(Key::Enter);
     let line = format!("{}\n", Desk::resumed(0));
     desk.wait("the typed text", |d| d.typed(0) == line);
+}
+
+/// As a click in the switcher does (docs/profile-shortcuts.md).
+#[test]
+fn a_switch_to_a_profile_starts_its_selected_tab_alone_and_once() {
+    for by_key in [true, false] {
+        let go = |desk: &mut Desk, profile: usize| {
+            if by_key {
+                desk.profile_key(Key::Character((profile + 1).to_string()));
+            } else {
+                desk.press("profile-menu-button");
+                desk.press(&format!("profile-pick-{profile}"));
+            }
+        };
+        let second = vec![claude(1), claude(2), claude(3)];
+        let mut desk = Desk::open(&two_profiles(vec![claude(0)], 1, second));
+        desk.only([0]);
+        desk.daemon
+            .hold(&["spawn_session"], Duration::from_secs(60));
+        go(&mut desk, 1);
+        go(&mut desk, 0);
+        go(&mut desk, 1);
+        assert!(desk.texts().contains("Starting this tab…"), "{by_key}");
+        desk.daemon.release();
+        desk.wait("the terminal", |d| {
+            d.typed(2) == Desk::resumed_in_work(2) && !d.texts().contains("Starting this tab…")
+        });
+        desk.only([0, 2]);
+        // The keyboard is in the terminal.
+        desk.key(Key::Enter);
+        let line = format!("{}\n", Desk::resumed_in_work(2));
+        desk.wait("the typed text", |d| d.typed(2) == line);
+    }
+}
+
+/// Each profile that is passed is shown, so its selected tab starts. The
+/// keyboard is only for the one at the end.
+#[test]
+fn a_tab_of_a_profile_that_was_passed_does_not_take_the_keyboard() {
+    let mut state = two_profiles(vec![claude(0)], 0, vec![claude(1), claude(3)]);
+    let mut third = state["inactive"][0].clone();
+    third["profile"]["id"] = json!("dddddddddddddddddddddddddddddddd");
+    third["profile"]["name"] = json!("Third");
+    third["workspaces"][0]["tabs"][0]["tab_id"] = json!(tab_id(2));
+    third["workspaces"][0]["tabs"][0]["claude_session_id"] = json!(conversation(2));
+    third["workspaces"][0]["tabs"][1]["tab_id"] = json!(tab_id(4));
+    third["workspaces"][0]["tabs"][1]["claude_session_id"] = json!(conversation(4));
+    state["inactive"].as_array_mut().unwrap().push(third);
+    let mut desk = Desk::open(&state);
+    desk.only([0]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.profile_key(Key::ArrowDown);
+    desk.profile_key(Key::ArrowDown);
+    desk.daemon.release();
+    desk.wait("the terminal", |d| {
+        [1, 2]
+            .iter()
+            .all(|&n| d.typed(n) == Desk::resumed_in_work(n))
+            && !d.texts().contains("Starting this tab…")
+    });
+    desk.only([0, 1, 2]);
+    desk.key(Key::Enter);
+    let line = format!("{}\n", Desk::resumed_in_work(2));
+    desk.wait("the typed text", |d| d.typed(2) == line);
+    assert_eq!(desk.typed(1), Desk::resumed_in_work(1));
 }
 
 #[test]
