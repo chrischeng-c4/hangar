@@ -533,8 +533,7 @@ impl Sessions {
             let daemon_pid = client
                 .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
                 .ok()
-                .map(|h| h.daemon_pid)
-                .unwrap_or(0);
+                .map(|h| h.daemon_pid);
             let read_woken = woken.clone();
             let look = move || {
                 if let Some(scan) = looked.get().and_then(Weak::upgrade) {
@@ -549,7 +548,7 @@ impl Sessions {
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
             let sub_notices = Arc::clone(&auto_nudge_notices);
-            let sub = Listener::start(&client, &readers, move |push| match push {
+            let sub = Listener::start(&client, &readers, daemon_pid, move |push| match push {
                 DaemonPush::Wake { session_id } => {
                     // The window hears of it when the tab has been read.
                     if !sub_readers.mark(session_id) {
@@ -584,7 +583,7 @@ impl Sessions {
                 client,
                 readers,
                 _subscription: sub,
-                daemon_pid,
+                daemon_pid: daemon_pid.unwrap_or(0),
                 layouts: Newest::new(move |layout| {
                     tell(&layout_client, &DaemonRequest::SaveLayout { layout }, TABS);
                 }),
