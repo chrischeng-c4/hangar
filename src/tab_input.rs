@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
-use crate::deliver::{half_written_after, try_now, Answer, Message, Tab};
+use crate::deliver::{asks, half_written_after, try_now, Answer, Message, Tab};
 use crate::last_keys::LastKeys;
 use crate::live::SessionId;
 use crate::names::CLI;
@@ -502,6 +502,7 @@ impl Shared {
                 course.counted = None;
                 if matches!(typed, Ok(Prompt::Ready)) {
                     self.half_written.store(false, Ordering::Release);
+                    lock(&self.last_keys).are_drawn();
                 }
                 let _ = asked.reply.send(typed);
                 return (Ok(()), !refused);
@@ -530,7 +531,11 @@ impl Shared {
         if steps.is_empty() {
             return Ok(false);
         }
+        let last = steps.last().map(|(_, bytes)| bytes.clone());
         self.write_all(steps, course)?;
+        if let Some(last) = last.filter(|_| asks(&now)) {
+            lock(&self.last_keys).no_text(&last);
+        }
         if now.screen.scroll_offset > 0 {
             let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
         }

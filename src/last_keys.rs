@@ -10,10 +10,15 @@ use crate::deliver::letters;
 const NO_PROOF: Duration = Duration::from_secs(1);
 /// A text that is not in the box stops a message that came within this time.
 const MISSING: Duration = Duration::from_secs(10);
+/// Such a text can stand unseen in front of a tall message for so long. A
+/// Claude Code that hangs longer is rare, and a command of vim is never drawn.
+const HIDDEN: Duration = Duration::from_secs(60);
 /// So many letters of a run are compared.
 const RUN: usize = 32;
 /// So many letters before the run are kept, to see what is no proof.
 const BEFORE: usize = 256;
+
+const PASTE: &str = "\x1b[200~";
 
 /// Whether the last keys are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +41,10 @@ pub(crate) struct LastKeys {
     paste: bool,
     /// Another key came after the run.
     other: bool,
+    /// It may have deleted text.
+    deletes: bool,
+    /// A `!` was typed that may switch an empty box to the shell mode.
+    bang: bool,
     /// When the last key was written. `None` when all of them are drawn.
     at: Option<Instant>,
 }
@@ -47,17 +56,73 @@ impl LastKeys {
             return;
         }
         let text = std::str::from_utf8(bytes).unwrap_or("\0");
-        let pasted = text
-            .strip_prefix("\x1b[200~")
+        // A text with its Enter in one write.
+        if let Some(line) = text.strip_suffix('\r').filter(|line| !line.is_empty()) {
+            if !line.contains(char::is_control) {
+                self.note(line.as_bytes(), at);
+                return self.note(b"\r", at);
+            }
+        }
+        // ⌘V of a shell command is a `!` and a paste.
+        let (sign, rest) = match text.strip_prefix('!') {
+            Some(rest) if rest.starts_with(PASTE) => ("!", rest),
+            _ => ("", text),
+        };
+        let pasted = rest
+            .strip_prefix(PASTE)
             .and_then(|text| text.strip_suffix("\x1b[201~"));
+        if self.at.is_none() {
+            (self.bang, self.deletes) = (false, false);
+        }
+        let is_text = pasted.is_some() || !text.contains(char::is_control);
+        if !is_text {
+            if self.at.is_none() {
+                self.run = 0;
+            }
+            self.at = Some(at);
+            return self.other_key(bytes);
+        }
         if pasted.is_some() || self.paste || self.other || self.at.is_none() {
             (self.run, self.paste, self.other) = (0, pasted.is_some(), false);
         }
         self.at = Some(at);
-        match pasted {
-            None if text.contains(char::is_control) => self.other = true,
-            _ => self.add(pasted.unwrap_or(text)),
+        self.bang |= match pasted {
+            Some(pasted) => sign == "!" || pasted.starts_with('!'),
+            None => text.contains('!'),
+        };
+        self.add(sign);
+        self.add(pasted.unwrap_or(text));
+    }
+
+    fn other_key(&mut self, key: &[u8]) {
+        self.other = true;
+        let run: String = self.run_text().collect();
+        let command = run.trim_start_matches('!').trim();
+        if matches!(key, b"\r" | b"\x1b[13u") {
+            // It sends the command, and the shell mode ends.
+            if !command.is_empty() && !command.ends_with('\\') && !self.deletes {
+                self.bang = false;
+            }
+        } else {
+            let keeps = matches!(
+                key,
+                b"\t"
+                    | b"\x1b[A"
+                    | b"\x1b[B"
+                    | b"\x1b[C"
+                    | b"\x1b[D"
+                    | b"\x1bOA"
+                    | b"\x1bOB"
+                    | b"\x1bOC"
+                    | b"\x1bOD"
+            );
+            self.deletes |= !keeps && !key.starts_with(b"\x1b[<");
         }
+    }
+
+    fn run_text(&self) -> impl Iterator<Item = char> + '_ {
+        let before = self.typed.chars().count() - self.run;
+        self.typed.chars().skip(before)
     }
 
     /// The `bytes` that were noted last are no text for the box: they answer a
@@ -86,20 +151,34 @@ impl LastKeys {
         if self.at.is_none() {
             return Drawn::Yes;
         }
+        let (seen, _) = letters(before_cursor);
+        // Only an empty box can switch, and then it shows the sign.
+        if self.bang && seen.is_empty() {
+            return Drawn::Missing;
+        }
         if self.other {
             return Drawn::NoProof;
         }
-        let run = self.typed.chars().count() - self.run;
-        let run: String = self.typed.chars().skip(run).collect();
+        let run: String = self.run_text().collect();
         let (all, _) = letters(&self.typed);
         let count = letters(&run).0.chars().count().min(RUN);
-        let start = all.char_indices().rev().take(count).last();
-        let run_shown = &all[start.map_or(all.len(), |(at, _)| at)..];
-        if run_shown.is_empty() {
+        // Its ends, from the longest on.
+        let ends = all.char_indices().rev().take(count);
+        let mut ends: Vec<&str> = ends.map(|(at, _)| &all[at..]).collect();
+        ends.reverse();
+        let Some(whole) = ends.first() else {
             return Drawn::NoProof;
-        }
-        let (seen, _) = letters(before_cursor);
-        if !seen.ends_with(run_shown) {
+        };
+        // The box may have ended with it before.
+        let last = all.char_indices().next_back().map_or(0, |(at, _)| at);
+        let says_enough = |end: &str| {
+            let first = end.chars().next();
+            end.chars().any(|letter| Some(letter) != first) && !all[..last].contains(end)
+        };
+        // Of `ihello` in vim the box shows `hello`.
+        let shown = ends.iter().find(|end| seen.ends_with(**end));
+        let shown = shown.filter(|end| *end == whole || says_enough(end));
+        let Some(shown) = shown else {
             let mark = seen.rfind('[').map(|at| &seen[at..]).filter(|mark| {
                 mark.ends_with(']')
                     && (mark.starts_with("[Pastedtext#") || mark.starts_with("[Image#"))
@@ -108,17 +187,11 @@ impl LastKeys {
                 Some(_) if self.paste => Drawn::NoProof,
                 _ => Drawn::Missing,
             };
-        }
+        };
         // Blanks and symbols are not compared.
         let last = run.chars().next_back().map(String::from);
         let ends = last.is_some_and(|last| !letters(&last).0.is_empty());
-        let mut of_run = run_shown.chars();
-        let first = of_run.next();
-        let one = of_run.all(|letter| Some(letter) == first);
-        // The box may have ended with it before.
-        let end = all.char_indices().next_back().map_or(0, |(at, _)| at);
-        let again = all[..end].contains(run_shown);
-        match ends && !one && !again {
+        match ends && says_enough(shown) {
             true => Drawn::Yes,
             false => Drawn::NoProof,
         }
@@ -136,12 +209,29 @@ impl LastKeys {
             Drawn::Missing => came >= at + MISSING,
         }
     }
+
+    /// Whether a text that is not in the box may still come in front of a
+    /// message.
+    pub(crate) fn may_hide(&self, drawn: Drawn, now: Instant) -> bool {
+        drawn == Drawn::Missing && self.at.is_some_and(|at| now < at + HIDDEN)
+    }
 }
 
-/// Reports of the focus and of the mouse, which change no text.
+/// Reports of the focus, of the wheel and of a mouse that moves. A button is
+/// none: it moves the cursor.
 fn is_report(bytes: &[u8]) -> bool {
-    let starts = [&b"\x1b[I"[..], b"\x1b[O", b"\x1b[<", b"\x1b[M"];
-    starts.iter().any(|start| bytes.starts_with(start))
+    let button = if let Some(report) = bytes.strip_prefix(b"\x1b[<") {
+        let digits = report.iter().take_while(|byte| byte.is_ascii_digit());
+        digits.fold(0, |n: u32, digit| {
+            n.saturating_mul(10).saturating_add(u32::from(digit - b'0'))
+        })
+    } else if let Some([button, ..]) = bytes.strip_prefix(b"\x1b[M") {
+        u32::from(button.saturating_sub(32))
+    } else {
+        return matches!(bytes, b"\x1b[I" | b"\x1b[O");
+    };
+    // It moves, or it is the wheel.
+    button & (32 | 64) != 0
 }
 
 #[cfg(test)]
@@ -230,17 +320,17 @@ mod tests {
 
     #[test]
     fn an_unseen_sign_of_the_shell_mode_is_not_hidden() {
-        for keys in [
-            &["!\x1b[200~ls\x1b[201~"][..],
-            &["!", "\t"],
-            &["!", "\x1b[C"],
-            &["!", " "],
-            &["!", "\r"],
-            &["!", "l", "\x7f", "\r"],
-            &["!ls\\", "\r"],
+        for (keys, seen) in [
+            (&["!\x1b[200~ls\x1b[201~"][..], "!ls"),
+            (&["!", "\t"], "!"),
+            (&["!", "\x1b[C"], "!"),
+            (&["!", " "], "!"),
+            (&["!", "\r"], "!"),
+            (&["!", "l", "\x7f", "\r"], "!"),
+            (&["!ls\\", "\r"], "!ls"),
         ] {
             assert_eq!(after(keys).drawn(""), Drawn::Missing, "{keys:?}");
-            assert_ne!(after(keys).drawn("!ls"), Drawn::Missing, "{keys:?}");
+            assert_ne!(after(keys).drawn(seen), Drawn::Missing, "{keys:?}");
         }
         for keys in [&["!ls", "\r"][..], &["!ls", "\t", "\x1b[13u"], &["!ls\r"]] {
             assert_eq!(after(keys).drawn(""), Drawn::NoProof, "{keys:?}");

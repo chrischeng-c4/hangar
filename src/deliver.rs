@@ -141,7 +141,10 @@ impl Why {
             }
             Self::Menu => "a menu is open at the input box, so a stashed draft would not be seen",
             Self::Typing => "the input box changes all the time",
-            Self::NotDrawn => "what the user typed last is not to be seen in the input box yet",
+            Self::NotDrawn => {
+                "what the user typed last is not to be seen in the input box yet; \
+                wait 10 s and send it again"
+            }
             Self::Full => "too much input waits for this tab",
             Self::NoText => "the message has no text that can be pasted; send keys with --no-enter",
             Self::QuestionCame => {
@@ -497,14 +500,14 @@ fn attempt(
     Ok(Ok(draft))
 }
 
-fn asks(now: &Now) -> bool {
+pub(crate) fn asks(now: &Now) -> bool {
     let status = now.status.as_ref();
     status.is_some_and(|status| status.app.is_some() && status.state == State::Blocked)
 }
 
 /// Looks until the last key is on the screen: a while without a key and
 /// without another box, and the box shows what the user typed last. Also says
-/// whether a text is missing there that is too old to wait for.
+/// whether a text is missing there that may still come.
 fn settled(tab: &mut dyn Tab, came: Instant) -> io::Result<Result<(Now, bool), Why>> {
     let end = tab.now() + SHOWS;
     // Later keys of this window stay behind the message.
@@ -519,14 +522,19 @@ fn settled(tab: &mut dyn Tab, came: Instant) -> io::Result<Result<(Now, bool), W
         let drawn = text.map(|text| keys.drawn(&text));
         let done = drawn.is_none_or(|drawn| keys.are_old(drawn, came, tab.now()));
         let missing = drawn == Some(Drawn::Missing);
+        // The keys behind the message go on until the next try.
+        if missing && !done {
+            return Ok(Err(Why::NotDrawn));
+        }
         if same && done && now.typed == before.typed {
             if drawn.is_some() && !missing {
                 tab.keys_are_drawn();
             }
-            return Ok(Ok((now, missing)));
+            let hides = drawn.is_some_and(|drawn| keys.may_hide(drawn, tab.now()));
+            return Ok(Ok((now, hides)));
         }
         if tab.now() >= end {
-            return Ok(Err(if missing { Why::NotDrawn } else { Why::Typing }));
+            return Ok(Err(Why::Typing));
         }
         before = now;
     }
