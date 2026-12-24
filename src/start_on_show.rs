@@ -672,6 +672,47 @@ mod tests {
         assert!(rusterm(vec![new]).has_tabs_in_use());
     }
 
+    /// The disk is late (#298): the other tab does not have the conversation yet
+    /// that was seen in it, and the check of a start counts it all the same.
+    #[test]
+    fn the_check_of_a_start_knows_the_conversation_that_was_seen_in_another_tab() {
+        let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+        let mut other = tab(Some("own"), Some("x"));
+        other.live = Some(77);
+        let mut starts = tab(Some("y"), None);
+        let binding = crate::profiles::Binding {
+            profile_id: crate::profiles::DEFAULT.to_owned(),
+            auth_source: starts.auth_source,
+        };
+        let shell = sessions.start_in(&starts.tab_id, None, Some("home"), true, &binding);
+        starts.live = shell.live;
+        let start = Start {
+            tab_id: starts.tab_id.clone(),
+            number: 1,
+            gone: None,
+            left: false,
+        };
+        let mut shown = rusterm(vec![other, starts]);
+        shown.looks.desk = Some(crate::resume_look::Desk {
+            ask: Box::new(|_| {}),
+            forget: Box::new(|_| {}),
+            answers: Arc::default(),
+        });
+        let seen = crate::claude_session::ClaudeSessionInfo {
+            id: "y".to_owned(),
+            name: None,
+            resumed: None,
+        };
+        shown.session_changed(77, None, None, Some(&seen), false);
+        let own = &shown.workspaces[0].sessions[0].claude_session_id;
+        assert_eq!(own.as_deref(), Some("own"));
+        shown.check_and_resume((0, 0, 1), &start, &sessions);
+        let Look::First { held, .. } = &shown.pending_resume[0].look else {
+            panic!("it was asked already");
+        };
+        assert_eq!(Vec::from_iter(held), ["y"]);
+    }
+
     #[test]
     fn a_group_that_was_late_while_the_window_ended_goes_on_when_it_stays() {
         let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
