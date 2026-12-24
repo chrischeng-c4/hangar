@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::cell::OnceCell;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -35,6 +36,23 @@ struct State {
     fails: bool,
     /// Who asked for the shell to use, in their order.
     asked: Vec<ThreadId>,
+    /// The threads that asked, and those of them that have ended.
+    begun: usize,
+    ended: usize,
+}
+
+/// Says that a thread which asked the disk has ended: a start has a thread of
+/// its own, which has done all it does by then.
+struct Ends(Disk);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.set(|state| state.ended += 1);
+    }
+}
+
+thread_local! {
+    static ENDS: OnceCell<Ends> = const { OnceCell::new() };
 }
 
 /// The disk, as the start of a tab sees it.
@@ -43,6 +61,12 @@ struct Disk(Arc<(Mutex<State>, Condvar)>);
 
 impl Disk {
     fn launch(&self) -> Result<Launch, String> {
+        ENDS.with(|ends| {
+            ends.get_or_init(|| {
+                self.set(|state| state.begun += 1);
+                Ends(self.clone())
+            });
+        });
         let (state, changed) = &*self.0;
         let mut state = state.lock().unwrap();
         state.asked.push(std::thread::current().id());
@@ -75,6 +99,11 @@ impl Disk {
 
     fn fail(&self, fails: bool) {
         self.set(|state| state.fails = fails);
+    }
+
+    fn all_ended(&self) -> bool {
+        let state = self.0 .0.lock().unwrap();
+        state.ended == state.begun
     }
 
     fn asked(&self) -> usize {
@@ -172,6 +201,16 @@ fn shells(app: &App) -> usize {
     status.sessions.iter().filter(running).count()
 }
 
+/// Waits until each thread that asked the disk has ended. Before that, a late
+/// start may not have left anything yet.
+fn starts_end(app: &mut App, disk: &Disk) {
+    let deadline = Instant::now() + PATIENCE;
+    while !disk.all_ended() {
+        assert!(Instant::now() < deadline, "a start does not end");
+        app.serve(Duration::from_millis(20));
+    }
+}
+
 fn shells_become(app: &mut App, want: usize) {
     let deadline = Instant::now() + PATIENCE;
     while shells(app) != want {
@@ -227,7 +266,7 @@ fn a_tab_that_was_closed_while_the_disk_was_late_does_not_come_back() {
     });
     disk.release();
     // The shell that nobody has is asked for, and closed.
-    app.serve(Duration::from_millis(500));
+    starts_end(&mut app, &disk);
     shells_become(&mut app, 1);
     assert_eq!(tabs(&mut app).len(), 1);
 }
@@ -368,12 +407,12 @@ fn after_a_time_out_a_late_disk_leaves_nothing_behind() {
         app.end(asked).expect_err("a time-out");
     }
     disk.release();
+    starts_end(&mut app, &disk);
     let deadline = Instant::now() + PATIENCE;
     while paths(&mut app) != closed {
         assert!(Instant::now() < deadline, "the closed tab is not back");
         app.serve(Duration::from_millis(20));
     }
-    app.serve(Duration::from_millis(500));
     shells_become(&mut app, 1);
     assert_eq!(tabs(&mut app).len(), 1);
     assert!(!folder.0.join("repo-wt").exists(), "a worktree was made");
