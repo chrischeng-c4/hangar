@@ -65,6 +65,7 @@ Messages include a sender label. When the user has a draft in the input box of C
 Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
 
 - A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
+- What the user typed last is not to be seen in the input box yet: Claude Code is slow, or the letters were a command, as in the normal mode of vim. Nothing was typed. Wait 10 seconds and send it again.
 - The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
 - The box does not hold exactly the message, or still has it after Enter: it may stand there unsent. Do not send it again; tell your user.
 - `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` brings the draft back once the box is empty.

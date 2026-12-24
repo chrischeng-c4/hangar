@@ -40,6 +40,7 @@ mod hive;
 mod hive_view;
 mod input;
 mod input_box;
+mod last_keys;
 mod later;
 use later::Reply;
 use quick_tabs::{
@@ -7716,6 +7717,7 @@ fn rpc_msg_send(
             text: formatted,
             paste: false,
             call,
+            came: Instant::now(),
             whom: deliver::For::Anyone,
         };
         // All tabs at the same time: one can wait for its user.
@@ -8031,6 +8033,7 @@ fn rpc_tab_send(
             text,
             paste,
             call,
+            came: Instant::now(),
             whom: deliver::For::Anyone,
         })?;
         if let Some(why) = answer.and_then(deliver::Answer::reason) {
