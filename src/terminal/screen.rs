@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Row, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags, LineLength};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
@@ -249,8 +249,41 @@ pub(super) struct Screen {
     /// The status that was last passed on.
     told: Option<ProgramStatus>,
     colors: Option<DefaultColors>,
+    /// Where the view of the main screen stood before the last output.
+    view: Option<View>,
     /// The last snapshot. `None` after a change.
     cached: Option<Arc<Snapshot>>,
+}
+
+/// A view that is scrolled up: how far, and the row at its top.
+///
+/// The row is known by the address of its cells, which it keeps when it moves
+/// in the history. The address is only compared. A row that leaves the history
+/// is used again for a new line, so what it holds must be the same too.
+struct View {
+    offset: usize,
+    address: usize,
+    top: Row<TermCell>,
+}
+
+impl View {
+    /// Whether `row` at `address` is the row at the top of the view.
+    ///
+    /// One thing in a row of the history can still change: the sign in its last
+    /// cell that a wide character did not fit there goes away when that
+    /// character, in the row below, is overwritten.
+    fn is_topped_by(&self, (address, row): (usize, &Row<TermCell>)) -> bool {
+        let last = Column(self.top.len() - 1);
+        let end = |row: &Row<TermCell>| {
+            let mut cell = row[last].clone();
+            cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            cell
+        };
+        address == self.address
+            && row.len() == self.top.len()
+            && row[..last] == self.top[..last]
+            && end(row) == end(&self.top)
+    }
 }
 
 impl Screen {
@@ -274,7 +307,57 @@ impl Screen {
             marks: Marks::default(),
             told: None,
             colors,
+            view: None,
             cached: None,
+        }
+    }
+
+    /// The row at the top of a view that is `offset` lines up, and the address
+    /// of its cells.
+    fn top_of(&self, offset: usize) -> (usize, &Row<TermCell>) {
+        let row = &self.term.grid()[Line(-(offset as i32))];
+        (std::ptr::from_ref(&row[Column(0)]).addr(), row)
+    }
+
+    /// Has the terminal carry out some output, and keeps a view that is
+    /// scrolled up on its lines.
+    ///
+    /// `alacritty_terminal` moves such a view up by each line that scrolls, also
+    /// when only a part of the screen below the top row does. Then no line goes
+    /// into the history, the view drifts away, and in the end it is above the
+    /// oldest line, where there is nothing to read. The other screen has no
+    /// history, so the view of the main one is put right on the way back. After
+    /// a new size in between it is only kept inside the history.
+    fn output(&mut self, run: impl FnOnce(&mut Term<Events>)) {
+        if !self.alternate() {
+            let offset = self.term.grid().display_offset();
+            self.view = (offset > 0).then(|| {
+                let (address, top) = self.top_of(offset);
+                View {
+                    offset,
+                    address,
+                    top: top.clone(),
+                }
+            });
+        }
+        run(&mut self.term);
+        if self.alternate() {
+            return;
+        }
+        let grid = self.term.grid();
+        let (now, history) = (grid.display_offset(), grid.history_size());
+        let right = match &self.view {
+            // Lines only go up, and never further than the terminal says.
+            Some(view) if now > view.offset => (view.offset..=now.min(history))
+                .rev()
+                .find(|&offset| view.is_topped_by(self.top_of(offset)))
+                // It left the history, so the oldest lines are the nearest.
+                .unwrap_or(history),
+            _ => now.min(history),
+        };
+        if right != now {
+            self.term
+                .scroll_display(Scroll::Delta(right as i32 - now as i32));
         }
     }
 
@@ -293,7 +376,7 @@ impl Screen {
             // Up to the end of a sequence, so that its answer keeps its place
             // among those of the terminal.
             let (count, signal) = parser.status.read(bytes);
-            parser.ansi.advance(&mut self.term, &bytes[..count]);
+            self.output(|term| parser.ansi.advance(term, &bytes[..count]));
             self.keyboard
                 .sync_alt_screen(self.term.mode().contains(TermMode::ALT_SCREEN));
             self.cached = None;
@@ -393,7 +476,7 @@ impl Screen {
 
     /// Show a synchronized update that the program did not finish in time.
     pub(super) fn end_sync(&mut self, parser: &mut Parser) -> Vec<u8> {
-        parser.ansi.stop_sync(&mut self.term);
+        self.output(|term| parser.ansi.stop_sync(term));
         self.cached = None;
         self.handle_events()
     }
@@ -498,6 +581,8 @@ impl Screen {
 
     pub(super) fn resize(&mut self, size: Size) {
         self.size = size;
+        // The rows can be other ones after this.
+        self.view = None;
         self.term.resize(size);
         self.cached = None;
     }
@@ -992,5 +1077,286 @@ mod tests {
         let _ = screen.handle_events();
         let snap2 = screen.snapshot();
         assert!(snap2.title.is_none());
+    }
+
+    /// Rows 3 to 8 scroll, the ones around them stand still.
+    const PART: &str = "\x1b[3;8r\x1b[8;1H";
+
+    /// A screen of 10 rows with lines from 1 to `lines`, as after `echo`.
+    fn printed(lines: usize, scrollback: usize) -> (Screen, Parser) {
+        let size = Size {
+            columns: 20,
+            rows: 10,
+        };
+        let mut screen = Screen::new(size, scrollback, None);
+        let mut parser = Parser::default();
+        let text: String = (1..=lines).map(|line| format!("line {line}\r\n")).collect();
+        print(&mut screen, &mut parser, &text);
+        (screen, parser)
+    }
+
+    fn print(screen: &mut Screen, parser: &mut Parser, text: &str) {
+        screen.advance(parser, text.as_bytes(), || None, || (0, true));
+    }
+
+    /// The history, how far the view is scrolled up, and its first two rows.
+    fn view(screen: &mut Screen) -> (usize, usize, [String; 2]) {
+        let now = screen.snapshot();
+        let rows = [now.row_text(0), now.row_text(1)];
+        (now.history, now.scroll_offset, rows)
+    }
+
+    fn lines(first: usize) -> [String; 2] {
+        [format!("line {first}"), format!("line {}", first + 1)]
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_while_a_part_of_the_screen_scrolls() {
+        // The history has room, or it is full.
+        for (count, scrollback, history) in [(15, 100, 6), (15, 6, 6), (40, 6, 6)] {
+            let (mut screen, mut parser) = printed(count, scrollback);
+            screen.scroll(2);
+            let before = view(&mut screen);
+            assert_eq!(before, (history, 2, lines(count - 10)));
+            // One at a time, and more than the history in one piece.
+            for text in ["one\n".to_owned(), "more\n".repeat(3000)] {
+                print(&mut screen, &mut parser, &format!("{PART}{text}"));
+                assert_eq!(view(&mut screen), before, "{count} lines, {scrollback}");
+            }
+            // Lines that are deleted below the top scroll the rest too.
+            print(&mut screen, &mut parser, "\x1b[r\x1b[4;1H\x1b[5M\x1b[5M");
+            assert_eq!(view(&mut screen), before, "{count} lines, {scrollback}");
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_when_a_part_and_the_whole_screen_scroll_together() {
+        let whole = "\x1b[r\x1b[10;1H\n\n\n";
+        for scrollback in [100, 6] {
+            let (mut screen, mut parser) = printed(15, scrollback);
+            screen.scroll(2);
+            let part = "part\n".repeat(50);
+            print(&mut screen, &mut parser, &format!("{PART}{part}{whole}"));
+            // Three lines went into the history, so the view is three further up.
+            let history = scrollback.min(9);
+            assert_eq!(view(&mut screen), (history, 5, lines(5)), "{scrollback}");
+        }
+    }
+
+    #[test]
+    fn a_view_whose_lines_left_the_history_shows_the_oldest_ones() {
+        let (mut screen, mut parser) = printed(15, 6);
+        screen.scroll(5);
+        assert_eq!(view(&mut screen), (6, 5, lines(2)));
+        let whole = "\n".repeat(4);
+        print(
+            &mut screen,
+            &mut parser,
+            &format!("{PART}x\n\x1b[r\x1b[10;1H{whole}"),
+        );
+        assert_eq!(view(&mut screen), (6, 6, lines(5)));
+    }
+
+    #[test]
+    fn a_view_does_not_take_a_new_line_for_its_own() {
+        // The rows of the grid are used again after about a thousand lines, and
+        // one of these counts puts the row of the view back where it was.
+        for count in 1000..1030 {
+            let (mut screen, mut parser) = printed(15, 6);
+            screen.scroll(2);
+            print(&mut screen, &mut parser, &"new\r\n".repeat(count));
+            let new = ["new".to_owned(), "new".to_owned()];
+            assert_eq!(view(&mut screen), (6, 6, new), "{count}");
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_place_among_lines_that_are_all_the_same() {
+        for line in ["", "GET / 200"] {
+            // The history has room, or it is full.
+            for scrollback in [100, 6] {
+                let size = Size {
+                    columns: 20,
+                    rows: 10,
+                };
+                let mut screen = Screen::new(size, scrollback, None);
+                let mut parser = Parser::default();
+                print(&mut screen, &mut parser, &format!("{line}\r\n").repeat(40));
+                screen.scroll(2);
+                let part = format!("{PART}{}", format!("{line}\r\n").repeat(50));
+                print(&mut screen, &mut parser, &part);
+                let history = scrollback.min(31);
+                let rows = [line.to_owned(), line.to_owned()];
+                assert_eq!(view(&mut screen), (history, 2, rows.clone()), "{line:?}");
+                print(
+                    &mut screen,
+                    &mut parser,
+                    &format!("{part}\x1b[r\x1b[10;1H\n"),
+                );
+                let history = scrollback.min(32);
+                assert_eq!(view(&mut screen), (history, 3, rows), "{line:?}");
+            }
+        }
+    }
+
+    /// The row above a wide character that did not fit at its end carries a sign
+    /// of it, and loses it when the character is overwritten.
+    #[test]
+    fn a_view_keeps_its_lines_when_a_wide_character_below_its_top_is_overwritten() {
+        for scrollback in [100, 6] {
+            for column in [1, 2] {
+                let size = Size {
+                    columns: 21,
+                    rows: 10,
+                };
+                let mut screen = Screen::new(size, scrollback, None);
+                let mut parser = Parser::default();
+                let text = format!(
+                    "{}{}\r\n{}",
+                    "a\r\n".repeat(5),
+                    "終".repeat(11),
+                    "b\r\n".repeat(8)
+                );
+                print(&mut screen, &mut parser, &text);
+                screen.scroll(1);
+                let before = view(&mut screen);
+                let rows = ["終".repeat(10), "終".to_owned()];
+                assert_eq!(before, (6, 1, rows));
+                // The wide character is in the top row of the screen itself.
+                let over = format!("\x1b[1;{column}Hx\x1b[10;1H\n");
+                print(&mut screen, &mut parser, &over);
+                let (history, offset, rows) = view(&mut screen);
+                assert_eq!((history, offset), (scrollback.min(7), 2), "{column}");
+                assert_eq!(rows[0], before.2[0], "{column}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_with_each_way_to_scroll() {
+        let around = format!("{PART}part\n\x1b[6npart\n\x1b[6n\x1b[r\x1b[10;1H\n\x1b[6n\n");
+        // What is printed, and how many lines go into the history.
+        for (text, more) in [
+            // Up by a command: the whole screen, and a part of it.
+            ("\x1b[2S", 2),
+            ("\x1b[3;8r\x1b[2S", 0),
+            // Down: back over the top row, and lines put in.
+            ("\x1b[1;1H\x1bM\x1bM", 0),
+            ("\x1b[3;8r\x1b[3;1H\x1bM", 0),
+            ("\x1b[1;1H\x1b[3L", 0),
+            ("\x1b[4;1H\x1b[3L", 0),
+            ("\x1b[2T", 0),
+            // Questions of the program in the middle cut the output in pieces.
+            (around.as_str(), 2),
+        ] {
+            let (mut screen, mut parser) = printed(15, 100);
+            screen.scroll(2);
+            print(&mut screen, &mut parser, text);
+            assert_eq!(
+                view(&mut screen),
+                (6 + more, 2 + more, lines(5)),
+                "{text:?}"
+            );
+        }
+        // Without a history there is nothing to scroll up to.
+        let (mut screen, mut parser) = printed(15, 0);
+        screen.scroll(2);
+        print(
+            &mut screen,
+            &mut parser,
+            &format!("{PART}{}", "x\n".repeat(50)),
+        );
+        let now = screen.snapshot();
+        assert_eq!((now.history, now.scroll_offset), (0, 0));
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_when_the_size_changes_on_the_other_screen() {
+        for size in [(20, 6), (30, 6), (30, 10), (20, 12), (30, 12), (12, 8)] {
+            for other in [true, false] {
+                let (columns, rows) = size;
+                let (mut screen, mut parser) = printed(40, 100);
+                screen.scroll(5);
+                let before = view(&mut screen);
+                assert_eq!(before, (31, 5, lines(27)));
+                if other {
+                    print(&mut screen, &mut parser, "\x1b[?1049h");
+                }
+                screen.resize(Size { columns, rows });
+                if other {
+                    print(&mut screen, &mut parser, "\x1b[?1049l");
+                }
+                let after = view(&mut screen);
+                assert_eq!(after.2, before.2, "{size:?}, {other}: {after:?}");
+                // The next output starts from there.
+                print(&mut screen, &mut parser, "\x1b[2;3r\x1b[3;1Hx\nx\n");
+                assert_eq!(view(&mut screen), after, "{size:?}, {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_over_a_synchronized_update_and_the_other_screen() {
+        let part = format!("{PART}{}", "part\n".repeat(50));
+        let (mut screen, mut parser) = printed(15, 100);
+        screen.scroll(2);
+        let before = view(&mut screen);
+
+        // An update that the program ends, and one that runs out of time.
+        print(&mut screen, &mut parser, "\x1b[?2026h");
+        print(&mut screen, &mut parser, &part);
+        print(&mut screen, &mut parser, "\x1b[?2026l");
+        assert_eq!(view(&mut screen), before);
+        print(&mut screen, &mut parser, &format!("\x1b[?2026h{part}"));
+        assert_eq!(view(&mut screen), before);
+        screen.end_sync(&mut parser);
+        assert_eq!(view(&mut screen), before);
+
+        // To the other screen and back, in the same piece as the scrolling.
+        print(&mut screen, &mut parser, &format!("{part}\x1b[?1049h"));
+        assert_eq!(view(&mut screen).1, 0);
+        print(&mut screen, &mut parser, &part);
+        assert_eq!(view(&mut screen).1, 0);
+        print(&mut screen, &mut parser, "\x1b[?1049l");
+        assert_eq!(view(&mut screen), before);
+    }
+
+    #[test]
+    fn a_view_stays_inside_the_history_when_the_size_or_the_history_changes() {
+        let part = format!("{PART}{}", "part\n".repeat(50));
+        let sizes = [(20, 14), (20, 4), (7, 10), (3, 3), (60, 30), (20, 10)];
+        for with_size in [false, true] {
+            let (mut screen, mut parser) = printed(40, 100);
+            for (columns, rows) in sizes {
+                screen.scroll(3);
+                print(&mut screen, &mut parser, &part);
+                // On the other screen the size of both changes.
+                print(&mut screen, &mut parser, &format!("{part}\x1b[?1049h"));
+                if with_size {
+                    screen.resize(Size { columns, rows });
+                }
+                print(&mut screen, &mut parser, "\x1b[?1049l");
+                if with_size {
+                    screen.resize(Size {
+                        columns: 20,
+                        rows: 10,
+                    });
+                }
+                let now = screen.snapshot();
+                assert!(now.scroll_offset <= now.history, "{columns}x{rows}");
+            }
+        }
+        for clear in ["\x1b[3J", "\x1bc", "\x1b[2J\x1b[3J"] {
+            let (mut screen, mut parser) = printed(40, 100);
+            screen.scroll(3);
+            print(&mut screen, &mut parser, &format!("{part}{clear}{part}"));
+            assert_eq!(view(&mut screen).1, 0, "{clear:?}");
+        }
+        let (mut screen, mut parser) = printed(40, 100);
+        screen.scroll(3);
+        print(&mut screen, &mut parser, &part);
+        screen.clear_scrollback();
+        print(&mut screen, &mut parser, &part);
+        assert_eq!((view(&mut screen).0, view(&mut screen).1), (0, 0));
     }
 }

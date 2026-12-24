@@ -524,12 +524,16 @@ impl AutoNudgeEngine {
     }
 }
 
+/// What [`AutoNudgeHandle::before_due`] runs.
+type BeforeDue = Arc<Mutex<Option<Box<dyn FnMut(u64) + Send>>>>;
+
 /// Background worker handle for daemon-attached auto-nudge (`#36`).
 pub struct AutoNudgeHandle {
     engine: Arc<Mutex<AutoNudgeEngine>>,
     wake: Arc<Condvar>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    before_due: BeforeDue,
 }
 
 impl AutoNudgeHandle {
@@ -544,6 +548,12 @@ impl AutoNudgeHandle {
 
     pub fn nudge_count(&self, session_id: u64) -> u64 {
         self.engine.lock().unwrap().nudge_count(session_id)
+    }
+
+    /// For tests: `gate` gets the session on the worker when its nudge is due,
+    /// before anything about it is read.
+    pub fn before_due(&self, gate: impl FnMut(u64) + Send + 'static) {
+        *self.before_due.lock().unwrap() = Some(Box::new(gate));
     }
 }
 
@@ -614,6 +624,8 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
     let worker_engine = Arc::clone(&engine);
     let worker_wake = Arc::clone(&wake);
     let worker_stop = Arc::clone(&stop);
+    let before_due = BeforeDue::default();
+    let worker_gate = Arc::clone(&before_due);
     let worker = thread::Builder::new()
         .name("rusterm-auto-nudge".to_owned())
         .spawn(move || loop {
@@ -642,6 +654,10 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
                     }
                 }
             };
+
+            if let Some(gate) = worker_gate.lock().unwrap().as_mut() {
+                gate(due_id);
+            }
 
             // Read transcript / tail lines OUTSIDE the engine lock.
             let Some(info) = state.get_session_info(due_id) else {
@@ -714,6 +730,7 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
         wake,
         stop,
         worker: Some(worker),
+        before_due,
     }
 }
 
