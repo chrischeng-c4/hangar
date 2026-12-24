@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
+use crate::held_text::{NO_PROMPT, TAKEN};
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Free, Guard, Places, Why, WATCH};
 use crate::resume_notice::State;
@@ -575,10 +576,13 @@ impl Rusterm {
                     keep(tab, &saved);
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
                 }
-                Found::InUse => {}
+                Found::InUse => {
+                    self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.input_seq);
+                }
                 Found::Left(waiting) => {
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
+                    self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.input_seq);
                 }
             }
         }

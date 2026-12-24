@@ -15,8 +15,8 @@ use crate::profiles::Binding;
 use crate::sessions::{Asker, Sessions, Tab};
 use crate::{
     canonical_or_self, discover, expand_dir_path, git_head, has_not_started, requested_layout,
-    resolve_workspace_index, show, tab_id, with_kinds, workspace_info_json, Rusterm, Session,
-    SessionId, Shared, Workspace,
+    resolve_workspace_index, rpc_workspace_update, show, tab_id, with_kinds, workspace_info_json,
+    Rusterm, Session, SessionId, Shared, Workspace,
 };
 
 type Shell = Option<Result<SessionInfo, String>>;
@@ -575,6 +575,7 @@ pub(crate) fn workspace_create(
             let layout = create
                 .layout
                 .unwrap_or_else(|| discover::default_layout(&folder));
+            // The symlinks of this folder are followed already.
             let name = name.unwrap_or_else(|| discover::default_name(Some(&folder)));
             let shell = asker
                 .filter(|_| !call.timed_out())
@@ -589,6 +590,51 @@ pub(crate) fn workspace_create(
         Box::new(move |shared, sessions, call| {
             drop(counted);
             add_workspace(shared, sessions, create, made, call)
+        })
+    })))
+}
+
+/// A name that is cleared is that of the folder that the workspace is on. The
+/// window kept the folder as it was typed, so a thread follows its symlinks.
+pub(crate) fn workspace_update(
+    shared: Shared,
+    sessions: &Rc<Sessions>,
+    params: &Value,
+    call: &Call,
+) -> Result<Reply, String> {
+    let given = |key: &str| params.get(key).filter(|value| !value.is_null());
+    let cleared = given("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.trim().is_empty());
+    let on = if cleared && given("folder").is_none() {
+        shared.0.with(|h| {
+            let index = resolve_workspace_index(h, params.get("workspace"))?;
+            let ws = &h.workspaces[index];
+            Ok::<_, String>(ws.folder.clone().map(|folder| (folder, ws.key.number())))
+        })?
+    } else {
+        None
+    };
+    let Some((folder, key)) = on else {
+        return rpc_workspace_update(shared, sessions, params).map(with_kinds);
+    };
+    let mut params = params.clone();
+    call.exists("the workspace was not changed");
+    Ok(Reply::Then(Box::new(move |_| {
+        params["name"] = discover::real_name(&folder).into();
+        Box::new(move |shared, sessions, call| {
+            if call.timed_out() {
+                return Err("the caller did not wait; the workspace was not changed".to_owned());
+            }
+            let profile = shared
+                .0
+                .with(|h| h.profile_of_workspace(key))
+                .ok_or("the workspace was closed meanwhile")?;
+            in_profile(shared, sessions, profile, || {
+                params["workspace"] = shared.0.with(|h| h.workspace_of(key)).into();
+                call.exists("the workspace was changed, and only its folder was not looked at");
+                rpc_workspace_update(shared, sessions, &params).map(with_kinds)
+            })
         })
     })))
 }

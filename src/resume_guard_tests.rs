@@ -678,6 +678,27 @@ fn a_reopened_tab_does_not_resume_a_held_conversation() {
     assert_eq!(ids(&tab), both(None, Some("x")));
 }
 
+/// It is a plain shell then, without an id and without a notice (#258).
+#[test]
+fn a_reopened_tab_whose_conversation_another_tab_has_refuses_texts() {
+    use crate::held_text::TextFor;
+    let home = Home::new();
+    home.said("x");
+    let (bin, _) = fake_claude(&home);
+    let mut shown = rusterm(vec![tab(Some("x"), None)]);
+    closed(&mut shown, tab(Some("x"), None));
+    let id = shown.closed_tabs[0].session.tab_id.clone();
+    let (_harness, state, sessions) = open(shown, Some(bin));
+    let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    assert!(!answer.checking);
+    let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
+    let refused = matches!(text_for(), TextFor::Refused(why) if why.contains("another tab has it"));
+    assert!(refused, "{:?}", text_for());
+    let live = sessions.live(answer.session_id.unwrap()).unwrap();
+    live.transport().write_user(b"l").unwrap();
+    assert_eq!(text_for(), TextFor::Goes);
+}
+
 #[test]
 fn a_reopened_tab_does_not_resume_an_unknown_one() {
     let home = Home::new();

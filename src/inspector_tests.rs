@@ -2,11 +2,16 @@
 //! width rule and the text of the lines.
 
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::inspector::{elapsed, fits, next_change, one_line, width_of, Ticker};
+use crate::inspector::{
+    count_by, elapsed, fits, next_change, one_line, width_of, Changes, ChangesWorker, Ticker,
+};
 use crate::terminal::{ProgramStatus, State};
+use crate::worktree_diff::tests::{Scratch, PLENTY};
 use crate::{Program, Rusterm, Session, Status, Workspace};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -185,4 +190,151 @@ fn no_letter_is_wider_than_its_estimate() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The worker of the changes line, which counts only when the test says so.
+/// Between two counts nothing reads the folders.
+struct Counts {
+    worker: ChangesWorker,
+    /// Lets one count go on.
+    go: mpsc::Sender<()>,
+    /// The worker is about to count.
+    ready: mpsc::Receiver<()>,
+    found: mpsc::Receiver<(PathBuf, Option<Changes>)>,
+}
+
+impl Counts {
+    fn of(scratch: &Scratch, folder: &Path) -> Self {
+        let git = scratch.git();
+        let (go, may_go) = mpsc::channel();
+        let (is_ready, ready) = mpsc::channel();
+        let (tell, found) = mpsc::channel();
+        let worker = ChangesWorker::start_with(
+            Duration::ZERO,
+            move |folder| {
+                let _ = is_ready.send(());
+                let _ = may_go.recv();
+                count_by(&git, folder, PLENTY)
+            },
+            move |folder, changes| {
+                let _ = tell.send((folder, changes));
+            },
+        );
+        worker.want(Some(folder.to_owned()));
+        let counts = Self {
+            worker,
+            go,
+            ready,
+            found,
+        };
+        counts.wait();
+        counts
+    }
+
+    fn wait(&self) {
+        self.ready.recv_timeout(2 * PLENTY).expect("a next count");
+    }
+
+    /// Counts once, and gives what the window is told: nothing when the line
+    /// stays as it is.
+    fn next(&self) -> Option<(PathBuf, Option<Changes>)> {
+        self.go.send(()).expect("the worker runs");
+        self.wait();
+        self.found.try_recv().ok()
+    }
+}
+
+fn changes(files: usize, additions: usize, deletions: usize) -> Option<Changes> {
+    Some(Changes {
+        files,
+        additions,
+        deletions,
+    })
+}
+
+#[test]
+fn a_failed_count_keeps_the_last_good_one_until_the_next() {
+    let scratch = Scratch::new("keeps");
+    let repo = scratch.changed_repo("repo");
+    let counts = Counts::of(&scratch, &repo);
+    assert_eq!(counts.next(), Some((repo.clone(), changes(2, 3, 1))));
+
+    // With a damaged index each of the three steps fails.
+    let index = repo.join(".git/index");
+    let good = std::fs::read(&index).unwrap();
+    std::fs::write(&index, "damaged").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\nand more\n").unwrap();
+    assert_eq!(counts.next(), None, "a failed count changed the line");
+    assert_eq!(
+        counts.next(),
+        None,
+        "a second failed count changed the line"
+    );
+
+    std::fs::write(&index, good).unwrap();
+    assert_eq!(counts.next(), Some((repo.clone(), changes(2, 4, 1))));
+}
+
+#[test]
+fn a_repository_that_git_cannot_read_keeps_its_count() {
+    let scratch = Scratch::new("bad-config");
+    let repo = scratch.changed_repo("repo");
+    let counts = Counts::of(&scratch, &repo);
+    assert_eq!(counts.next(), Some((repo.clone(), changes(2, 3, 1))));
+
+    // The first call of git fails already, in a folder that is a repository.
+    std::fs::write(repo.join(".git/config"), "[damaged").unwrap();
+    assert_eq!(counts.next(), None, "a failed count changed the line");
+}
+
+#[test]
+fn a_folder_that_is_no_repository_any_more_loses_its_count() {
+    let scratch = Scratch::new("no-repo");
+    let repo = scratch.changed_repo("repo");
+    let counts = Counts::of(&scratch, &repo);
+    assert_eq!(counts.next(), Some((repo.clone(), changes(2, 3, 1))));
+
+    let away = scratch.0.join("away");
+    std::fs::rename(repo.join(".git"), &away).unwrap();
+    assert_eq!(counts.next(), Some((repo.clone(), None)));
+
+    std::fs::rename(&away, repo.join(".git")).unwrap();
+    assert_eq!(counts.next(), Some((repo.clone(), changes(2, 3, 1))));
+
+    // The folder itself is gone.
+    std::fs::rename(&repo, scratch.0.join("moved")).unwrap();
+    assert_eq!(counts.next(), Some((repo.clone(), None)));
+}
+
+#[test]
+fn a_failed_count_shows_no_number_of_another_folder() {
+    let scratch = Scratch::new("other");
+    let good = scratch.changed_repo("good");
+    let bad = scratch.changed_repo("bad");
+    std::fs::write(bad.join(".git/index"), "damaged").unwrap();
+    let counts = Counts::of(&scratch, &good);
+    assert_eq!(counts.next(), Some((good.clone(), changes(2, 3, 1))));
+
+    counts.worker.want(Some(bad));
+    // The worker was about to count the first folder once more.
+    assert_eq!(counts.next(), None);
+    assert_eq!(
+        counts.next(),
+        None,
+        "a folder without a good count has none"
+    );
+}
+
+#[test]
+fn a_folder_that_was_made_again_does_not_keep_the_old_count() {
+    let scratch = Scratch::new("again");
+    let repo = scratch.changed_repo("repo");
+    let next = scratch.changed_repo("next");
+    std::fs::write(next.join(".git/index"), "damaged").unwrap();
+    let counts = Counts::of(&scratch, &repo);
+    assert_eq!(counts.next(), Some((repo.clone(), changes(2, 3, 1))));
+
+    std::fs::rename(&repo, scratch.0.join("old")).unwrap();
+    std::fs::rename(&next, &repo).unwrap();
+    assert_eq!(counts.next(), Some((repo.clone(), None)));
 }

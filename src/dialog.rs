@@ -9,6 +9,7 @@ use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, DisplayContrast, Key, KeyPress, ModalDismissal, View};
 use surface_material::shape::LayoutDirection;
 use surface_material::{
+    BaselineClearableSegmentedButtonOptions, BaselineSegmentedItem, BaselineSegmentedStyle,
     BasicDialogConfirmOptions, BasicDialogConfirmStyle, BasicDialogContent, BasicDialogOptions,
     ButtonAppearance, ButtonIcon, ButtonOptions, ButtonShape, ButtonSize, MaterialSymbol,
     OutlinedTextFieldOptions, TextFieldAdornments, TextFieldAppearance, Theme,
@@ -220,21 +221,35 @@ pub(crate) fn workspace_dialog(
             })
         })
     };
-    let choices = SegmentedControl::new("ws-layout", "Worktree location")
-        .width(252.)
-        .single_line_labels(true)
-        .choices([
-            SegmentedChoice::new("ws-grouped", "Grouped", layout_action(Grouped)),
-            SegmentedChoice::new("ws-alongside", "Alongside", layout_action(Alongside)),
-        ])
-        .single(
-            theme,
-            if form.layout() == Alongside {
-                "ws-alongside"
-            } else {
-                "ws-grouped"
-            },
-        )?;
+    let choice = |id, label, value| BaselineSegmentedItem {
+        id,
+        label: Some(label),
+        name: None,
+        icon: None,
+        disabled: false,
+        on_activate: layout_action(value),
+    };
+    // `SegmentedControl` takes no press on the choice that is on. Here it is a
+    // choice too: a later answer about the folder must not change it.
+    let choices = theme.baseline_clearable_segmented_button_styled(
+        BaselineClearableSegmentedButtonOptions {
+            id: "ws-layout",
+            name: "Worktree location",
+            available_width: 252.,
+            direction: LayoutDirection::LeftToRight,
+            text_scale: 1.,
+            selected: Some(match form.layout() {
+                Alongside => "ws-alongside",
+                Grouped => "ws-grouped",
+            }),
+        },
+        [
+            choice("ws-grouped", "Grouped", Grouped),
+            choice("ws-alongside", "Alongside", Alongside),
+        ],
+        DisplayContrast::Normal,
+        BaselineSegmentedStyle::default().with_single_line_labels(true),
+    )?;
     extra.push(inline(
         8.,
         [

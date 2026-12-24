@@ -436,7 +436,7 @@ impl Rusterm {
             notice.checking = true;
         }
         if kind == Kind::Resume {
-            self.await_pressed(tab_id);
+            self.await_pressed(tab_id, sessions);
         }
         self.ask(kind, tab_id, &id, sessions);
         true
@@ -452,7 +452,7 @@ impl Rusterm {
     pub(crate) fn resume_listed(&mut self, tab_id: &str, id: &str, sessions: &Sessions) {
         match crate::start_claude::resume_now(self, tab_id, id) {
             Some(click) => {
-                self.await_pressed(tab_id);
+                self.await_pressed(tab_id, sessions);
                 self.run(Kind::Listed, click, sessions);
             }
             // Another tab has opened it since the list was made.
