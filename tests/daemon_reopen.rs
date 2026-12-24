@@ -123,6 +123,19 @@ impl Daemon {
         self.open("/bin/bash", &["-c", &line, self.dir.to_str().unwrap()])
     }
 
+    /// As `open_claude`, below a program that does not ask how its children
+    /// ended. The process id stays in use after the stand-in has ended, as it
+    /// does for a moment when the system is slow to clear an orphan away.
+    fn open_claude_that_nobody_waits_for(&self, seconds: u32) -> libc::pid_t {
+        fs::write(self.dir.join("standin"), CLAUDE).unwrap();
+        let line = format!(
+            "set -m; cd \"$0\" && (SECONDS_TO_LIVE={seconds} exec /usr/bin/perl -e \
+             '$SIG{{HUP}} = \"IGNORE\"; if (!fork) {{ exec {{\"/bin/bash\"}} \"claude\", @ARGV }} \
+             sleep 40' standin \"$1\") </dev/null >/dev/null 2>&1 & wait"
+        );
+        self.open("/bin/bash", &["-c", &line, self.dir.to_str().unwrap()])
+    }
+
     fn record(&self) -> PathBuf {
         self.dir.join("pty.sock.stopping")
     }
@@ -313,7 +326,7 @@ fn wait_for(window: &mut Harness, mut done: impl FnMut(&Harness) -> bool) {
 #[test]
 fn it_goes_on_by_itself_once_after_the_old_programs_have_ended() {
     let daemon = Daemon::start();
-    let pid = daemon.open_claude("standin", "", 12);
+    let pid = daemon.open_claude_that_nobody_waits_for(12);
     daemon.stop();
     let (mut window, relaunched) = waiting(&daemon.socket, PATIENCE);
     let shown = texts(&window);
