@@ -1,11 +1,12 @@
 #!/bin/bash
 # Do only documents change in this pull request? See docs/ci.md.
-# Usage: ci-files.sh                  in the checkout, with the whole history
+# Usage: ci-files.sh                  in the checkout of the merge that GitHub
+#                                     makes, with the whole history
 #        ci-files.sh --read-by-code   print the documents that count as code
-# It takes EVENT, BASE_REF, BASE_SHA and HEAD_SHA from the environment and
-# prints documents=yes or documents=no. With any doubt the answer is "no", with
-# the reason on stderr, and everything runs. It does not fail then: the tests
-# that run are the check.
+# It takes EVENT, BASE_REF and HEAD_SHA from the environment and prints
+# documents=yes or documents=no. With any doubt the answer is "no", with the
+# reason on stderr, and everything runs. It does not fail then: the tests that
+# run are the check.
 set -uo pipefail
 export LC_ALL=C
 
@@ -53,15 +54,22 @@ is_document() {
 # base to main later, and would bring a green gate along.
 [[ "${BASE_REF:-}" == "main" ]] || everything "the base is not main"
 sha='^[0-9a-f]{40}$'
-[[ "${BASE_SHA:-}" =~ $sha && "${HEAD_SHA:-}" =~ $sha ]] || everything "the commits are not known"
+[[ "${HEAD_SHA:-}" =~ $sha ]] || everything "the commit is not known"
 
-bases="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" || everything "there is no merge base"
+# The base is the first parent of the merge that is checked out. The one that the
+# event names can be older than a commit of main that the branch took over.
+parents="$(git rev-list --parents -n 1 HEAD)" || everything "git does not know the merge"
+read -r _ base head more <<<"$parents"
+[[ "$base" =~ $sha && "$head" == "$HEAD_SHA" && -z "$more" ]] ||
+    everything "this is not the merge of the pull request"
+
+bases="$(git merge-base --all "$base" "$head")" || everything "there is no merge base"
 [[ "$bases" =~ $sha ]] || everything "there is not exactly one merge base"
 
 list="$(mktemp)" || everything "there is no temporary file"
 trap 'rm -f "$list"' EXIT
 # Without renames, a file that moves is a deleted file and a new one.
-git diff-tree -r -z --no-renames --name-only --ignore-submodules=none "$bases" "$HEAD_SHA" >"$list" ||
+git diff-tree -r -z --no-renames --name-only --ignore-submodules=none "$bases" "$head" >"$list" ||
     everything "git does not say which files change"
 
 count=0

@@ -10,7 +10,7 @@ The account has few macOS runners, and Rusterm needs them: it calls macOS system
 4. Collect corrections and push them together: each push to a ready pull request runs everything again. When a lot of work is left, make it a draft again (`gh pr ready --undo <number>`).
 5. Turn on auto-merge only after the review has passed.
 
-A draft cannot be merged, and it has no check with the name `gate`. The full tests of a draft can be started by hand, see below.
+A draft cannot be merged, and a push to it brings no check with the name `gate`. (A pull request that was ready before keeps the `gate` of that run on its commit.) The full tests of a draft can be started by hand, see below.
 
 ## What runs when
 
@@ -54,7 +54,7 @@ Files in `docs/` and `design/` are documents. A file there that the code or a te
 
 `README.md`, `AGENTS.md` and everything else count as code.
 
-The files of a pull request are its difference to the merge base with `main`. A file that moves counts in both places. Everything runs when there is any doubt: no answer from git, no merge base or more than one, no changed file, a hidden file, or a name with unusual characters.
+The files of a pull request are its difference to the merge base with `main`. A file that moves counts in both places. The base is taken from the merge that GitHub makes for the run, because the one that the event names can be older. Everything runs when there is any doubt: no answer from git, no merge base or more than one, no changed file, a hidden file, or a name with unusual characters.
 
 This applies only to pull requests into `main`. A pull request into another branch can be pointed at `main` later, and its green `gate` would then also stand for the code of that other branch.
 
