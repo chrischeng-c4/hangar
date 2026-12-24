@@ -15,7 +15,7 @@ use surface_platform::Clipboard;
 use weave_desktop::{Action, Sender};
 
 use crate::auto_nudge::AutoNudgeNotice;
-use crate::claude_scan::{ScanLoop, ScanOutcome, Shells};
+use crate::claude_scan::{shells_of, ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
 use crate::copies::Copies;
@@ -601,16 +601,8 @@ impl Sessions {
         });
         let claude_scan = daemon.as_ref().and_then(|runtime| {
             let client = Arc::clone(&runtime.client);
-            let shells: Shells = Arc::new(move || {
-                let status = client.status().ok()?;
-                Some(
-                    status
-                        .sessions
-                        .iter()
-                        .filter_map(|info| info.pid.map(|pid| (info.id, pid)))
-                        .collect(),
-                )
-            });
+            let shells: Shells =
+                Arc::new(move || client.status().ok().map(|status| shells_of(&status)));
             let woken = woken.clone();
             ScanLoop::start(shells, move |id| {
                 let _ = woken.send(id);
