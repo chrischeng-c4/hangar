@@ -29,6 +29,7 @@ use crate::control::Call;
 use crate::copies::{self, Copied, Copies};
 use crate::deliver::steps;
 use crate::link_files::FileCheck;
+use crate::slow_record::{part, Times};
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
@@ -268,6 +269,8 @@ struct Shown {
     look: LinkLook,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
+    /// [`Times::screens`] just before `snapshot` was taken.
+    screens: u64,
 }
 
 impl Shown {
@@ -305,6 +308,7 @@ impl Shown {
             link: Found::default(),
             look,
             redraws: 0,
+            screens: 0,
         }
     }
 
@@ -1072,8 +1076,10 @@ impl Live {
     /// Takes the screen without drawing it. True when it is another one, and
     /// then an open search is out of date.
     fn take_snapshot(&self) -> bool {
+        let screens = self.transport.times().map_or(0, Times::screens);
         let snapshot = self.transport.snapshot();
         let mut shown = self.shown.borrow_mut();
+        shown.screens = screens;
         if Arc::ptr_eq(&snapshot, &shown.snapshot) {
             return false;
         }
@@ -1656,8 +1662,9 @@ impl Live {
         let bytes = input::encode(press, application_cursor, keyboard_flags)?;
         let press = press.clone();
         Some(action(move || {
+            let _part = part("key");
             if live.transport.is_current() {
-                live.send(&bytes);
+                live.send_key(&bytes);
                 return;
             }
             // The modes of the program are not known here.
@@ -1673,10 +1680,24 @@ impl Live {
         }))
     }
 
+    /// [`Self::send`] of a key, which is measured on its way.
+    fn send_key(&self, bytes: &[u8]) {
+        let times = self.transport.times();
+        if let Some(times) = times {
+            times.key();
+        }
+        if !self.send(bytes) {
+            if let Some(times) = times {
+                times.refused();
+            }
+        }
+    }
+
     /// Text that was typed or that an input method committed.
     pub fn text(&self, text: &str) {
         if !text.is_empty() {
-            self.send(&input::paste(text, false));
+            let _part = part("key");
+            self.send_key(&input::paste(text, false));
         }
     }
 
@@ -2427,6 +2448,9 @@ impl Live {
     ) -> V {
         let on_terminal_focus = Rc::new(on_terminal_focus);
         let shown = self.shown.borrow();
+        if let Some(times) = self.transport.times() {
+            times.built(shown.screens);
+        }
         let fill = Insets::all(0.);
         let mut children = Vec::new();
         if let Some(grid) = &shown.grid {
@@ -3854,10 +3878,19 @@ mod tests {
     struct Held {
         inner: InProcessTransport,
         asked: Mutex<Vec<(String, SearchDone)>>,
+        /// Takes no input any more.
+        full: AtomicBool,
+        times: Option<Arc<Times>>,
     }
 
     impl SessionTransport for Held {
+        fn times(&self) -> Option<&Times> {
+            self.times.as_deref()
+        }
         fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
             self.inner.write_user(bytes)
         }
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
@@ -3962,6 +3995,58 @@ mod tests {
         }
     }
 
+    /// The next thing that is typed, such as a report of the pointer, is not
+    /// that key.
+    #[test]
+    fn a_key_that_is_refused_is_not_measured() {
+        let folder = std::env::temp_dir().join(format!("rt-live-full-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("slow.jsonl");
+        let record = crate::slow_record::Record::with(file.clone(), || false, || false).unwrap();
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        options.inherit_env = false;
+        let times = Times::new(7, Some(record.clone()));
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(Terminal::spawn(options, || {}).unwrap()),
+            asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(true),
+            times: Some(Arc::clone(&times)),
+        });
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        let answered = || {
+            std::thread::sleep(Duration::from_millis(150));
+            times.put(true);
+            times.done(false);
+        };
+        live.text("x");
+        answered();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !record.is_written_for_test() {
+            assert!(Instant::now() < deadline, "the record hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let text = || std::fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(text(), "", "of the key that was refused");
+        // One that is taken has its line.
+        held.full.store(false, Ordering::SeqCst);
+        live.text("x");
+        answered();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !text().contains("key to rustermd") {
+            assert!(Instant::now() < deadline, "no line");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        live.end();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
         let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
@@ -3976,6 +4061,8 @@ mod tests {
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
             asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+            times: None,
         });
         let live = Live::from_transport(
             0,
@@ -4034,6 +4121,8 @@ mod tests {
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
             asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+            times: None,
         });
         printed(&held, "READY");
         let live = Live::from_transport(
