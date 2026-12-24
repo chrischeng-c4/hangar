@@ -1,15 +1,20 @@
 //! Integration tests for Claude Code Auto-Ask nudge (`#36`, Stitch Screen `c63ede278bcb4b7792ba368670c0f8aa`).
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusterm::auto_nudge::{attach_auto_nudge, AutoNudgeConfig, AutoNudgeNotice};
 use rusterm::claude_session::encode_project_dir;
-use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
-use rusterm::terminal::SpawnOptions;
+use rusterm::daemon::{DaemonEvent, DaemonServer, SpawnSessionRequest};
+use rusterm::terminal::{SpawnOptions, State};
 use rusterm::{Program, Rusterm, Session, Status, Workspace};
 use surface_app::Runtime;
+
+/// A wait this long only ends a hang.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 fn temp_sock(label: &str) -> PathBuf {
     PathBuf::from(format!(
@@ -42,6 +47,65 @@ fn write_claude_turn(projects_dir: &Path, cwd: &Path, uuid: &str, text: &str) {
     std::fs::write(dir.join("active.jsonl"), format!("{line}\n")).unwrap();
 }
 
+/// What each tab is seen to do. Call it after `attach_auto_nudge`: the engine
+/// then has each state before the test does.
+fn watch_states(daemon: &DaemonServer) -> Receiver<(u64, State)> {
+    let (seen, states) = mpsc::channel();
+    daemon.state().add_event_listener(Arc::new(move |event| {
+        if let DaemonEvent::StatusChanged {
+            id,
+            status: Some(status),
+            ..
+        } = event
+        {
+            let _ = seen.send((id, status.state));
+        }
+    }));
+    states
+}
+
+/// Starts a tab whose `script` calls [`told`]. It is told to work, and to be
+/// done only when it was seen at work: a late reader takes both reports at once,
+/// and then no turn has ended. When this returns, the end of the turn was seen.
+fn start_turn(
+    daemon: &DaemonServer,
+    states: &Receiver<(u64, State)>,
+    cwd: &Path,
+    go: &Path,
+    script: &str,
+) -> u64 {
+    let mut opts = SpawnOptions::new("/bin/sh", cwd)
+        .args(["-c", script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("GO", go);
+    opts.inherit_env = false;
+    let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
+    let id = daemon.state().spawn_session(req).unwrap().id;
+    std::fs::write(go, "").unwrap();
+    is_seen(states, id, State::Working);
+    std::fs::write(go.with_extension("done"), "").unwrap();
+    is_seen(states, id, State::Done);
+    id
+}
+
+/// Waits until the tab `id` is seen in `state`.
+fn is_seen(states: &Receiver<(u64, State)>, id: u64, state: State) {
+    let deadline = Instant::now() + PATIENCE;
+    let mut seen = Vec::new();
+    while seen.last() != Some(&(id, state)) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match states.recv_timeout(left) {
+            Ok(state) => seen.push(state),
+            Err(error) => panic!("tab {id} is not seen as {state:?} ({error}): {seen:?}"),
+        }
+    }
+}
+
+/// Waits in a script until `file` is there.
+fn told(file: &str) -> String {
+    format!("while [ ! -e \"{file}\" ]; do sleep 0.01; done;")
+}
+
 #[test]
 fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce() {
     let sock = temp_sock("fire");
@@ -63,21 +127,15 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
     };
     let handle = attach_auto_nudge(daemon.state().clone(), config);
 
-    let mut opts = SpawnOptions::new("/bin/sh", &cwd)
-        .args([
-            "-c",
-            &format!(
-                "{} IFS= read -r line; echo \"NUDGED:$line\"; sleep 5",
-                turn_ends("")
-            ),
-        ])
-        .env("PATH", "/usr/bin:/bin");
-    opts.inherit_env = false;
-    let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
-    let info = daemon.state().spawn_session(req).unwrap();
-    let transport = daemon.state().get_transport(info.id).unwrap();
+    let states = watch_states(&daemon);
+    let script = format!(
+        "{} IFS= read -r line; echo \"NUDGED:$line\"; sleep 5",
+        turn_ends("")
+    );
+    let id = start_turn(&daemon, &states, &cwd, &projects.join("go"), &script);
+    let transport = daemon.state().get_transport(id).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let lines = transport.tail_lines(40).join("\n");
         if lines.contains("NUDGED:") && lines.contains("AskUserQuestion") {
@@ -90,7 +148,7 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
         thread::sleep(Duration::from_millis(25));
     }
 
-    assert_eq!(handle.nudge_count(info.id), 1);
+    assert_eq!(handle.nudge_count(id), 1);
 
     drop(handle);
     daemon.shutdown();
@@ -100,8 +158,9 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
 /// Claude Code finishes a turn, with `draft` in its input box.
 fn turn_ends(draft: &str) -> String {
     let edge = "─".repeat(80);
+    let (work, done) = (told("$GO"), told("$GO.done"));
     format!(
-        "printf '\\033]7501;state=working:app=claude-code\\007'; sleep 0.25; \
+        "{work} printf '\\033]7501;state=working:app=claude-code\\007'; {done} \
          printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
          printf '\\033]7501;state=done:app=claude-code\\007';"
     )
@@ -127,29 +186,41 @@ fn a_draft_in_the_input_box_is_not_nudged() {
         ..AutoNudgeConfig::default()
     };
     let handle = attach_auto_nudge(daemon.state().clone(), config);
-    let mut tabs = Vec::new();
-    // The empty one shows when the nudge would have come.
-    for draft in ["my draft", ""] {
-        let script = format!("stty -echo; {} exec cat", turn_ends(draft));
-        let mut opts = SpawnOptions::new("/bin/sh", &cwd)
-            .args(["-c", &script])
-            .env("PATH", "/usr/bin:/bin");
-        opts.inherit_env = false;
-        let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
-        tabs.push(daemon.state().spawn_session(req).unwrap().id);
-    }
+    let states = watch_states(&daemon);
+    let start =
+        |go: &str, script: String| start_turn(&daemon, &states, &cwd, &projects.join(go), &script);
     let text = |id| {
         let tab = daemon.state().get_transport(id).unwrap();
         tab.tail_lines(40).join("\n")
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !text(tabs[1]).contains("Please present") {
-        assert!(Instant::now() < deadline, "no nudge: {}", text(tabs[1]));
+    // The tab with the draft is late, and the other one waits until the worker
+    // has it in hand.
+    let script = format!("sleep 1; stty -echo; {} exec cat", turn_ends("my draft"));
+    let drafted = start("draft", script);
+    let deadline = Instant::now() + PATIENCE;
+    while handle.nudge_count(drafted) != 1 {
+        assert!(Instant::now() < deadline, "not due: {}", text(drafted));
+        thread::sleep(Duration::from_millis(10));
+    }
+    // The empty one shows when the nudge would have come.
+    let script = format!("stty -echo; {} exec cat", turn_ends(""));
+    let empty = start("empty", script);
+    let deadline = Instant::now() + PATIENCE;
+    while !text(empty).contains("Please present") {
+        assert!(Instant::now() < deadline, "no nudge: {}", text(empty));
         thread::sleep(Duration::from_millis(25));
     }
-    thread::sleep(Duration::from_millis(300));
-    assert!(text(tabs[0]).contains("❯ my draft"), "{}", text(tabs[0]));
-    assert!(!text(tabs[0]).contains("Please"), "{}", text(tabs[0]));
+    // One worker: it is through with the draft. What it typed there is ahead of
+    // this line, so it shows when the line does.
+    let transport = daemon.state().get_transport(drafted).unwrap();
+    transport.write_user(b"END\r").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while !text(drafted).contains("END") {
+        assert!(Instant::now() < deadline, "no END: {}", text(drafted));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(text(drafted).contains("❯ my draft"), "{}", text(drafted));
+    assert!(!text(drafted).contains("Please"), "{}", text(drafted));
 
     drop(handle);
     daemon.shutdown();
@@ -177,35 +248,59 @@ fn user_input_during_debounce_cancels_pending_nudge() {
     };
     let handle = attach_auto_nudge(daemon.state().clone(), config);
 
-    let mut opts = SpawnOptions::new("/bin/sh", &cwd)
-        .args([
-            "-c",
-            "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; sleep 0.25; printf '\\033]7501;state=done:app=claude-code\\033\\\\'; echo READY; sleep 5",
-        ])
-        .env("PATH", "/usr/bin:/bin");
-    opts.inherit_env = false;
-    let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
-    let info = daemon.state().spawn_session(req).unwrap();
-    let transport = daemon.state().get_transport(info.id).unwrap();
-
-    // Wait for Done to be reported and debounce to start.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !transport.tail_lines(20).join("\n").contains("READY") {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(15));
-    }
-    thread::sleep(Duration::from_millis(80));
-
-    // Human types during the 350ms debounce window -> must cancel the nudge!
-    transport.write_user(b"A\r").unwrap();
-
-    // Wait past the debounce window and verify nudge_count remains 0.
-    thread::sleep(Duration::from_millis(450));
-    assert_eq!(
-        handle.nudge_count(info.id),
-        0,
-        "human input during debounce must cancel the pending nudge"
+    // The worker stops here when a nudge is due, until the test lets it go.
+    let (reached, due) = mpsc::channel();
+    let (go_on, held) = mpsc::channel::<()>();
+    handle.before_due(move |id| {
+        let _ = reached.send(id);
+        let _ = held.recv_timeout(PATIENCE);
+    });
+    let states = watch_states(&daemon);
+    let script = format!(
+        "{} printf '\\033]7501;state=working:app=claude-code\\033\\\\'; {} \
+         printf '\\033]7501;state=done:app=claude-code\\033\\\\'; exec cat",
+        told("$GO"),
+        told("$GO.done")
     );
+    let start = |go: &str| start_turn(&daemon, &states, &cwd, &projects.join(go), &script);
+    let answer = |id| {
+        let transport = daemon.state().get_transport(id).unwrap();
+        transport.write_user(b"A\r").unwrap();
+    };
+    let is_due = |id| assert_eq!(due.recv_timeout(PATIENCE), Ok(id), "no nudge is due");
+
+    // The user types right after the turn. However slow this is, the worker has
+    // not looked before.
+    let early = start("early");
+    answer(early);
+    is_due(early);
+
+    // In the next tab the user types late, longer after the turn than the
+    // debounce, and still before the worker looks.
+    let late = start("late");
+    go_on.send(()).unwrap();
+    is_due(late);
+    thread::sleep(Duration::from_millis(600));
+    answer(late);
+
+    // Nobody types in the last tab. The one worker reaches it only when it is
+    // through with the others, and its nudge shows that one could come.
+    let quiet = start("quiet");
+    go_on.send(()).unwrap();
+    is_due(quiet);
+    for (id, when) in [(early, "early"), (late, "late")] {
+        assert_eq!(
+            handle.nudge_count(id),
+            0,
+            "human input during debounce must cancel the pending nudge ({when})"
+        );
+    }
+    go_on.send(()).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while handle.nudge_count(quiet) != 1 {
+        assert!(Instant::now() < deadline, "no nudge without input");
+        thread::sleep(Duration::from_millis(10));
+    }
 
     drop(handle);
     daemon.shutdown();
