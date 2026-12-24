@@ -344,6 +344,9 @@ pub(crate) struct Live {
     ids: NodeIds,
     /// The window shows this session. Output of a hidden one wakes nobody.
     visible: Arc<AtomicBool>,
+    /// What the transport was told last. The window says it with each build,
+    /// for every tab, and the transport may have to wait for a lock.
+    told_shown: Cell<Option<bool>>,
     /// The field that had the keyboard before the shell came stays until the
     /// terminal takes a key: a composition of an input method may go on in it.
     start_field: Cell<bool>,
@@ -551,6 +554,7 @@ impl Live {
             session_id: session,
             ids: NodeIds::new(session),
             visible,
+            told_shown: Cell::new(None),
             start_field: Cell::new(false),
             folder,
             branch,
@@ -630,6 +634,9 @@ impl Live {
     /// Says whether the window shows this session. A session that comes into
     /// view takes the output that arrived while it was hidden.
     pub fn set_visible(&self, visible: bool) {
+        if self.told_shown.replace(Some(visible)) == Some(visible) {
+            return;
+        }
         self.transport.set_shown(visible);
         if !visible {
             self.start_field.set(false);

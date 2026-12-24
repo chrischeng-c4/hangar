@@ -2,17 +2,21 @@
 //! See `docs/slow-record.md`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
+use rusterm::Launch;
 use serde_json::Value;
 use surface_app::{Event, Key, KeyPress, Modifiers};
 use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
 
 mod support;
 
-use support::slow_app::{command, empty_home, grid, wait, App, LAUNCH_TAKES, LOCKED};
+use support::slow_app::{command, empty_home, grid, wait, App, ECHO, LOCKED};
 use support::{sh, PATIENCE};
 
 const LATE: Duration = Duration::from_millis(300);
@@ -199,15 +203,67 @@ fn a_change_to_a_tab_whose_screen_comes_late_is_recorded() {
     assert!(grid(&window.app.harness, 0).contains("got-unseen"));
 }
 
+/// With a `rustermd`, no command finds a shell on the window's thread (#298), so
+/// this window has none: there the start of a tab is what takes long.
 #[test]
 fn a_command_that_takes_long_is_named() {
-    let mut window = Recorded::open("command");
-    let folder = serde_json::json!({ "path": "/" });
-    let asked = window.app.begin("tab.open", folder);
-    LAUNCH_TAKES.set(LATE);
-    rusterm::slow_record::turn(|| window.app.end(&asked)).expect("a tab");
-    LAUNCH_TAKES.set(Duration::ZERO);
-    let line = window.turn();
+    empty_home();
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("slow-record-{}-command", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let (file, kept) = (folder.join("slow.jsonl"), folder.join("workspaces.json"));
+    let control = PathBuf::from(format!("/tmp/rt-slow-{}-command.ctl", std::process::id()));
+    let takes = Arc::new(AtomicU64::new(0));
+    let (asked_takes, socket) = (Arc::clone(&takes), control.clone());
+    rusterm::slow_record::ask_for_the_lock(LOCKED.get());
+    let mut harness = Harness::open(1000., 600., move |wake| {
+        let launch = move || {
+            std::thread::sleep(Duration::from_millis(asked_takes.load(Ordering::SeqCst)));
+            Ok(Launch {
+                options: sh(ECHO),
+                fallback: false,
+            })
+        };
+        let wake = move || wake.wake();
+        rusterm::live_app_with_control(wake, launch, Clipboard::memory(), Some(kept), socket)
+    });
+    wait(&mut harness, "the first tab", |h| {
+        grid(h, 0).contains("ready")
+    });
+    harness.settle(Duration::from_millis(300), PATIENCE);
+    // The start of the window can be late too.
+    let _ = std::fs::remove_file(&file);
+
+    takes.store(LATE.as_millis() as u64, Ordering::SeqCst);
+    let (send, asked) = mpsc::channel();
+    let socket = control.clone();
+    std::thread::spawn(move || {
+        let params = serde_json::json!({ "path": "/" });
+        let _ = send.send(rusterm::control::send_request(&socket, "tab.open", params));
+    });
+    let end = Instant::now() + PATIENCE;
+    rusterm::slow_record::turn(|| loop {
+        harness.take_wake(Duration::from_millis(5));
+        if let Ok(answer) = asked.try_recv() {
+            break answer;
+        }
+        assert!(Instant::now() < end, "no answer");
+    })
+    .expect("a tab");
+    takes.store(0, Ordering::SeqCst);
+    let line = loop {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+        let mut lines = whole
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a line"));
+        if let Some(line) = lines.rfind(|line| line["stage"] == "turn") {
+            break line;
+        }
+        assert!(Instant::now() < end, "no turn: {text}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let parts = line["parts"].as_object().expect("parts");
     let command = parts.iter().find(|(name, time)| {
         let control = *name == "control tab.open" || *name == "back from a thread";
