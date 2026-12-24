@@ -19,7 +19,7 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 | Pull request, draft | yes | no | `gate (draft)` |
 | Pull request, ready | yes | yes | `gate` |
 | Pull request into `main`, ready, only documents | yes | no | `gate` |
-| Push to `main` | yes | yes, whatever changed | `gate` |
+| Push to `main`, see below | yes | yes, whatever changed | `gate` |
 | By hand | yes | yes | `gate (by hand)` |
 
 - `linux`: `cargo fmt --check`, and the search for the old name of the app (`scripts/ci-names.sh`). It comes first: when it fails, no macOS job starts.
@@ -28,6 +28,8 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 - The last job decides (`scripts/ci-gate.sh`).
 
 When a draft becomes ready while its run goes on, the new run replaces it. A run by hand and the run of a pull request do not cancel each other.
+
+On `main` a run that has started goes on to its end. Only one run waits behind it: when another commit comes, the waiting run is cancelled and the newer one waits. So not every commit of `main` has a run of its own, but the newest one always gets it, and it tests everything before it too.
 
 `dmg` does not run for a draft either. It runs when a pull request that changes the packaging becomes ready, by hand and for tags; see [release-dmg.md](release-dmg.md).
 
@@ -54,14 +56,15 @@ Files in `docs/` and `design/` are documents. A file there that the code or a te
 
 `README.md`, `AGENTS.md` and everything else count as code.
 
-The files of a pull request are its difference to the merge base with `main`. A file that moves counts in both places. The base is taken from the merge that GitHub makes for the run, because the one that the event names can be older. Everything runs when there is any doubt: no answer from git, no merge base or more than one, no changed file, a hidden file, or a name with unusual characters.
+Two differences have to contain only documents: what the pull request changes since its merge base with `main`, and what its merge changes on `main`. The second one shows a document that `main` has moved into the code meanwhile. A file that moves counts in both places. A link or a submodule is not a document. The base is taken from the merge that GitHub makes for the run, because the one that the event names can be older. Everything runs when there is any doubt: no answer from git, no merge base or more than one, no changed file, a hidden file, or a name with unusual characters.
 
 This applies only to pull requests into `main`. A pull request into another branch can be pointed at `main` later, and its green `gate` would then also stand for the code of that other branch.
 
-The search for the old name reads the documents too, so it runs in every run. It needs only `git`, `rustc` and the files: `scripts/ci-names.sh` compiles `tests/names.rs` without the crate. What needs the crate in that file is only for macOS.
+The search for the old name reads the documents too, so it runs in every run. It needs only `git`, `rustc` and the files: `scripts/ci-names.sh` compiles `tests/names.rs` without the crate, so that file uses only the standard library.
 
 ## When something goes wrong
 
 - **`gate` is red although every test passed:** look at `files` and `linux`. Repeat the failed jobs with `gh run rerun <run id> --failed`.
 - **A ready pull request waits for `gate` and no run is there:** GitHub starts no run while the branch has a conflict with its base. Resolve it and push.
+- **There is no run at all for a commit:** `[skip ci]` and the like in a commit message stop it. Do not use them. A pull request then has no `gate` and waits, and in the message of a squash merge they leave `main` without a run.
 - **The run was cancelled and nothing replaced it:** `gh run rerun <run id>`. A repeated run keeps the state of its start. The run of a draft stays the run of a draft; push, or make the pull request a draft and ready again.

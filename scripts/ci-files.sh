@@ -68,16 +68,31 @@ bases="$(git merge-base --all "$base" "$head")" || everything "there is no merge
 
 list="$(mktemp)" || everything "there is no temporary file"
 trap 'rm -f "$list"' EXIT
-# Without renames, a file that moves is a deleted file and a new one.
-git diff-tree -r -z --no-renames --name-only --ignore-submodules=none "$bases" "$head" >"$list" ||
-    everything "git does not say which files change"
 
-count=0
-while IFS= read -r -d '' file; do
-    is_document "$file" || everything "$(printf '%q is not only a document' "$file")"
-    count=$((count + 1))
-done <"$list"
-[[ "$count" -gt 0 ]] || everything "no file changes"
+# Each side is a regular file or not there: no link and no submodule.
+regular='^:(000000|100644|100755) (000000|100644|100755) '
+
+# Goes on only when nothing but documents differs between two commits.
+only_documents() {
+    local entry file
+    # Without renames, a file that moves is a deleted file and a new one.
+    git diff-tree -r -z --raw --no-renames --ignore-submodules=none "$1" "$2" >"$list" ||
+        everything "git does not say which files change"
+    count=0
+    while IFS= read -r -d '' entry; do
+        IFS= read -r -d '' file || everything "the list of git is not complete"
+        is_document "$file" || everything "$(printf '%q is not only a document' "$file")"
+        [[ "$entry" =~ $regular ]] || everything "$(printf '%q is not a regular file' "$file")"
+        count=$((count + 1))
+    done <"$list"
+    [[ "$count" -gt 0 ]] || everything "no file changes"
+}
+
+# What the merge changes on main. When main has moved a document into the code,
+# the merge brings the change of the branch there.
+only_documents "$base" HEAD
+# What the pull request changes.
+only_documents "$bases" "$head"
 
 echo "only documents change: $count" >&2
 echo "documents=yes"
