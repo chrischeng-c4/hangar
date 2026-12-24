@@ -47,6 +47,18 @@ impl Typed {
             Self::Text(text) | Self::Paste(text, _) => text.len(),
         }
     }
+
+    fn type_into(self, live: &Rc<Live>) {
+        match self {
+            Self::Key(press) => {
+                if let Some(act) = live.key(&press) {
+                    act();
+                }
+            }
+            Self::Text(text) => live.text(&text),
+            Self::Paste(text, late) => live.paste_text(text, late),
+        }
+    }
 }
 
 /// What a tab has kept. When it goes away without being typed, the log says
@@ -74,15 +86,7 @@ impl Kept {
     /// Types everything into the tab, in the order in which it came.
     pub(crate) fn type_into(mut self, live: &Rc<Live>) {
         for typed in std::mem::take(&mut self.typed) {
-            match typed {
-                Typed::Key(press) => {
-                    if let Some(act) = live.key(&press) {
-                        act();
-                    }
-                }
-                Typed::Text(text) => live.text(&text),
-                Typed::Paste(text, late) => live.paste_text(text, late),
-            }
+            typed.type_into(live);
         }
     }
 }
@@ -102,7 +106,13 @@ impl Sessions {
         session
     }
 
+    /// Keeps it until the tab has its shell. The end of a composition can come
+    /// after that, and goes in at once.
     pub(crate) fn keep(&self, tab_id: &str, typed: Typed) {
+        if let Some(live) = self.live_of_tab(tab_id) {
+            typed.type_into(&live);
+            return;
+        }
         let mut all = self.kept.borrow_mut();
         let kept = all.entry(tab_id.to_owned()).or_insert_with(|| Kept {
             tab_id: tab_id.to_owned(),
@@ -172,8 +182,7 @@ fn keep_key(sessions: &Rc<Sessions>, tab_id: &str, press: &KeyPress) -> Option<A
     }))
 }
 
-/// The nodes that take the keyboard while a new tab starts. They show
-/// nothing: a composition of an input method is not drawn.
+/// The nodes that take the keyboard while a new tab starts.
 pub(crate) fn keys_view(sessions: &Rc<Sessions>, tab_id: &str) -> [V; 2] {
     let fill = Insets::all(0.);
     let screen = Node::new(Role::Group, "Terminal screen")
@@ -200,6 +209,12 @@ pub(crate) fn keys_view(sessions: &Rc<Sessions>, tab_id: &str) -> [V; 2] {
             let (of, id) = (Rc::clone(&of), id.clone());
             Some(action(move || of.keep(&id, Typed::Text(text.clone()))))
         });
+    [field_view(sessions, tab_id), screen]
+}
+
+/// The field for the keys. It shows nothing: a composition of an input method
+/// is not drawn.
+pub(crate) fn field_view(sessions: &Rc<Sessions>, tab_id: &str) -> V {
     let style = Style::default()
         .absolute(Insets {
             left: Length::Px(16.),
@@ -218,12 +233,11 @@ pub(crate) fn keys_view(sessions: &Rc<Sessions>, tab_id: &str) -> [V; 2] {
         .styled(style);
     let (keys, key_tab) = (Rc::clone(sessions), tab_id.to_owned());
     let (text, text_tab) = (Rc::clone(sessions), tab_id.to_owned());
-    let field = View::new(field)
+    View::new(field)
         .translate_command_keys()
         .on_key(move |press| keep_key(&keys, &key_tab, press))
         .on_input(move |typed| {
             let (of, id) = (Rc::clone(&text), text_tab.clone());
             action(move || of.keep(&id, Typed::Text(typed.clone())))
-        });
-    [field, screen]
+        })
 }

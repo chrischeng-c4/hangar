@@ -104,6 +104,9 @@ pub(crate) struct Starts {
     /// The group had its time while the window was about to end.
     late: bool,
     gone: Option<SystemTime>,
+    /// Shells that a former start of a tab found while a new one is on its
+    /// way, by tab id. The new one may find the same shell.
+    spare: Vec<(String, SessionId)>,
 }
 
 impl Session {
@@ -390,19 +393,29 @@ impl Rusterm {
                     tab.live.is_none() && tab.starting.is_some_and(|s| s.number == start.number)
                 });
                 let Some(place) = place else {
-                    // The tab was closed meanwhile.
-                    if self.place_of(&start.tab_id).is_none() {
+                    // The tab was closed meanwhile, and perhaps opened again.
+                    let now = self.place_of(&start.tab_id);
+                    if now.is_none() {
                         sessions.drop_kept(&start.tab_id, None);
                     }
                     if let Ok(info) = shell {
-                        sessions.close_unused(info.id);
+                        self.starts.spare.push((start.tab_id.clone(), info.id));
+                    }
+                    if !now.is_some_and(|now| self.tab_at(now).is_starting_shell()) {
+                        self.close_spare(&start.tab_id, sessions);
                     }
                     return;
                 };
                 let path = self.tab_at(place).path.clone();
                 let shell = shell.map(|info| *info);
                 let started = sessions.attach_spawned(&start.tab_id, path.as_deref(), shell);
+                let live = started.live.and_then(|id| sessions.live(id));
                 self.has_shell(place, started, &start, sessions);
+                self.close_spare(&start.tab_id, sessions);
+                let takes_keys = !self.tab_at(place).has_conversation();
+                if let Some(live) = live.filter(|_| takes_keys && self.is_shown(place)) {
+                    live.keep_start_field();
+                }
             }
             Told::Branches(all) => {
                 for (tab_id, branch) in all {
@@ -425,6 +438,16 @@ impl Rusterm {
             Told::TextsAreLate => self.move_texts(sessions),
             Told::TextIsDone { tab_id, answer } => self.heard_of_text(&tab_id, &answer),
         }
+    }
+
+    /// No start of the tab is on its way any more that may find these.
+    fn close_spare(&mut self, tab_id: &str, sessions: &Sessions) {
+        self.starts.spare.retain(|(tab, id)| {
+            if tab == tab_id {
+                sessions.close_unused(*id);
+            }
+            tab != tab_id
+        });
     }
 
     fn has_shell(&mut self, place: Place, started: Session, start: &Start, sessions: &Sessions) {

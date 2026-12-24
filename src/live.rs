@@ -340,6 +340,9 @@ pub(crate) struct Live {
     ids: NodeIds,
     /// The window shows this session. Output of a hidden one wakes nobody.
     visible: Arc<AtomicBool>,
+    /// The field that had the keyboard before the shell came stays until the
+    /// terminal takes a key: a composition of an input method may go on in it.
+    start_field: Cell<bool>,
     /// Where the shell is, as last read.
     folder: Arc<Mutex<PathBuf>>,
     /// The git branch of `folder`, as last read without spawning subprocesses.
@@ -544,6 +547,7 @@ impl Live {
             session_id: session,
             ids: NodeIds::new(session),
             visible,
+            start_field: Cell::new(false),
             folder,
             branch,
             claude_session: Arc::new(Mutex::new(None)),
@@ -623,9 +627,20 @@ impl Live {
     /// view takes the output that arrived while it was hidden.
     pub fn set_visible(&self, visible: bool) {
         self.transport.set_shown(visible);
+        if !visible {
+            self.start_field.set(false);
+        }
         if !self.visible.swap(visible, Ordering::SeqCst) && visible {
             self.refresh();
         }
+    }
+
+    pub(crate) fn keep_start_field(&self) {
+        self.start_field.set(true);
+    }
+
+    pub(crate) fn has_start_field(&self) -> bool {
+        self.start_field.get()
     }
 
     /// The process id of the shell running in this session, if known.
@@ -2273,9 +2288,13 @@ impl Live {
         // The editor owns clipboard chords. Handle the layout key here,
         // where copy can read the grid and paste can use the PTY protocol.
         .translate_command_keys()
-        .on_key(move |press| keys.key(press))
+        .on_key(move |press| {
+            keys.start_field.set(false);
+            keys.key(press)
+        })
         .on_input(move |typed| {
             let live = Rc::clone(&text);
+            live.start_field.set(false);
             action(move || live.text(&typed))
         })
     }

@@ -1191,6 +1191,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
             });
             parts.extend(pane(body));
+            if let Some(sessions) = ui.as_ref().filter(|_| live.has_start_field()) {
+                parts.push(crate::typed_ahead::field_view(sessions, &session.tab_id));
+            }
             parts
         }
         Some(Tab::Failed(error)) => pane(failed(index, session.live, &error, state, ui)).into(),

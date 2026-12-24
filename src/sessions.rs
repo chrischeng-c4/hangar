@@ -1107,7 +1107,11 @@ impl Sessions {
     }
 
     /// Closes a shell that arrived for no tab, unless somebody typed into it.
+    /// After a lost answer, two starts of one tab can find the same shell.
     pub(crate) fn close_unused(&self, id: SessionId) {
+        if self.tabs.borrow().contains_key(&id) || self.parked.borrow().contains_key(&id) {
+            return;
+        }
         let Some(daemon) = &self.daemon else {
             return;
         };
@@ -1573,6 +1577,13 @@ impl Sessions {
             Tab::Running { live, .. } => Some(live),
             Tab::Failed(_) => None,
         }
+    }
+
+    /// The terminal of the tab `tab_id`, when its shell is there.
+    pub(crate) fn live_of_tab(&self, tab_id: &str) -> Option<Rc<Live>> {
+        let ids = self.tab_ids.borrow();
+        let mut of_tab = ids.iter().filter(|(_, tab)| *tab == tab_id);
+        of_tab.find_map(|(id, _)| self.live(*id))
     }
 
     fn all_live(&self) -> Vec<Rc<Live>> {
