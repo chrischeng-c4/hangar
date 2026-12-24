@@ -807,3 +807,207 @@ fn a_try_that_types_nothing_keeps_the_reservation_of_the_one_before() {
     assert_eq!(typed.reserve("x", "a"), Some(false));
     assert_eq!(typed.reserve("x", "b"), None);
 }
+
+// ----- which id the command names (#197) --------------------------------------------
+
+/// A Claude in the same project whose conversation cannot be told: every other
+/// conversation of the project is unknown.
+fn unsure_beside(home: &Home) {
+    home.moved("w", "lost");
+    let body = r#"{"sessionId":"w"}"#;
+    home.process("default", 9001, body, &["claude"], Some("/p"));
+}
+
+fn resume_in(folder: &str, id: &str) -> Option<String> {
+    let folder = match folder {
+        "default" => "~/.claude".to_owned(),
+        name => format!("~/{name}/profiles/{PROFILE}/claude"),
+    };
+    Some(format!("CLAUDE_CONFIG_DIR={folder} claude --resume {id}"))
+}
+
+#[test]
+fn an_unknown_conversation_that_went_on_names_its_end() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.moved("y", "z");
+    home.said("z");
+    unsure_beside(&home);
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(notice.command.as_deref(), Some("claude --resume z"));
+    // The rest of the words are as before, and the notice is of the saved id.
+    let app = crate::names::APP;
+    assert_eq!(
+        text(&notice),
+        format!(
+            "{app} could not tell whether it still runs. Only if you are sure that it has \
+             ended, run: claude --resume z"
+        )
+    );
+    assert_eq!(notice.id, "x");
+    // Also when the files of the processes cannot be read.
+    fs::write(home.config("default").join("sessions/9001.json"), "half").unwrap();
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(notice.command.as_deref(), Some("claude --resume z"));
+}
+
+#[test]
+fn the_saved_id_is_named_when_the_end_cannot_be_told() {
+    let home = Home::new();
+    // The next session is not there, and the record of the next one is broken.
+    home.moved("x", "lost");
+    home.moved("a", "b");
+    home.unknown("b");
+    for id in ["x", "a"] {
+        let notice = notice_of(&home, DEFAULT, id);
+        assert_eq!(notice.command, Some(format!("claude --resume {id}")));
+    }
+    // Two folders say two different ends.
+    home.write(".hangar", "p", &[said("user"), moved("p", "q")]);
+    home.write(".rusterm", "p", &[said("user"), moved("p", "r")]);
+    home.write(".hangar", "q", &[said("user")]);
+    home.write(".rusterm", "r", &[said("user")]);
+    let notice = notice_of(&home, PROFILE, "p");
+    assert_eq!(notice.command, resume_in(".rusterm", "p"));
+}
+
+#[test]
+fn the_command_of_a_profile_names_the_folder_with_the_whole_transcript() {
+    let home = Home::new();
+    unsure_beside(&home);
+    // The copy in the new folder was made before the conversation went on.
+    home.write(".rusterm", "x", &[said("user")]);
+    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
+    home.write(".hangar", "y", &[said("user")]);
+    let command = |id| notice_of(&home, PROFILE, id).command;
+    assert_eq!(command("x"), resume_in(".hangar", "y"));
+    // A shorter copy of the end is not enough.
+    let both = [said("user"), said("assistant")];
+    home.write(".hangar", "y", &both);
+    home.write(".rusterm", "y", &both[..1]);
+    assert_eq!(command("x"), resume_in(".hangar", "y"));
+    // The folder of the profile comes first when it has as much.
+    home.write(".rusterm", "y", &both);
+    home.write("default", "y", &both);
+    assert_eq!(command("x"), resume_in(".rusterm", "y"));
+    // And the default folder last.
+    home.write(".hangar", "old", &both);
+    home.write("default", "old", &both);
+    assert_eq!(command("old"), resume_in(".hangar", "old"));
+    home.said("only-default");
+    assert_eq!(
+        command("only-default"),
+        resume_in("default", "only-default")
+    );
+}
+
+#[test]
+fn no_command_when_no_folder_has_the_transcript() {
+    let home = Home::new();
+    let dir = home.config("default").join("sessions");
+    home.running(9001, &["claude"], Some("/p"));
+    fs::write(dir.join("9001.json"), "half").unwrap();
+    let notice = notice_of(&home, PROFILE, "never-said");
+    assert!(notice.title().ends_with("was not resumed"));
+    assert_eq!(notice.command, None);
+    let app = crate::names::APP;
+    assert_eq!(
+        text(&notice),
+        format!("{app} could not tell whether it still runs.")
+    );
+    // Without a profile there is one folder only, and Claude says what it thinks.
+    let notice = notice_of(&home, DEFAULT, "never-said");
+    assert_eq!(
+        notice.command.as_deref(),
+        Some("claude --resume never-said")
+    );
+}
+
+/// The conversation is free, but the profile cannot get its transcript.
+#[test]
+fn a_copy_that_fails_names_the_end_where_it_is() {
+    use crate::resume_once::{look, Found, Look, Pending};
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
+    home.write(".hangar", "y", &[said("user")]);
+    let own = home.config(".rusterm");
+    fs::create_dir_all(&own).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    let id = first(&shown).tab_id.clone();
+    let pressed = shown.click(&id, "x").unwrap().line().unwrap_err();
+    let mut found = look(vec![Pending {
+        tab_id: id,
+        live: 1,
+        binding: binding(PROFILE),
+        places: home.places(),
+        input_seq: 0,
+        seen: None,
+        look: Look::First {
+            tab: Box::new(first(&shown).clone()),
+            held: Default::default(),
+            gone: None,
+            left: None,
+        },
+    }]);
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+    let Some((_, Found::Kept(saved, started))) = found.pop() else {
+        panic!("it is not kept");
+    };
+    assert_eq!(saved, "x");
+    for state in [pressed, started] {
+        let notice = Notice::new("x", state, &binding(PROFILE), Some(&home.root));
+        assert_eq!(notice.command, resume_in(".hangar", "y"));
+    }
+}
+
+#[test]
+fn the_tab_keeps_the_end_after_the_copied_command() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    unsure_beside(&home);
+    let (mut window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+    press(&mut window, "resume-copy");
+    let copied = sessions.copied().unwrap();
+    assert!(words(&window).contains(&format!("run: {copied}")));
+    // The user runs it in the tab.
+    let id = copied.strip_prefix("claude --resume ").unwrap().to_owned();
+    let info = crate::claude_session::ClaudeSessionInfo {
+        id: id.clone(),
+        name: None,
+        resumed: Some(id),
+    };
+    let live = state.0.with(|h| first(h).live).unwrap();
+    state
+        .1
+        .update(|h| h.session_changed(live, None, None, Some(&info), false));
+    redraw(&mut window);
+    assert_eq!(state.0.with(|h| ids(first(h))), both(Some("y"), None));
+    assert!(!has(&window, "resume-notice"));
+    // Rusterm itself typed nothing.
+    assert_eq!(typed(&log), "");
+}
+
+#[test]
+fn a_check_names_the_new_end() {
+    let home = Home::new();
+    home.said("x");
+    unsure_beside(&home);
+    let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(words(&window).contains("run: claude --resume x"));
+    home.moved("x", "y");
+    home.said("y");
+    press(&mut window, "resume-check");
+    let said = words(&window);
+    assert!(said.contains("run: claude --resume y"), "{said}");
+    // Something changed. The next check finds the same.
+    assert!(!said.contains("Last checked"), "{said}");
+    press(&mut window, "resume-check");
+    assert!(words(&window).contains("Last checked"));
+    // The tab waits for what it has saved.
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+}
