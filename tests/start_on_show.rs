@@ -172,6 +172,7 @@ impl Desk {
             echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
             if [ -e "$D/app" ]; then
+                [ ! -e "$D/inline" ] || seq 1 200
                 stty raw -echo
                 SENT="$D/sent.$T" '{}' --exact stand_in --ignored --nocapture
                 # It has ended, and the shell shows its prompt again.
@@ -1202,7 +1203,8 @@ fn stand_in() {
     // Whether the folder is trusted.
     claude.question = std::path::Path::new(&file).with_file_name("asks").exists();
     let is = |what: &str| std::path::Path::new(&file).with_file_name(what).exists();
-    let (lingers, slow) = (is("lingers"), is("slow"));
+    let (lingers, slow, works) = (is("lingers"), is("slow"), is("works"));
+    claude.inline = is("inline");
     let (send, keys) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = [0; 65536];
@@ -1239,10 +1241,12 @@ fn stand_in() {
                         // Its empty box stays for a moment.
                         let _ = out.write_all(claude.screen().as_bytes());
                         let _ = out.flush();
-                        std::thread::sleep(Duration::from_millis(1200));
+                        std::thread::sleep(Duration::from_millis(500));
                     }
                     return;
                 }
+                // The answer lets it work on.
+                claude.working = works && matches!(last, Some("ANSWER 'y'"));
                 if slow && bytes.ends_with(b"\r") {
                     std::thread::sleep(Duration::from_millis(700));
                 }
@@ -1433,6 +1437,67 @@ fn a_text_does_not_go_to_a_claude_that_shuts_down() {
     assert_eq!(desk.typed(0), Desk::resumed(0));
 }
 
+/// It worked already before the text that ends it: that is no sign of life.
+#[test]
+fn a_claude_that_was_at_work_before_the_text_is_not_taken_for_alive() {
+    let mut desk = asking_desk();
+    for flag in ["lingers", "works"] {
+        std::fs::write(desk.dir.join(flag), "").unwrap();
+    }
+    for text in ["exit", "down-4\ndown-5"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait_for_question(0);
+    desk.draw_for(A_WHILE);
+    desk.keys(0, "y");
+    desk.becomes("down-4\ndown-5", "failed");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "ANSWER 'y'\nexit");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+/// The box is not in view then, and Claude is there all the same.
+#[test]
+fn a_text_reaches_a_claude_whose_view_the_user_has_scrolled() {
+    rusterm::start_on_show::set_text_wait(Duration::from_secs(10));
+    let mut desk = held_desk(&one_workspace(4, 0));
+    std::fs::write(desk.dir.join("inline"), "").unwrap();
+    for text in ["view-1", "view-2"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait("the first text", |d| d.sent(0) == "view-1");
+    let number = desk.number(0);
+    let direct = DaemonClient::connect(&desk.daemon.direct).unwrap();
+    direct.scroll(number, 50).unwrap();
+    assert!(direct.snapshot(number).unwrap().scroll_offset > 0);
+    desk.wait("both texts", |d| d.sent(0) == "view-1\nview-2");
+}
+
+/// Its shell runs on for as long as the close can be undone.
+#[test]
+fn a_text_does_not_go_into_a_tab_that_was_closed_while_it_waited() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    for text in ["shut-1", "shut-2", "shut-3"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait("the first text", |d| d.sent(0) == "shut-1");
+    desk.draw_for(Duration::from_millis(600));
+    desk.call("tab.close", json!({ "target": "tab-0" }))
+        .unwrap();
+    for text in ["shut-2", "shut-3"] {
+        assert_eq!(desk.becomes(text, "failed"), "the tab was closed");
+    }
+    desk.draw_for(A_WHILE * 3);
+    assert_eq!(desk.sent(0), "shut-1");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
 #[test]
 fn a_slow_claude_gets_each_text_once() {
     let mut desk = held_desk(&one_workspace(4, 0));
@@ -1545,7 +1610,7 @@ fn a_text_waits_for_a_shell_that_an_earlier_window_left() {
 /// typed into it, and there is no notice (#258).
 #[test]
 fn a_refusal_for_a_shell_without_a_prompt_says_what_to_do_and_ends() {
-    const WHAT_TO_DO: &str = "run claude --resume in the tab";
+    const WHAT_TO_DO: &str = "run claude --resume in the tab and wait until it is ready";
     rusterm::start_on_show::set_text_wait(Duration::from_secs(20));
     let mut state = one_workspace(4, 0);
     for n in [0, 1] {

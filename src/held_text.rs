@@ -701,6 +701,7 @@ pub(crate) mod tests {
     #[test]
     fn an_old_report_lets_no_text_into_the_shell_after_the_time() {
         crate::start_on_show::set_text_wait(Duration::from_millis(300));
+        let _home = Home::new();
         let (_window, state, sessions, id) = after_an_earlier_claude("late");
         state.1.update(|h| {
             h.await_pressed(&id, &sessions);
@@ -731,6 +732,8 @@ pub(crate) mod tests {
                 let pending = std::mem::take(&mut h.pending_resume);
                 assert_eq!(pending.len(), 1);
                 h.resume_confirmed(crate::resume_once::look(pending), &sessions);
+                // One that comes just now does not make it forget the reason.
+                h.hold_text(&id, held(1), &sessions);
                 h.move_texts(&sessions);
             });
             state.0.with(|h| {

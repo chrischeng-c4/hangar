@@ -785,6 +785,8 @@ mod tests {
         /// No answer after this many writes.
         broken_after: Option<usize>,
         prompt: bool,
+        /// The user has scrolled up, and sees older lines.
+        scrolled: usize,
         /// How long the program needs to draw, and what it drew when.
         lag: Duration,
         drawn: Vec<(Instant, FakeClaude)>,
@@ -807,6 +809,7 @@ mod tests {
                 screen: None,
                 broken_after: None,
                 prompt: false,
+                scrolled: 0,
                 leaves: None,
             }
         }
@@ -864,8 +867,13 @@ mod tests {
             let claude = &seen.unwrap_or(&self.drawn[0]).1;
             let screen = self.screen.clone().unwrap_or_else(|| claude.screen());
             let (columns, rows) = (self.claude.columns as u16, self.claude.rows as u16);
+            let mut seen = snapshot_from_vt(columns, rows, screen.as_bytes());
+            if self.scrolled > 0 {
+                seen = snapshot_from_vt(columns, rows, b"\x1b[?2004holder lines");
+                seen.scroll_offset = self.scrolled;
+            }
             Ok(Now {
-                screen: Arc::new(snapshot_from_vt(columns, rows, screen.as_bytes())),
+                screen: Arc::new(seen),
                 exit: None,
                 status: program_status_from_vt(screen.as_bytes()),
                 typed: self.typed,
@@ -903,7 +911,9 @@ mod tests {
             self.prompt
         }
 
-        fn to_bottom(&mut self) {}
+        fn to_bottom(&mut self) {
+            self.scrolled = 0;
+        }
     }
 
     #[test]
@@ -1433,6 +1443,22 @@ mod tests {
         assert_eq!(outlives(&mut tab, true), (STAYS, Ok(())));
         let mut tab = Model::new(FakeClaude::with_draft("my draft"));
         assert_eq!(outlives(&mut tab, false), (STAYS, Ok(())));
+    }
+
+    #[test]
+    fn a_view_that_is_scrolled_up_goes_down_for_the_next_text() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.scrolled = 9;
+        let (time, answer) = outlives(&mut tab, false);
+        assert_eq!((answer, tab.scrolled), (Ok(()), 0));
+        assert!(time <= STAYS + NEXT_TRY, "{time:?}");
+        // A question is left as the user sees it.
+        let mut asks = FakeClaude::default();
+        asks.question = true;
+        let mut tab = Model::new(asks);
+        tab.scrolled = 9;
+        assert_eq!(outlives(&mut tab, false).1, Err(Why::Question));
+        assert_eq!(tab.scrolled, 9);
     }
 
     #[test]
