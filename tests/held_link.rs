@@ -571,25 +571,25 @@ fn app_keys(app: &mut App, modifiers: Modifiers) {
 }
 
 /// Requests about a tab. Others, as the ones for the layout, have a rhythm of
-/// their own.
-const OF_A_TAB: [&str; 9] = [
+/// their own, and so has `status`: it is about all tabs, and the search for the
+/// conversations of Claude sends it at most once a second.
+const OF_A_TAB: [&str; 8] = [
     "snapshot",
     "program_status",
     "text_between",
     "tail_lines",
     "logical_line",
-    "status",
     "prompt_state",
     "write_user",
     "acknowledge_status",
 ];
 
-/// How many of them have reached `rustermd`, from any thread.
-fn asked(app: &App) -> usize {
+/// How many of `kinds` have reached `rustermd`, from any thread.
+fn asked(app: &App, kinds: &[&str]) -> usize {
     let order = app.daemon.order();
     order
         .iter()
-        .filter(|op| OF_A_TAB.contains(&op.as_str()))
+        .filter(|op| kinds.contains(&op.as_str()))
         .count()
 }
 
@@ -602,7 +602,8 @@ fn moving_the_pointer_asks_rustermd_for_nothing() {
         slow_app::grid(h, 0).contains("got-https")
     });
     app.settle();
-    let (here, all) = (requests_of_this_thread().len(), asked(&app));
+    let (here, all) = (requests_of_this_thread().len(), asked(&app, &OF_A_TAB));
+    let (began, statuses) = (Instant::now(), asked(&app, &["status"]));
     let mut seen = 0;
     for modifiers in [NONE, COMMAND] {
         for column in 0..60 {
@@ -619,7 +620,12 @@ fn moving_the_pointer_asks_rustermd_for_nothing() {
     app.serve(A_WHILE);
     assert!(seen >= 20, "the address was underlined in {seen} places");
     assert_eq!(requests_of_this_thread()[here..], [] as [String; 0]);
-    assert_eq!(asked(&app) - all, 0, "{:?}", app.daemon.order());
+    let order = app.daemon.order();
+    assert_eq!(asked(&app, &OF_A_TAB) - all, 0, "{order:?}");
+    // Not one for each move: there were hundreds.
+    let by_the_clock = began.elapsed().as_secs() as usize + 1;
+    let statuses = asked(&app, &["status"]) - statuses;
+    assert!(statuses <= by_the_clock, "{statuses} in {order:?}");
 }
 
 #[test]
