@@ -89,6 +89,9 @@ enum SelectionMode {
 enum PointerGesture {
     /// Primary `⌘+Click` on a detected link; activates on `Up` unless dragged away.
     CmdClick { origin: (f32, f32) },
+    /// The button is still down, but its release does nothing any more: a
+    /// `⌘+Click` was dragged away, or the lines moved under the press.
+    Over,
     /// Deferred primary press in Claude Code or click-only mouse mode:
     /// dragging promotes to local text selection, while releasing without
     /// dragging sends SGR/X10 Press + Release to the PTY.
@@ -293,6 +296,12 @@ impl Shown {
     /// The row and column under a point from the top left of the grid.
     fn cell_under(&self, (x, y): (f32, f32)) -> (u16, u16) {
         cells::cell_at(&self.snapshot, self.cell, x, y)
+    }
+
+    /// The press that is on its way does nothing any more.
+    fn end_gesture(&mut self) {
+        self.gesture = self.gesture.map(|_| PointerGesture::Over);
+        self.pressed_link = None;
     }
 
     /// ⌘ is down with the pointer at `at`, or it is not.
@@ -752,8 +761,17 @@ impl Live {
             self.refresh();
         }
         // ⌘ can go up over another tab, and nothing says so here.
-        if !visible && self.shown.borrow().held.is_some() {
-            self.shown.borrow_mut().hold(None);
+        if !visible {
+            self.forget_held();
+        }
+    }
+
+    /// Surface will not say here that ⌘ goes up: the terminal left the view,
+    /// something covers it, or the window has another size.
+    pub(crate) fn forget_held(&self) {
+        let mut shown = self.shown.borrow_mut();
+        if shown.held.is_some() {
+            shown.hold(None);
         }
     }
 
@@ -1006,7 +1024,7 @@ impl Live {
         if snapshot.size != shown.snapshot.size {
             // Its lines are wrapped at other places now.
             shown.selection = None;
-            shown.gesture = None;
+            shown.end_gesture();
         }
         shown.snapshot = snapshot;
         if !shown.search_query.is_empty() {
@@ -1279,7 +1297,7 @@ impl Live {
     /// The lines are about to be at other places, and the screen that says
     /// where can be late.
     fn drop_selection(&self) {
-        self.shown.borrow_mut().gesture = None;
+        self.shown.borrow_mut().end_gesture();
         self.clear_selection();
     }
 
@@ -1293,8 +1311,7 @@ impl Live {
             let mut shown = self.shown.borrow_mut();
             shown.snapshot = snapshot;
             shown.selection = None;
-            shown.gesture = None;
-            shown.pressed_link = None;
+            shown.end_gesture();
             shown.search_matches.clear();
             shown.search_current = None;
             shown.search_jump = true;
@@ -1846,7 +1863,7 @@ impl Live {
         match gesture {
             Some(PointerGesture::CmdClick { origin, .. }) => {
                 if (input.position.0 - origin.0).hypot(input.position.1 - origin.1) > 6.0 {
-                    self.shown.borrow_mut().gesture = None;
+                    self.shown.borrow_mut().end_gesture();
                 }
             }
             Some(PointerGesture::MouseReport { button, last_cell }) => {
@@ -1911,7 +1928,7 @@ impl Live {
             }) => {
                 self.update_selection_move(input, mode, anchor_span, dragged);
             }
-            None => {
+            Some(PointerGesture::Over) | None => {
                 // Hover motion in DEC ?1003h (`MouseMode::Motion`) with no button pressed.
                 let bypass = input.modifiers.alt || input.modifiers.shift;
                 // The program that wanted it may have ended.
@@ -2130,7 +2147,7 @@ impl Live {
                 }
                 self.focus();
             }
-            None => {}
+            Some(PointerGesture::Over) | None => {}
         }
     }
 

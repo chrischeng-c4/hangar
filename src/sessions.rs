@@ -1538,6 +1538,10 @@ impl Sessions {
     /// Returns true when the size is another one.
     pub fn set_viewport(&self, width: f32, height: f32) {
         self.viewport.set((width, height));
+        // Surface does not know where the pointer is until it moves again.
+        for live in self.all_live() {
+            live.forget_held();
+        }
     }
 
     /// Gives the keyboard to the node `id`.
@@ -1657,6 +1661,13 @@ impl Sessions {
         let shown = visible.and_then(|id| self.live(id));
         for live in self.all_live() {
             live.set_visible(shown.as_ref().is_some_and(|shown| Rc::ptr_eq(shown, &live)));
+        }
+    }
+
+    /// The terminal of `id` is not in the view, or something covers it.
+    pub(crate) fn forget_held(&self, id: Option<SessionId>) {
+        if let Some(live) = id.and_then(|id| self.live(id)) {
+            live.forget_held();
         }
     }
 

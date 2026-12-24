@@ -940,18 +940,21 @@ fn is_fullwidth_alnum(c: char) -> bool {
 /// parentheses and square brackets (e.g. Wikipedia and Markdown links). A `%` at
 /// the very end is not part of the address; a `%` before ASCII stays, as on `main`.
 fn trim_url_trailing(mut url: &str) -> &str {
+    // Counted once: an address can end in thousands of them. No opening one is
+    // ever cut off.
+    let count = |bracket| url.chars().filter(|&c| c == bracket).count();
+    let mut round = count(')').saturating_sub(count('('));
+    let mut square = count(']').saturating_sub(count('['));
     while let Some(last) = url.chars().next_back() {
         let strip = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '}' | '*' | '%' => true,
-            ')' => {
-                let open = url.chars().filter(|&c| c == '(').count();
-                let close = url.chars().filter(|&c| c == ')').count();
-                close > open
+            ')' if round > 0 => {
+                round -= 1;
+                true
             }
-            ']' => {
-                let open = url.chars().filter(|&c| c == '[').count();
-                let close = url.chars().filter(|&c| c == ']').count();
-                close > open
+            ']' if square > 0 => {
+                square -= 1;
+                true
             }
             _ => false,
         };
