@@ -1,0 +1,70 @@
+# What CI runs, and when
+
+The account has few macOS runners, and Rusterm needs them: it calls macOS system APIs, so clippy and the tests run only there. CI therefore starts the macOS jobs only when their answer is needed (#317, decided by the owner on 2026-12-25).
+
+## When a pull request becomes ready
+
+1. Push the work to its branch in small steps. A branch without a pull request starts no CI.
+2. Open the pull request as a **draft**. A push to a draft runs only the Linux jobs. Test the changed part on your own computer.
+3. Mark it **ready for review** when the work is complete. "Ready" asks for the full tests; it does not say that the review has passed. The review can begin before or after it.
+4. Collect corrections and push them together: each push to a ready pull request runs everything again. When a lot of work is left, make it a draft again (`gh pr ready --undo <number>`).
+5. Turn on auto-merge only after the review has passed.
+
+A draft cannot be merged, and a push to it brings no check with the name `gate`. (A pull request that was ready before keeps the `gate` of that run on its commit.) The full tests of a draft can be started by hand, see below.
+
+## What runs when
+
+| Run | `linux`, `files` | `lint`, `test` (macOS) | Name of the last job |
+| --- | --- | --- | --- |
+| Pull request, draft | yes | no | `gate (draft)` |
+| Pull request, ready | yes | yes | `gate` |
+| Pull request into `main`, ready, only documents | yes | no | `gate` |
+| Push to `main`, see below | yes | yes, whatever changed | `gate` |
+| By hand | yes | yes | `gate (by hand)` |
+
+- `linux`: `cargo fmt --check`, and the search for the old name of the app (`scripts/ci-names.sh`). It comes first: when it fails, no macOS job starts.
+- `files`: whether only documents change (`scripts/ci-files.sh`).
+- `lint`: clippy. `test`: all tests, in two parts (`scripts/test-part.sh`).
+- The last job decides (`scripts/ci-gate.sh`).
+
+When a draft becomes ready while its run goes on, the new run replaces it. A run by hand and the run of a pull request do not cancel each other.
+
+On `main` a run that has started goes on to its end. Only one run waits behind it: when another commit comes, the waiting run is cancelled and the newer one waits. So not every commit of `main` has a run of its own, but the newest one always gets it, and it tests everything before it too.
+
+`dmg` does not run for a draft either. It runs when a pull request that changes the packaging becomes ready, by hand and for tags; see [release-dmg.md](release-dmg.md).
+
+## The full tests by hand
+
+For a draft that really needs them, or for a branch that combines several pull requests:
+
+    gh workflow run ci --ref <branch>
+
+This tests the branch as it is, without a merge with `main`. It does not count for the merge of a pull request: its last job has another name.
+
+## `gate`
+
+A ruleset requires one check for `main`: `gate`. Nothing else is required. GitHub counts a **skipped** check as passed, and it keeps check results for a commit, not for a pull request. This leads to the rules of `ci.yml`:
+
+- The last job always runs, also after a failure or a cancelled job. It is never skipped.
+- It has the name `gate` only for a push and for a pull request that is not a draft. If a draft had a green or skipped `gate`, the pull request could merge untested in the moment it becomes ready. Without it the check is missing, GitHub waits, and the run that starts with "ready" brings it.
+- It passes only when `linux`, `files`, `lint` and both test parts succeeded. There is one exception: `lint` and `test` may be skipped when `files` succeeded and said that only documents change.
+- For a draft it passes when `linux` and `files` succeeded.
+
+## Only documents
+
+Files in `docs/` and `design/` are documents. A file there that the code or a test reads is **not** a document in this sense, because a change of it can break a test: `docs/agent-context.md`, `docs/agent-guide.md`, `docs/agent-pipeline.md` and `docs/rename.md`. The list is in `scripts/ci-files.sh`. `tests/ci_runs.rs` looks for the names of documents in the code and fails when one is missing in the list.
+
+`README.md`, `AGENTS.md` and everything else count as code.
+
+Two differences have to contain only documents: what the pull request changes since its merge base with `main`, and what its merge changes on `main`. The second one shows a document that `main` has moved into the code meanwhile. A file that moves counts in both places. A link or a submodule is not a document. The base is taken from the merge that GitHub makes for the run, because the one that the event names can be older. Everything runs when there is any doubt: no answer from git, no merge base or more than one, no changed file, a hidden file, or a name with unusual characters.
+
+This applies only to pull requests into `main`. A pull request into another branch can be pointed at `main` later, and its green `gate` would then also stand for the code of that other branch.
+
+The search for the old name reads the documents too, so it runs in every run. It needs only `git`, `rustc` and the files: `scripts/ci-names.sh` compiles `tests/names.rs` without the crate, so that file uses only the standard library.
+
+## When something goes wrong
+
+- **`gate` is red although every test passed:** look at `files` and `linux`. Repeat the failed jobs with `gh run rerun <run id> --failed`.
+- **A ready pull request waits for `gate` and no run is there:** GitHub starts no run while the branch has a conflict with its base. Resolve it and push.
+- **There is no run at all for a commit:** `[skip ci]` and the like in a commit message stop it. Do not use them. A pull request then has no `gate` and waits, and in the message of a squash merge they leave `main` without a run.
+- **The run was cancelled and nothing replaced it:** `gh run rerun <run id>`. A repeated run keeps the state of its start. The run of a draft stays the run of a draft; push, or make the pull request a draft and ready again.
