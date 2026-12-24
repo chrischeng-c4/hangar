@@ -421,7 +421,7 @@ fn type_until(to: &dyn SessionTransport, message: &Message, until: Instant) -> d
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::resume_guard::tests::{open, rusterm, tab};
+    use crate::resume_guard::tests::{open, rusterm, tab, Home};
     use crate::{Shared, Status};
     use weave_desktop::testing::Harness;
 
@@ -535,6 +535,109 @@ pub(crate) mod tests {
         let why = hub.history.iter().find(|record| record.message == id);
         let why = why.and_then(|record| record.reason.as_deref());
         assert_eq!(why, Some("its conversation was not resumed"));
+    }
+
+    fn live_of(state: Shared, sessions: &Sessions) -> std::rc::Rc<crate::live::Live> {
+        let live = state.0.with(|h| h.workspaces[0].sessions[0].live);
+        sessions.live(live.unwrap()).unwrap()
+    }
+
+    fn claude_runs(live: &crate::live::Live, runs: bool) {
+        let info = || crate::claude_session::ClaudeSessionInfo {
+            id: "other".into(),
+            name: None,
+            resumed: None,
+        };
+        *live.claude_slot().lock().unwrap() = runs.then(info);
+    }
+
+    /// The report stays after its Claude, and says nothing (#258).
+    #[test]
+    fn an_old_report_does_not_end_the_refusal_of_the_notice() {
+        let home = Home::new();
+        home.held("x");
+        let (_window, state, sessions, id) = after_an_earlier_claude("notice");
+        let live = live_of(state, &sessions);
+        // So was that Claude started. It is older than the press.
+        live.transport().write_user(b"claude\r").unwrap();
+        state.1.update(|h| {
+            h.resume_listed(&id, "x", &sessions);
+            h.move_texts(&sessions);
+        });
+        let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
+        assert!(live.reports());
+        assert!(state.0.with(|h| h.notice(&id).is_some()));
+        assert_eq!(text_for(), TextFor::Refused(REFUSED));
+        let dismiss = |is: bool| {
+            state
+                .1
+                .update(|h| h.notices.get_mut(&id).unwrap().dismissed = is);
+        };
+        dismiss(true);
+        assert_eq!(text_for(), TextFor::Goes);
+        dismiss(false);
+        assert_eq!(text_for(), TextFor::Refused(REFUSED));
+        live.transport().write_user(b"l").unwrap();
+        assert_eq!(text_for(), TextFor::Goes);
+    }
+
+    #[test]
+    fn an_old_report_lets_no_text_into_the_shell_after_the_time() {
+        crate::start_on_show::set_text_wait(Duration::from_millis(300));
+        let (_window, state, sessions, id) = after_an_earlier_claude("late");
+        state.1.update(|h| {
+            h.await_pressed(&id);
+            h.press_typed(&id);
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        state.1.update(|h| h.move_texts(&sessions));
+        let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
+        assert_eq!(text_for(), TextFor::Refused(NOT_REPORTED));
+        claude_runs(&live_of(state, &sessions), true);
+        assert_eq!(text_for(), TextFor::Goes);
+    }
+
+    /// The tab has no notice and no id then (#258).
+    #[test]
+    fn a_tab_whose_conversation_another_tab_took_refuses_texts_until_it_is_used() {
+        let home = Home::new();
+        home.said("x");
+        let bin = home.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
+        for end in ["claude", "keys", "exit"] {
+            let tabs = vec![tab(Some("x"), None), tab(Some("x"), None)];
+            let (_window, state, sessions) = open(rusterm(tabs), Some(bin.clone()));
+            let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+            state.1.update(|h| {
+                h.start_tab(&id, None, &sessions);
+                let pending = std::mem::take(&mut h.pending_resume);
+                assert_eq!(pending.len(), 1);
+                h.resume_confirmed(crate::resume_once::look(pending), &sessions);
+                h.move_texts(&sessions);
+            });
+            state.0.with(|h| {
+                assert!(!h.workspaces[0].sessions[0].has_conversation());
+                assert!(h.notice(&id).is_none());
+            });
+            let text_for = || state.0.with(|h| h.text_for(&id, &sessions));
+            let refused = || match text_for() {
+                TextFor::Refused(why) => why.contains("another tab has it"),
+                _ => false,
+            };
+            assert!(refused(), "{:?}", text_for());
+            assert!(!state.0.with(|h| h.texts_are_due(&sessions)));
+            let live = live_of(state, &sessions);
+            match end {
+                "claude" => claude_runs(&live, true),
+                "keys" => live.transport().write_user(b"l").unwrap(),
+                _ => {
+                    live.end();
+                    live.wait_for_end();
+                }
+            }
+            assert_eq!(text_for(), TextFor::Goes, "{end}");
+        }
     }
 
     #[test]
