@@ -15,9 +15,9 @@ use surface::{
     Role, Style,
 };
 use surface_app::{
-    AccessibilityPress, CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput, Modifiers,
-    PointDrag, PointDragSession, PointerButton, PointerInput, PointerPhase, Queue, ScrollInput,
-    View,
+    AccessibilityPress, Composition, CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput,
+    Modifiers, PointDrag, PointDragSession, PointerButton, PointerInput, PointerPhase, Queue,
+    ScrollInput, View,
 };
 use surface_material::MaterialSymbol;
 use surface_platform::Clipboard;
@@ -25,6 +25,7 @@ use weave_desktop::{action, Action};
 
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
+use crate::composed::Composed;
 use crate::control::Call;
 use crate::copies::{Copied, Copies};
 use crate::deliver::steps;
@@ -366,6 +367,8 @@ pub(crate) struct Live {
     /// The view was moved since the user typed. The screen that shows it can
     /// be late.
     moved: Cell<bool>,
+    /// The text that an input method composes in this tab.
+    composition: RefCell<Option<Composition>>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -565,6 +568,7 @@ impl Live {
             waker: RefCell::new(None),
             copies: RefCell::default(),
             moved: Cell::new(false),
+            composition: RefCell::default(),
         })
     }
 
@@ -2130,7 +2134,9 @@ impl Live {
         let shown = self.shown.borrow();
         let fill = Insets::all(0.);
         let mut children = Vec::new();
-        if let Some(grid) = &shown.grid {
+        let composed = self.composed(&shown);
+        let grid = composed.as_ref().map(|composed| &composed.grid);
+        if let Some(grid) = grid.or(shown.grid.as_ref()) {
             // The label is what a screen reader and a test read.
             let node = Node::new(Role::Group, grid.text())
                 .id(&self.ids.grid)
@@ -2138,7 +2144,10 @@ impl Live {
                 .styled(Style::column().grow(1.));
             children.push(View::new(node));
         }
-        children.push(self.input_view(&shown));
+        if let Some(composed) = &composed {
+            children.extend(composed.underlines(self.session_id, shown.cell));
+        }
+        children.push(self.input_view(&shown, composed.as_ref()));
 
         let pointer = Rc::clone(self);
         let drag_pointer = Rc::clone(self);
@@ -2262,9 +2271,20 @@ impl Live {
         .children([area])
     }
 
+    /// The screen with the text that is being composed, if there is any.
+    fn composed(&self, shown: &Shown) -> Option<Composed> {
+        let composition = self.composition.borrow();
+        let start = shown.snapshot.cursor_cell.unwrap_or_default();
+        Some(Composed::over(
+            shown.grid.as_ref()?,
+            composition.as_ref()?,
+            start,
+        ))
+    }
+
     /// The input method writes where the cursor is. Its value is always
     /// empty: committed text goes to the program at once.
-    fn input_view(self: &Rc<Self>, shown: &Shown) -> V {
+    fn input_view(self: &Rc<Self>, shown: &Shown, composed: Option<&Composed>) -> V {
         let (column, row) = shown.snapshot.cursor_cell.unwrap_or_default();
         let columns = shown.snapshot.size.columns.saturating_sub(column).max(1);
         let cell = shown.cell;
@@ -2275,14 +2295,18 @@ impl Live {
                 right: Length::Auto,
                 bottom: Length::Auto,
             })
-            // Wide enough to show the text that is being composed.
             .width(Length::Px(f32::from(columns) * cell.width))
             .height(Length::Px(cell.height))
             .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
             .font_size(shown.font_size)
             .foreground(look::TERMINAL_FOREGROUND);
+        let style = match composed {
+            Some(composed) => composed.field(style, cell),
+            None => style,
+        };
         let keys = Rc::clone(self);
         let text = Rc::clone(self);
+        let composing = Rc::clone(self);
         View::new(
             Node::new(Role::TextInput, "Terminal input")
                 .id(&self.ids.input)
@@ -2303,6 +2327,10 @@ impl Live {
             let live = Rc::clone(&text);
             live.start_field.set(false);
             action(move || live.text(&typed))
+        })
+        .on_composition(move |composition| {
+            let live = Rc::clone(&composing);
+            action(move || live.composition.borrow_mut().clone_from(&composition))
         })
     }
 

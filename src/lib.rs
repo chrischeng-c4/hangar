@@ -20,6 +20,7 @@ mod claude_scan;
 pub mod claude_session;
 mod claude_tab;
 pub mod cli;
+mod composed;
 pub(crate) mod context_usage;
 #[cfg(test)]
 mod context_usage_tests;
