@@ -447,6 +447,7 @@ impl crate::Rusterm {
     /// Shows the report instead of the tabs, or the tabs again.
     pub(crate) fn show_report(&mut self, report: Option<Arrived>) {
         self.arrived = report;
+        self.strip_is_gone();
     }
 
     /// The report, when the tabs have done something since: they start while

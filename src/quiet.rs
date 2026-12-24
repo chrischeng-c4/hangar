@@ -45,6 +45,8 @@ pub(crate) struct Hold {
     due: bool,
     /// The workspace of the last change, by the number of its key.
     workspace: Option<u64>,
+    /// The tab to which the last step with an arrow key went.
+    stepped_to: Option<String>,
 }
 
 /// Notes each change of the shown tab, whatever changed it, and lets a folded
@@ -208,6 +210,9 @@ impl Rusterm {
     /// The user has changed the tab: the one that was shown and the one that
     /// is shown now were used at `now`. Then the quiet tabs of the shown
     /// workspace are folded, or later when the strip has to stay as it is.
+    ///
+    /// A step through the strip folds nothing. Else the first one after a
+    /// break would take away the tabs that the next steps go to.
     pub(crate) fn note_use(&mut self, now: u64) {
         let shown = self.shown_tab().map(str::to_owned);
         let left = std::mem::replace(&mut self.used_tab, shown.clone());
@@ -225,18 +230,31 @@ impl Rusterm {
         let workspace = self.current().map(|workspace| workspace.key.number());
         let same = std::mem::replace(&mut self.strip_hold.workspace, workspace) == workspace;
         if workspace.is_none() {
-            // The strip is gone, and nothing tells that the pointer left it.
-            self.strip_hold.pointer = false;
+            self.strip_is_gone();
         }
-        self.strip_hold.due = same && self.strip_is_held();
-        let due = self.strip_hold.due;
+        let stepped_to = self.strip_hold.stepped_to.take();
+        let step = same && stepped_to.is_some() && stepped_to == self.used_tab;
+        let held = same && self.strip_is_held();
+        self.strip_hold.due = held && !step;
         if let Some(workspace) = self.current_mut() {
-            if !due {
+            if !held && !step {
                 workspace.fold_quiet(now);
             } else if let Some(tab) = workspace.sessions.get_mut(workspace.selected) {
                 tab.folded = false;
             }
         }
+    }
+
+    /// The shown tab was reached by a step through the strip.
+    pub(crate) fn note_step(&mut self) {
+        self.strip_hold.stepped_to = self.shown_tab().map(str::to_owned);
+    }
+
+    /// Something else is shown instead of the strip, and nothing tells that
+    /// the pointer has left it.
+    pub(crate) fn strip_is_gone(&mut self) {
+        self.strip_hold.pointer = false;
+        self.strip_ctl.end_hold();
     }
 
     /// Whether a tab that was `before` and is `after` now has a result that the

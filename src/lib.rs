@@ -1758,7 +1758,9 @@ impl Rusterm {
     /// Pushes a closed tab onto the LIFO reopen stack (capped at
     /// [`MAX_CLOSED_TABS`]). Returns the evicted oldest entry's live
     /// `SessionId`, if any, so the caller can hard-close its parked PTY.
-    fn push_closed_tab(&mut self, entry: ClosedTab) -> Option<SessionId> {
+    fn push_closed_tab(&mut self, mut entry: ClosedTab) -> Option<SessionId> {
+        // It comes back into the strip, where it is seen.
+        entry.session.folded = false;
         let evicted = if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.remove(0).session.live
         } else {
@@ -2744,6 +2746,7 @@ impl Rusterm {
             return;
         };
         self.select_session(ws.next_in_strip(forward));
+        self.note_step();
     }
 
     fn step_workspace(&mut self, forward: bool) {
@@ -3834,9 +3837,16 @@ fn view_of(
     });
     let geo_strip = strip.clone();
     cx.node_geometry_changed(["tabs", "selected-tab-bounds"], move |id, geo| {
-        let (workspace, moves, current_fade) =
-            state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
-        let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
+        let (at, current_fade) = state.with(|rusterm| {
+            let folded = rusterm.current().is_some_and(|w| w.folded_count() > 0);
+            let at = strip::At {
+                workspace: rusterm.selected,
+                moves: rusterm.moves,
+                folded,
+            };
+            (at, rusterm.strip_fade)
+        });
+        let Some(fade) = geo_strip.geometry_changed(id, geo, at) else {
             return false;
         };
         if fade != current_fade {

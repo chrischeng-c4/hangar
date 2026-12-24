@@ -62,6 +62,16 @@ pub(crate) struct StripController {
     inner: Rc<RefCell<StripInner>>,
 }
 
+/// What the strip shows when its geometry changes.
+#[derive(Clone, Copy)]
+pub(crate) struct At {
+    pub workspace: usize,
+    /// Counts the moves of the user.
+    pub moves: u64,
+    /// Whether some tabs of the workspace are folded away.
+    pub folded: bool,
+}
+
 #[derive(Default)]
 struct StripInner {
     queue: Option<Queue<Action>>,
@@ -70,6 +80,8 @@ struct StripInner {
     last_tabs_reveal: Option<(usize, u64, u32)>,
     last_sel_reveal: Option<(usize, u64, u32)>,
     held: bool,
+    /// A change of the width that was not followed while the strip was held.
+    missed: Option<(usize, u64, u32)>,
 }
 
 impl StripController {
@@ -77,10 +89,25 @@ impl StripController {
         self.inner.borrow_mut().queue = Some(queue);
     }
 
-    /// While the pointer is over the strip a change of its width does not
-    /// scroll it. A move of the user does.
+    /// While the pointer is over a strip with folded tabs, a change of its
+    /// width does not scroll it: the text of their number can get longer. The
+    /// shown tab comes into view when the pointer has left. A move of the user
+    /// scrolls it at once.
     pub fn hold(&self, held: bool) {
-        self.inner.borrow_mut().held = held;
+        let mut inner = self.inner.borrow_mut();
+        inner.held = held;
+        let missed = if held { None } else { inner.missed.take() };
+        drop(inner);
+        if let Some((workspace, moves, _)) = missed {
+            self.reveal_now(workspace, moves);
+        }
+    }
+
+    /// The strip is no longer there.
+    pub fn end_hold(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.held = false;
+        inner.missed = None;
     }
 
     /// Updates cached geometry from `Setup::node_geometry_changed`.
@@ -91,8 +118,11 @@ impl StripController {
         &self,
         id: &str,
         geo: NodeGeometry,
-        workspace: usize,
-        moves: u64,
+        At {
+            workspace,
+            moves,
+            folded,
+        }: At,
     ) -> Option<(bool, bool)> {
         let mut inner = self.inner.borrow_mut();
         let is_selected = match id {
@@ -117,8 +147,13 @@ impl StripController {
             inner.last_tabs_reveal
         };
         let only_width = last.is_some_and(|last| (last.0, last.1) == (workspace, moves));
-        let needs_reveal = last != Some(key) && !(inner.held && only_width);
-        if needs_reveal {
+        let changed = last != Some(key);
+        let miss = changed && only_width && folded && inner.held;
+        if !is_selected {
+            // The strip itself reports each change of its width.
+            inner.missed = miss.then_some(key);
+        }
+        if changed && !miss {
             if let Some(selected) = inner.selected {
                 let tab_start = selected.bounds.x - tabs.bounds.x + scroll_x;
                 let target =
@@ -165,7 +200,7 @@ impl StripController {
     /// Scrolls `#tabs` horizontally in response to a wheel/trackpad gesture.
     /// Returns `true` if a scroll was queued.
     pub fn wheel(&self, delta: (f32, f32)) -> bool {
-        let inner = self.inner.borrow();
+        let mut inner = self.inner.borrow_mut();
         let Some(tabs) = inner.tabs else {
             return false;
         };
@@ -176,6 +211,11 @@ impl StripController {
         let Some(next) = wheel_target(scroll_x, max_scroll, delta) else {
             return false;
         };
+        if let Some(key) = inner.missed.take() {
+            // The user has chosen what to see at this width.
+            inner.last_tabs_reveal = Some(key);
+            inner.last_sel_reveal = Some(key);
+        }
         if let Some(queue) = &inner.queue {
             queue.scroll_to("tabs", ScrollTarget::Offset { x: next, y: 0. });
             return true;

@@ -913,6 +913,26 @@ fn with_folded_tabs_the_shown_tab_comes_into_view_when_the_pointer_leaves() {
 }
 
 #[test]
+fn a_strip_that_the_user_scrolls_does_not_go_back_when_the_pointer_leaves() {
+    quiet::set_now(Some(NOW));
+    let (mut window, _) = window(long_strip(6));
+    narrower(&mut window);
+    let (x, y) = middle(&window, "tabs");
+    let wheel = Event::Scroll {
+        x,
+        y,
+        delta_x: -100_000.,
+        delta_y: 0.,
+    };
+    window.runtime_mut().dispatch(wheel).unwrap();
+    window.draw();
+    assert!(is_in_view(&window, "session-7"), "the start of the strip");
+    move_to(&mut window, 700., 500.);
+    window.draw();
+    assert!(is_in_view(&window, "session-7"));
+}
+
+#[test]
 fn a_closed_tab_comes_back_into_the_strip() {
     let mut rusterm = Rusterm::new(vec![workspace(6)]);
     rusterm.note_use(NOW);
