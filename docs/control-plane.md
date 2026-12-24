@@ -106,13 +106,13 @@ If a selector matches more than one tab, Rusterm returns an `ambiguous_target` e
 | `workspace.sort` | `order` (`"manual" \| "status" \| "name" \| "recent"`, required) | `{ "order", "workspace_sort", "workspaces": [...] }` | Sorts unpinned workspaces (pinned workspaces keep manual order) while preserving the active workspace. |
 | `workspace.discover` | `workspace` (selector, optional) | `{ "workspace", "index", "kind", "root", "worktrees", "repos" }` | Zero-spawn discovery. Enriches `worktrees` / `repos` with `open_session_ids` for matching open tabs, and with `not_started_tab_ids` for saved Claude tabs there that have not started. |
 
+When the shell of `workspace.create` does not start, the answer is an error and there is no workspace.
+
 #### `workspace.discover` Classification (`src/discover.rs`)
 
 - **`"repo"`**: `root/.git` exists (directory or worktree `gitdir:` file). Reads `<common_git_dir>/worktrees/*/gitdir` and `.git/HEAD` directly (zero subprocess spawns) to populate `worktrees`: `[{ "name", "path", "branch", "is_main", "open_session_ids", "not_started_tab_ids" }]`.
 - **`"group"`**: `root` has no `.git`, and one or more direct non-hidden subdirectories contain `.git` (skipping macOS TCC-guarded folders directly under `$HOME`). Populates `repos`: `[{ "name", "path", "branch", "open_session_ids", "not_started_tab_ids" }]` sorted case-insensitively.
 - **`"folder"`**: neither of the above (`worktrees: []`, `repos: []`).
-
-When the shell of `workspace.create` does not start, the answer is an error and there is no workspace.
 
 ### Tab Methods
 
