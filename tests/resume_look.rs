@@ -77,13 +77,16 @@ fn a_thread_reads_where_the_conversation_went_on() {
         r#"echo $$ > '{}'; printf '$ '; while read line; do :; done"#,
         pid.display()
     );
+    let options = sh(&script)
+        .env("HOME", home.display().to_string())
+        .env("HISTFILE", "/dev/null");
     let (kept, socket) = (file.clone(), daemon.socket.clone());
     let mut window = Harness::open(1280., 800., move |wake| {
         rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
             move || {
                 Ok(Launch {
-                    options: sh(&script),
+                    options: options.clone(),
                     fallback: false,
                 })
             },

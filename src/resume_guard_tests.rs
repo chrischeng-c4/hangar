@@ -494,6 +494,13 @@ pub(crate) fn open(
                     let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
                     options.inherit_env = false;
+                    // The shell must not find the home and the history of the
+                    // user (#346).
+                    let home = std::env::temp_dir().join(format!("hg-home-{}", std::process::id()));
+                    fs::create_dir_all(&home).unwrap();
+                    options = options
+                        .env("HOME", home.display().to_string())
+                        .env("HISTFILE", "/dev/null");
                     if bin.join("prompt.sh").exists() {
                         options = options.args([bin.join("prompt.sh")]);
                     }
