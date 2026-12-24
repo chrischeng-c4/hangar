@@ -16,6 +16,7 @@ use support::slow_app::{command, empty_home, grid, wait, App, PROMPT};
 use support::slow_daemon::Cut;
 use support::{Window, PATIENCE};
 use surface_app::{Event, ImeEvent, Key, KeyPress, Modifiers};
+use surface_app::{PointerButton, PointerInput, PointerPhase};
 use surface_platform::Clipboard;
 
 const LATE: Duration = Duration::from_secs(2);
@@ -104,13 +105,14 @@ fn requests_here(body: impl FnOnce()) -> Vec<String> {
     requests_of_this_thread().split_off(before)
 }
 
-/// The action is answered at once and asks nothing on this thread.
+/// The action asks nothing on this thread and does not wait for the answers,
+/// which are held. The limit is far above what a busy test machine needs.
 fn at_once(what: &str, body: impl FnOnce()) {
     let start = Instant::now();
     let made = requests_here(body);
     let took = start.elapsed();
     assert_eq!(made, [""; 0], "{what} asked on the thread of the window");
-    assert!(took < PROMPT, "{what} took {took:?}");
+    assert!(took < LATE / 2, "{what} took {took:?}");
 }
 
 /// The fastest of three, for an action that can be done again: a busy test
@@ -870,10 +872,9 @@ fn a_tab_that_starts_is_saved_and_counted_by_the_quit_question() {
     }
 }
 
-#[test]
-fn a_reopened_conversation_takes_no_keys() {
+/// A window in which ⌘⇧T brings back a tab with a conversation.
+fn with_closed_conversation(tag: &str, folder: &Folder) -> App {
     empty_home();
-    let folder = Folder::new();
     let file = folder.0.join("workspaces.json");
     let conversation = "00000000-0000-4000-9000-0000000000aa";
     let state = json!({"version": 1, "selected": 0, "workspaces": [{
@@ -883,11 +884,129 @@ fn a_reopened_conversation_takes_no_keys() {
          "claude_session_id": conversation, "session_name": "talk"},
     ]}]});
     fs::write(&file, state.to_string()).unwrap();
-    let mut app = App::keeping("new-resume", Clipboard::memory(), Some(file), |_| {});
+    let mut app = App::keeping(tag, Clipboard::memory(), Some(file), |_| {});
     app.settle();
     let params = json!({"target": "talk", "force": true});
     app.call("tab.close", params);
     app.settle();
+    app
+}
+
+fn focused(app: &App) -> String {
+    let focused = app.harness.runtime().focused();
+    focused.unwrap_or_default().to_owned()
+}
+
+fn click(app: &mut App, id: &str) {
+    app.harness.draw();
+    let runtime = app.harness.runtime();
+    let node = runtime.dom().by_id(id).expect(id);
+    let bounds = runtime.computed().expect("a layout").nodes[node.index()].bounds;
+    let position = (bounds.x + bounds.width - 4., bounds.y + bounds.height / 2.);
+    for (phase, click_count) in [(PointerPhase::Down, 1), (PointerPhase::Up, 0)] {
+        let input = PointerInput {
+            phase,
+            button: Some(PointerButton::Primary),
+            position,
+            bounds,
+            modifiers: Modifiers::default(),
+            click_count,
+        };
+        let runtime = app.harness.runtime_mut();
+        runtime.dispatch_pointer_input(input).expect("a click");
+        app.harness.draw();
+    }
+}
+
+const FIND: &str = "terminal-search-input";
+
+/// The search bar stays open, and the new tab has the keyboard.
+#[test]
+fn with_the_search_bar_open_a_new_tab_gets_the_keyboard() {
+    let mut app = open("new-find");
+    command(&mut app.harness, "f", false);
+    type_text(&mut app, "read");
+    app.daemon.hold(&["spawn_session"], LATE);
+    new_tab(&mut app);
+    type_text(&mut app, "a");
+    app.daemon.release();
+    wait(&mut app.harness, "the keyboard in the terminal", |h| {
+        h.runtime().focused() == Some("terminal-input-1")
+    });
+    commit(&mut app);
+    type_line(&mut app, "b");
+    gets(&mut app, 1, &["a你b"]);
+    // The query is for the new terminal too.
+    wait(&mut app.harness, "the matches", |h| {
+        let dom = h.runtime().dom();
+        let count = dom.by_id("terminal-search-count").expect("the search bar");
+        dom.get(count).unwrap().name() == "1 / 1"
+    });
+}
+
+#[test]
+fn with_the_search_bar_open_a_reopened_conversation_gets_the_keyboard() {
+    let folder = Folder::new();
+    let mut app = with_closed_conversation("new-find-back", &folder);
+    command(&mut app.harness, "f", false);
+    app.daemon.hold(&["spawn_session"], LATE);
+    command(&mut app.harness, "t", true);
+    app.harness.draw();
+    app.daemon.release();
+    wait(&mut app.harness, "the keyboard in the terminal", |h| {
+        let focused = h.runtime().focused().unwrap_or_default();
+        focused.starts_with("terminal-input-") && focused != "terminal-input-0"
+    });
+}
+
+/// The user went to the search bar while the tab started.
+#[test]
+fn a_search_bar_that_the_user_chose_keeps_the_keyboard() {
+    for clicked in [false, true] {
+        let mut app = open("new-find-chosen");
+        if clicked {
+            command(&mut app.harness, "f", false);
+        }
+        app.daemon.hold(&["spawn_session"], LATE);
+        new_tab(&mut app);
+        assert_eq!(focused(&app), "starting-input");
+        if clicked {
+            click(&mut app, FIND);
+        } else {
+            command(&mut app.harness, "f", false);
+        }
+        assert_eq!(focused(&app), FIND);
+        app.daemon.release();
+        shells_become(&mut app, 2);
+        app.settle();
+        assert_eq!(focused(&app), FIND);
+    }
+}
+
+/// An input method writes only into a text field.
+#[test]
+fn a_click_on_a_starting_tab_gives_its_field_the_keyboard() {
+    let mut app = open("new-click");
+    app.daemon.hold(&["spawn_session"], LATE);
+    new_tab(&mut app);
+    for first in ["starting-screen", "workspace-filter"] {
+        click(&mut app, first);
+        click(&mut app, "starting-screen");
+        assert_eq!(focused(&app), "starting-input");
+    }
+    commit(&mut app);
+    app.daemon.release();
+    wait(&mut app.harness, "the keyboard in the terminal", |h| {
+        h.runtime().focused() == Some("terminal-input-1")
+    });
+    type_line(&mut app, "b");
+    gets(&mut app, 1, &["你b"]);
+}
+
+#[test]
+fn a_reopened_conversation_takes_no_keys() {
+    let folder = Folder::new();
+    let mut app = with_closed_conversation("new-resume", &folder);
     app.daemon.hold(&["spawn_session"], LATE);
     command(&mut app.harness, "t", true);
     app.harness.draw();
@@ -922,14 +1041,28 @@ fn kept_keys_that_are_dropped() {
     if std::env::var_os(ALONE).is_none() {
         return;
     }
+    let folder = Folder::new();
     let mut app = open("new-log");
-    app.daemon.hold(&["spawn_session"], LATE);
-    new_tab(&mut app);
-    type_line(&mut app, "secret");
-    command(&mut app.harness, "w", false);
-    app.harness.draw();
+    let params = json!({"name": "brief", "folder": folder.sub("b"), "select": true});
+    app.call("workspace.create", params);
+    app.settle();
+    app.daemon.hold(&["spawn_session"], PATIENCE);
+    for way in ["key", "command", "workspace"] {
+        new_tab(&mut app);
+        type_line(&mut app, "secret");
+        match way {
+            "key" => command(&mut app.harness, "w", false),
+            "command" => {
+                let all = tabs(&mut app);
+                let tab = all.iter().find(|tab| tab["active"] == true).unwrap();
+                app.call("tab.close", json!({"session_id": tab["tab_id"]}));
+            }
+            _ => activate(&mut app, "close-workspace"),
+        }
+        app.harness.draw();
+        eprintln!("closed: {way}");
+    }
     app.daemon.release();
-    shells_become(&mut app, 1);
 }
 
 #[test]
@@ -942,6 +1075,12 @@ fn the_log_says_that_kept_keys_were_dropped_and_not_which() {
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{log}");
     assert!(!log.contains("secret"), "{log}");
-    // Six letters and Enter.
-    assert!(log.contains("about 7 bytes: the tab was closed"), "{log}");
+    let mut left = &*log;
+    for way in ["key", "command", "workspace"] {
+        let (said, rest) = left.split_once(&format!("closed: {way}")).expect(way);
+        // Six letters and Enter. It is not kept until the shell answers.
+        let line = "about 7 bytes: the tab was closed";
+        assert_eq!(said.matches(line).count(), 1, "{way}: {log}");
+        left = rest;
+    }
 }
