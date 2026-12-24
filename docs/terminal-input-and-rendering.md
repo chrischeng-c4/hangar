@@ -161,6 +161,30 @@ A tab that the window runs and a tab of `rustermd` behave the same.
   - Both `terminal-input` and `terminal-screen` opt into Surface's `translate_command_keys()`. When the IME reports a non-ASCII or unidentified key, macOS supplies the matching key from the last ASCII-capable layout.
   - `Live::key` handles `⌘C` and `⌘V` once. Copy uses the grid selection and paste respects the terminal's bracketed paste mode. Search and dialog fields retain their editor actions. During active composition, the IME owns the keys.
 
+### Text being composed (#225)
+
+Artboard, approved by the owner on 2026-12-23: [start, middle, covered text, end of line, after Enter](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Next-ime-composition).
+
+While an input method composes, for example Zhuyin, Rusterm draws the text in the cells of the terminal (`src/composed.rs`). The hidden field `terminal-input` over the grid still takes the text, but draws nothing that can be seen.
+
+- **Cells** are those of the terminal (`unicode-width`): a Chinese character or a Zhuyin symbol (U+3105–U+312F) takes two, a Latin letter or a space one, and a tone mark `ˊ ˇ ˋ ˙` one. A mark without a width stays with the letter before it.
+- **Look**: the composed cells are opaque, with the terminal foreground and a thin underline. The part that the input method names with a range has the selection colour behind it and a thick underline in the cursor colour.
+- **Cursor**: the cursor of the terminal, with the shape that the program set, at the place that the input method names, or at the start of the range when it names one. The program's cursor is hidden meanwhile. When the program hides its cursor, as agent interfaces do, the cursor of the composition is a block. When the input method names no place, there is no cursor.
+- **Covered text**: the composition covers what the program drew under it, and so does its cursor behind the last character. Nothing is moved or sent. A wide character of the program that loses one half is not drawn.
+- **End of line**: it wraps to the next row from the left edge. A wide character that does not fit leaves the last cell blank. When it would pass the last row, the whole block is drawn higher by the rows that are missing. When the text is longer than the screen, the row of the cursor stays in view.
+- **Candidate window**: macOS draws it, at the start of the part that is changing. That is the start of the range. When the input method names only a cursor, it is the start of the text in the row of the cursor, as rows a and d of the artboard show.
+- **Confirm, cancel, change of tab**: only the confirmed text is sent. Cancel or a change of tab leaves nothing.
+
+How it works: Surface tells the text and the range with `View::on_composition` (since v0.21.0). `Live` keeps them only until the composition ends, and the view draws them over the last screen of the program, so output goes on under the text and the text follows the cursor of the program. macOS gets the place of the candidate window from the caret of the field. The field is as wide as the caret, so Surface always scrolls it to the caret, and its left edge is that place: the width of the text in the font of the field does not count.
+
+Limits:
+
+- The characters stay in place after Enter when the program echoes them where its cursor is. A program that lays out its own input box can wrap a long line at another place.
+- Between Enter and the echo of the program the text is not drawn, because only the program knows where it goes.
+- A program that filled a row to its last cell has its cursor still on that cell. The text then starts on it, and after Enter the program goes on in the next row.
+- When the view is in the history and the cursor is not in it, the text is at the top left of the terminal.
+- A cursor on the second half of a wide character counts as one on the character, so the text starts one cell further left than its echo. A mark without a width at the very start gets a cell of its own here; the program puts it on the letter before the cursor. Neither is expected with a real input method.
+
 ### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
 
 When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
