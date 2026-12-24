@@ -15,8 +15,8 @@ use crate::profiles::Binding;
 use crate::sessions::{Asker, Sessions, Tab};
 use crate::{
     canonical_or_self, discover, expand_dir_path, git_head, has_not_started, requested_layout,
-    resolve_workspace_index, show, tab_id, workspace_info_json, Rusterm, Session, SessionId,
-    Shared, Workspace,
+    resolve_workspace_index, show, tab_id, with_kinds, workspace_info_json, Rusterm, Session,
+    SessionId, Shared, Workspace,
 };
 
 type Shell = Option<Result<SessionInfo, String>>;
@@ -667,7 +667,8 @@ fn add_workspace(
         if let Some(object) = info.as_object_mut() {
             object.insert("session_id".to_owned(), json!(number));
         }
-        Ok(Reply::Now(info))
+        call.exists("the workspace is there, and only its folder was not looked at in time");
+        Ok(with_kinds(info))
     })
 }
 

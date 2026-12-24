@@ -114,6 +114,7 @@ pub mod transport;
 mod tty;
 mod view;
 mod wake;
+mod wanted;
 pub mod window_args;
 mod window_transport;
 pub mod worktree_diff;
@@ -235,6 +236,7 @@ impl AutoNudgeSource {
 use sys_metrics::SystemMetrics;
 use terminal::{default_shell, BlockKind, ExitStatus, ProgramStatus, SpawnOptions, State};
 use transport::SessionTransport;
+use wanted::Switch;
 
 /// Minimum allowed terminal font size in logical pixels.
 pub const FONT_SIZE_MIN: f32 = 9.0;
@@ -1223,6 +1225,7 @@ pub struct Rusterm {
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
     pub telemetry: Option<TelemetrySnapshot>,
+    wanted: wanted::Wanted,
     /// Latest native macOS host + per-session resource snapshot.
     pub sys_metrics: Option<SystemMetrics>,
     /// Whether the Telemetry & Gate Control panel is open.
@@ -1327,6 +1330,7 @@ impl Rusterm {
             activity_clock: 0,
             picker: None,
             telemetry: None,
+            wanted: Default::default(),
             sys_metrics: None,
             history_minutes: 30,
             history: serde_json::Value::Null,
@@ -3628,9 +3632,10 @@ fn window(
             redraws::arrived("answer");
             take_answer((state, set_state), &asked, answer)
         });
-        cx.receive(telemetry_rx, move |snapshot| {
+        cx.receive(telemetry_rx, move |mut snapshot| {
             redraws::arrived("telemetry");
             set_state.update(|rusterm| {
+                rusterm.wanted.correct(&mut snapshot);
                 rusterm.telemetry = Some(snapshot);
             });
         });
@@ -4058,6 +4063,7 @@ pub(crate) fn open_workspace_settings_for(
     let ui = ui.clone();
     action(move || {
         let mut initial = None;
+        let mut own_folder = None;
         set_state.update(|rusterm| {
             let index = target_index.unwrap_or(rusterm.selected);
             let Some(workspace) = rusterm.workspaces.get(index) else {
@@ -4080,6 +4086,7 @@ pub(crate) fn open_workspace_settings_for(
             };
             let name = workspace.name.clone();
             let layout = workspace.worktree_layout;
+            own_folder.clone_from(&workspace.folder);
             let return_focus_to = rusterm
                 .filter_focused
                 .get()
@@ -4093,6 +4100,9 @@ pub(crate) fn open_workspace_settings_for(
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
             sessions.list(text);
+            if let Some(folder) = own_folder {
+                sessions.find_checkout(folder);
+            }
         }
     })
 }
@@ -4282,6 +4292,23 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                 }),
             }
         }
+        Answer::Checkout { folder, main } => set_state.update(|rusterm| {
+            let Some(form) = &mut rusterm.form else {
+                return;
+            };
+            let editing = form.editing.and_then(|index| {
+                let profile = &rusterm.profiles[rusterm.profile_index];
+                profile.workspaces.get(index)
+            });
+            if editing.is_some_and(|ws| ws.folder.as_ref() == Some(&folder)) {
+                form.checkout = Some(main);
+            }
+        }),
+        Answer::ProfileIdle(number, idle) => {
+            let ui = Some(Rc::clone(sessions));
+            profile_view::idle_answered((state, set_state), &ui, number, idle);
+        }
+        Answer::Switched(number) => set_state.update(|rusterm| rusterm.wanted.answered(number)),
         Answer::Picked(path) => {
             if state.with(|rusterm| rusterm.form.is_some()) {
                 let formatted = sessions.shown_folder(&path);
@@ -5380,7 +5407,8 @@ fn adjust_gate((_, set_state): Shared, ui: &Ui, delta: i32) -> Action {
             next_limit = Some(updated);
         });
         if let (Some(sessions), Some(limit)) = (&ui, next_limit) {
-            sessions.set_gate(limit);
+            let number = sessions.set_gate(limit);
+            set_state.update(|h| h.wanted.add(number, Switch::Gate(limit)));
         }
     })
 }
@@ -5392,21 +5420,13 @@ fn toggle_debug_trace((_, set_state): Shared, ui: &Ui, session_id: String) -> Ac
         let mut next_enabled = false;
         set_state.update(|rusterm| {
             let snap = rusterm.telemetry.get_or_insert_with(Default::default);
-            if let Some(entry) = snap.sessions.iter_mut().find(|s| s.id == session_id) {
-                entry.debug_trace = !entry.debug_trace;
-                next_enabled = entry.debug_trace;
-            } else {
-                next_enabled = true;
-                snap.sessions.push(rush_bridge::SessionTelemetry {
-                    id: session_id.clone(),
-                    active_cmds: 0,
-                    total_calls: 0,
-                    debug_trace: true,
-                });
-            }
+            next_enabled = !snap.debug_trace_for(&session_id);
+            Switch::Debug(session_id.clone(), next_enabled).put_into(snap);
         });
         if let Some(sessions) = &ui {
-            sessions.set_debug(&session_id, next_enabled);
+            let number = sessions.set_debug(&session_id, next_enabled);
+            let switch = Switch::Debug(session_id.clone(), next_enabled);
+            set_state.update(|h| h.wanted.add(number, switch));
         }
     })
 }
@@ -6053,6 +6073,10 @@ fn dispatch_control(
         "msg.send" => rpc_msg_send(shared, sessions, params, call),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
+        "workspace.list" | "workspace.update" | "workspace.select" | "workspace.pin"
+        | "workspace.move" | "workspace.sort" => {
+            answer_control(shared, sessions, method, params).map(with_kinds)
+        }
         "tab.open" => shell_commands::tab_open(shared, sessions, params, call),
         "workspace.create" => shell_commands::workspace_create(shared, sessions, params, call),
         "tab.reopen" => shell_commands::tab_reopen(shared, sessions, call),
@@ -6281,12 +6305,25 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The answer of a command with one workspace or a list of them, with the kind
+/// of each folder. The disk is read on a thread: it can be late.
+fn with_kinds(mut answer: serde_json::Value) -> Reply {
+    Reply::Later(Box::new(move |_| {
+        let all = match answer.get_mut("workspaces") {
+            Some(serde_json::Value::Array(all)) => all,
+            _ => std::slice::from_mut(&mut answer),
+        };
+        for ws in all {
+            let folder = ws["folder"].as_str().map(Path::new);
+            ws["kind"] = folder.map_or("folder", discover::workspace_kind).into();
+        }
+        Ok(answer)
+    }))
+}
+
+/// Without the kind of the folder, see [`with_kinds`].
 fn workspace_info_json(rusterm: &Rusterm, index: usize) -> Option<serde_json::Value> {
     let ws = rusterm.workspaces.get(index)?;
-    let kind = ws
-        .folder
-        .as_deref()
-        .map_or("folder", discover::workspace_kind);
     Some(serde_json::json!({
         "index": index,
         "name": ws.name,
@@ -6302,7 +6339,6 @@ fn workspace_info_json(rusterm: &Rusterm, index: usize) -> Option<serde_json::Va
         "waiting": ws.count(Status::Waiting),
         "running": ws.count(Status::Running),
         "done": ws.count(Status::Done),
-        "kind": kind,
     }))
 }
 
