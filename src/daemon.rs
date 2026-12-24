@@ -375,6 +375,34 @@ pub(crate) enum DaemonResponse {
     ShutdownAck,
 }
 
+/// [`DaemonResponse::Snapshot`] as it is sent, without the enum around it.
+#[derive(Deserialize)]
+struct ScreenAnswer<'a> {
+    kind: &'a str,
+    snapshot: Snapshot,
+}
+
+impl DaemonRequest {
+    /// Reads the line that answers this request.
+    ///
+    /// Serde reads an enum with a tag into a buffer first, which is an
+    /// allocation or more for each cell of a screen. So a screen is read
+    /// straight into its type (#314). Every other line, a broken one too, is
+    /// read as the enum, which alone says what it means.
+    pub(crate) fn read_answer(&self, line: &str) -> serde_json::Result<DaemonResponse> {
+        if matches!(self, Self::Snapshot { .. }) {
+            if let Ok(ScreenAnswer {
+                kind: "snapshot",
+                snapshot,
+            }) = serde_json::from_str(line)
+            {
+                return Ok(DaemonResponse::Snapshot { snapshot });
+            }
+        }
+        serde_json::from_str(line)
+    }
+}
+
 /// Asynchronous server-push notifications delivered on a `Subscribe` stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
