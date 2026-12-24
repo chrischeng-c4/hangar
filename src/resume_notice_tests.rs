@@ -36,6 +36,12 @@ fn notice_of(home: &Home, profile: &str, id: &str) -> Notice {
     Notice::new(id, state, &binding(profile), places.home.as_deref())
 }
 
+fn unknown(id: &str) -> State {
+    State::Unknown {
+        end: Some(id.to_owned()),
+    }
+}
+
 fn text(notice: &Notice) -> String {
     notice.text(None)
 }
@@ -109,7 +115,8 @@ fn a_holder_that_is_no_job_is_not_called_background() {
 #[test]
 fn an_unknown_conversation_names_the_command_and_the_risk() {
     let home = Home::new();
-    home.unknown("x");
+    home.said("x");
+    unsure_beside(&home);
     let notice = notice_of(&home, DEFAULT, "x");
     assert_eq!(
         notice.title(),
@@ -123,8 +130,7 @@ fn an_unknown_conversation_names_the_command_and_the_risk() {
              ended, run: claude --resume x"
         )
     );
-    let broken = r#"{"type":"continued-in"}"#.to_owned();
-    home.write(".rusterm", "x", &[said("user"), broken]);
+    home.write(".rusterm", "x", &[said("user")]);
     assert_eq!(
         notice_of(&home, PROFILE, "x").command,
         Some(format!(
@@ -145,7 +151,7 @@ fn an_unsafe_id_gives_no_command() {
         assert_eq!(notice.command, None, "{job}");
         assert_eq!(text(&notice), "It was not opened a second time.", "{job}");
     }
-    let notice = Notice::new("-x", State::Unknown, &binding(DEFAULT), None);
+    let notice = Notice::new("-x", unknown("-x"), &binding(DEFAULT), None);
     assert_eq!(notice.command, None);
     let app = crate::names::APP;
     assert_eq!(
@@ -317,7 +323,8 @@ fn wait_typed(log: &Path, line: &str) {
 #[test]
 fn an_unknown_conversation_has_no_resume_button() {
     let home = Home::new();
-    home.unknown("x");
+    home.said("x");
+    unsure_beside(&home);
     let (window, ..) = window(&home, vec![tab(Some("x"), None)]);
     assert!(has(&window, "resume-notice"));
     assert!(is_on(&window, "resume-copy") && is_on(&window, "resume-check"));
@@ -608,7 +615,7 @@ fn a_long_command_wraps() {
     let mut heights = Vec::new();
     // The terminal of a window of 1280, of 900 and of a very narrow one.
     for width in [1000., 620., 360.] {
-        for state in [job.clone(), State::Unknown, State::Elsewhere, State::Free] {
+        for state in [job.clone(), unknown("x"), State::Elsewhere, State::Free] {
             let mut notice = Notice::new("x", state, &binding(PROFILE), Some(&home));
             notice.checked = Some("14:32".into());
             let app = WeaveApp::new(
@@ -806,4 +813,317 @@ fn a_try_that_types_nothing_keeps_the_reservation_of_the_one_before() {
     assert_eq!(typed.reserve("x", "a"), Some(true));
     assert_eq!(typed.reserve("x", "a"), Some(false));
     assert_eq!(typed.reserve("x", "b"), None);
+}
+
+// ----- which id the command names (#197) --------------------------------------------
+
+/// A Claude in the same project whose conversation cannot be told: every other
+/// conversation of the project is unknown.
+fn unsure_beside(home: &Home) {
+    home.moved("w", "lost");
+    let body = r#"{"sessionId":"w"}"#;
+    home.process("default", 9001, body, &["claude"], Some("/p"));
+}
+
+/// The profile folders of the old app.
+fn old() -> String {
+    format!(".{}", crate::names::OLD.cli)
+}
+
+fn resume_in_profile(id: &str) -> Option<String> {
+    let folder = format!("~/.rusterm/profiles/{PROFILE}/claude");
+    Some(format!("CLAUDE_CONFIG_DIR={folder} claude --resume {id}"))
+}
+
+/// The notice of a conversation that is unknown, and that nobody is told how
+/// to resume.
+fn says_no_command(notice: &Notice) {
+    assert!(notice.title().ends_with("was not resumed"));
+    assert_eq!(notice.command, None);
+    let app = crate::names::APP;
+    assert_eq!(
+        text(notice),
+        format!("{app} could not tell whether it still runs.")
+    );
+}
+
+#[test]
+fn an_unknown_conversation_that_went_on_names_its_end() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.moved("y", "z");
+    home.said("z");
+    unsure_beside(&home);
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(notice.command.as_deref(), Some("claude --resume z"));
+    // The rest of the words are as before, and the notice is of the saved id.
+    let app = crate::names::APP;
+    assert_eq!(
+        text(&notice),
+        format!(
+            "{app} could not tell whether it still runs. Only if you are sure that it has \
+             ended, run: claude --resume z"
+        )
+    );
+    assert_eq!(notice.id, "x");
+    // Also when the files of the processes cannot be read.
+    fs::write(home.config("default").join("sessions/9001.json"), "half").unwrap();
+    let notice = notice_of(&home, DEFAULT, "x");
+    assert_eq!(notice.command.as_deref(), Some("claude --resume z"));
+}
+
+/// `--resume` of an older id hides the newer part from the tab.
+#[test]
+fn no_command_when_the_end_cannot_be_told() {
+    let home = Home::new();
+    // The next session is not there, its record is broken, or the own one is.
+    home.moved("x", "lost");
+    home.moved("a", "b");
+    home.unknown("b");
+    for id in ["x", "a", "b"] {
+        says_no_command(&notice_of(&home, DEFAULT, id));
+    }
+    // Two folders say two different ends.
+    home.write(&old(), "p", &[said("user"), moved("p", "q")]);
+    home.write(".rusterm", "p", &[said("user"), moved("p", "r")]);
+    home.write(&old(), "q", &[said("user")]);
+    home.write(".rusterm", "r", &[said("user")]);
+    says_no_command(&notice_of(&home, PROFILE, "p"));
+    // An end that `claude` would take for an option, and not the id before it.
+    home.moved("m", "-n");
+    home.said("-n");
+    unsure_beside(&home);
+    says_no_command(&notice_of(&home, DEFAULT, "m"));
+}
+
+#[test]
+fn a_tab_whose_end_cannot_be_told_can_check_again() {
+    let home = Home::new();
+    home.moved("x", "y");
+    let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(has(&window, "resume-notice"));
+    assert!(!has(&window, "resume-copy") && !has(&window, "resume-now"));
+    assert!(is_on(&window, "resume-check"));
+    // The tab keeps the id, and the next session is found later.
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+    home.said("y");
+    unsure_beside(&home);
+    press(&mut window, "resume-check");
+    assert!(words(&window).contains("run: claude --resume y"));
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+}
+
+#[test]
+fn a_profile_gets_a_command_only_for_its_own_whole_transcript() {
+    let home = Home::new();
+    unsure_beside(&home);
+    // The copy in the new folder was made before the conversation went on.
+    home.write(".rusterm", "x", &[said("user")]);
+    home.write(&old(), "x", &[said("user"), moved("x", "y")]);
+    home.write(&old(), "y", &[said("user")]);
+    let notice = |id| notice_of(&home, PROFILE, id);
+    says_no_command(&notice("x"));
+    // A shorter copy of the end is not enough.
+    let both = [said("user"), said("assistant")];
+    home.write(&old(), "y", &both);
+    home.write(".rusterm", "y", &both[..1]);
+    says_no_command(&notice("x"));
+    home.write(".rusterm", "y", &both);
+    assert_eq!(notice("x").command, resume_in_profile("y"));
+    home.said("only-default");
+    says_no_command(&notice("only-default"));
+    // Nothing can be told of any conversation while this cannot be read.
+    fs::write(home.config("default").join("sessions/9001.json"), "half").unwrap();
+    says_no_command(&notice("never-said"));
+    // Without a profile there is one folder only, and Claude says what it thinks.
+    let notice = notice_of(&home, DEFAULT, "never-said");
+    assert_eq!(
+        notice.command.as_deref(),
+        Some("claude --resume never-said")
+    );
+}
+
+/// In a tab of a profile `claude` is the launcher of Rusterm, which sets the
+/// folder itself. Runs in a process of its own, with its own home folder.
+#[test]
+fn the_command_of_a_profile_names_the_folder_that_its_launcher_sets() {
+    use std::process::Command;
+    const CHILD: &str = "RUSTERM_LAUNCHER_FOLDER_CHILD";
+    const NAME: &str = "the_command_of_a_profile_names_the_folder_that_its_launcher_sets";
+    if std::env::var_os(CHILD).is_none() {
+        let base = Home::new();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env_clear().env("HOME", &base.root).env(CHILD, "yes");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", profile);
+        }
+        let name = format!("resume_notice::tests::{NAME}");
+        let out = child.args(["--exact", &name]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let home = Home {
+        root: PathBuf::from(std::env::var_os("HOME").unwrap()),
+        processes: Default::default(),
+    };
+    unsure_beside(&home);
+    home.write(".rusterm", "x", &[said("user"), moved("x", "y")]);
+    home.write(".rusterm", "y", &[said("user")]);
+    // An older part of it is in the old folder.
+    home.write(&old(), "x", &[said("user")]);
+    let command = notice_of(&home, PROFILE, "x").command.unwrap();
+    let (folder, line) = command.split_once(' ').unwrap();
+    assert_eq!(line, "claude --resume y");
+    let folder = folder.strip_prefix("CLAUDE_CONFIG_DIR=~/").unwrap();
+    let mut profile = binding(PROFILE);
+    profile.auth_source = AuthSource::OAuth;
+    // Whatever folder the line gives, the launcher takes its own.
+    let mut claude = Command::new("claude");
+    claude.env("CLAUDE_CONFIG_DIR", home.config(&old()));
+    profile.configure(&mut claude).unwrap();
+    let set = claude
+        .get_envs()
+        .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR");
+    let set = Path::new(set.unwrap().1.unwrap()).to_owned();
+    assert_eq!(home.root.join(folder), set);
+    // It has what the command names.
+    assert!(set.join("projects/-p/y.jsonl").is_file());
+}
+
+#[test]
+fn no_command_when_a_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    unsure_beside(&home);
+    let both = [said("user")];
+    home.write(".rusterm", "x", &both);
+    home.write(&old(), "x", &both);
+    home.said("d");
+    assert_eq!(
+        notice_of(&home, PROFILE, "x").command,
+        resume_in_profile("x")
+    );
+    for (folder, profile, id) in [
+        (".rusterm".to_owned(), PROFILE, "x"),
+        // The older folder may have more of it.
+        (old(), PROFILE, "x"),
+        ("default".to_owned(), DEFAULT, "d"),
+    ] {
+        let locked = home.config(&folder).join("projects");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let notice = notice_of(&home, profile, id);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        says_no_command(&notice);
+    }
+}
+
+/// The conversation is free, but the profile cannot get its transcript.
+#[test]
+fn a_copy_that_fails_gives_no_command() {
+    use crate::resume_once::{look, Found, Look, Pending};
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    home.write(&old(), "x", &[said("user"), moved("x", "y")]);
+    home.write(&old(), "y", &[said("user")]);
+    let own = home.config(".rusterm");
+    fs::create_dir_all(&own).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    let id = first(&shown).tab_id.clone();
+    let pressed = shown.click(&id, "x").unwrap().line().unwrap_err();
+    let mut found = look(vec![Pending {
+        tab_id: id,
+        live: 1,
+        binding: binding(PROFILE),
+        places: home.places(),
+        input_seq: 0,
+        seen: None,
+        look: Look::First {
+            tab: Box::new(first(&shown).clone()),
+            held: Default::default(),
+            gone: None,
+            left: None,
+        },
+    }]);
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+    let Some((_, Found::Kept(saved, started))) = found.pop() else {
+        panic!("it is not kept");
+    };
+    assert_eq!(saved, "x");
+    for state in [pressed, started] {
+        let notice = Notice::new("x", state, &binding(PROFILE), Some(&home.root));
+        says_no_command(&notice);
+    }
+}
+
+#[test]
+fn the_tab_keeps_the_end_after_the_copied_command() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    unsure_beside(&home);
+    let (mut window, state, sessions, log) = window(&home, vec![tab(Some("x"), None)]);
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+    press(&mut window, "resume-copy");
+    let copied = sessions.copied().unwrap();
+    assert!(words(&window).contains(&format!("run: {copied}")));
+    // The user runs it in the tab.
+    let id = copied.strip_prefix("claude --resume ").unwrap().to_owned();
+    let info = crate::claude_session::ClaudeSessionInfo {
+        id: id.clone(),
+        name: None,
+        resumed: Some(id),
+    };
+    let live = state.0.with(|h| first(h).live).unwrap();
+    state
+        .1
+        .update(|h| h.session_changed(live, None, None, Some(&info), false));
+    redraw(&mut window);
+    assert_eq!(state.0.with(|h| ids(first(h))), both(Some("y"), None));
+    assert!(!has(&window, "resume-notice"));
+    // Rusterm itself typed nothing.
+    assert_eq!(typed(&log), "");
+}
+
+#[test]
+fn a_check_names_the_new_end() {
+    let home = Home::new();
+    home.said("x");
+    unsure_beside(&home);
+    let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(words(&window).contains("run: claude --resume x"));
+    home.moved("x", "y");
+    home.said("y");
+    press(&mut window, "resume-check");
+    let said = words(&window);
+    assert!(said.contains("run: claude --resume y"), "{said}");
+    // Something changed. The next check finds the same.
+    assert!(!said.contains("Last checked"), "{said}");
+    press(&mut window, "resume-check");
+    assert!(words(&window).contains("Last checked"));
+    // The tab waits for what it has saved.
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+}
+
+#[test]
+fn a_conversation_that_is_still_written_names_its_end() {
+    use std::io::Write;
+    let home = Home::new();
+    home.moved("x", "y");
+    let path = home.said("y");
+    crate::resume_guard::tests::age(&path, 1);
+    let Answer::Free(free) = Guard::of(&home.places(), DEFAULT).ask("x") else {
+        panic!("not free");
+    };
+    // Its writer goes on while it is watched.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", said("assistant")).unwrap();
+    let mut guard = Guard::of(&home.places(), DEFAULT);
+    let answer = guard.confirm("x", &free);
+    assert_eq!(answer, Answer::Unknown);
+    let notice = Notice::new("x", guard.state(&answer), &binding(DEFAULT), None);
+    assert_eq!(notice.command.as_deref(), Some("claude --resume y"));
 }

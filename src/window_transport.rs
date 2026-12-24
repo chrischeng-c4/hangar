@@ -60,7 +60,7 @@ pub(crate) fn daemon_gone(error: &io::Error) -> bool {
 }
 
 /// Whether `rustermd` answered, and the answer is an error.
-fn said_no(error: &io::Error) -> bool {
+pub(crate) fn said_no(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Other && error.raw_os_error().is_none()
 }
 
