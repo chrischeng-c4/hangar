@@ -2846,6 +2846,9 @@ impl claude_session::Processes for Asked {
     fn cwd(&self, pid: u32) -> Option<PathBuf> {
         self.0.cwd(pid)
     }
+    fn start(&self, pid: u32) -> Option<i64> {
+        i64::try_from(self.0.start(pid)? / 1_000_000).ok()
+    }
 }
 
 fn window_is_open(found: &Found) -> Screen {

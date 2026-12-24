@@ -82,6 +82,11 @@ pub(crate) mod test {
         fn cwd(&self, pid: u32) -> Option<PathBuf> {
             self.0.lock().unwrap().get(&pid).and_then(|p| p.1.clone())
         }
+        /// A process that this Mac does not have fits every file.
+        fn start(&self, pid: u32) -> Option<i64> {
+            let known = self.0.lock().unwrap().contains_key(&pid);
+            known.then(|| crate::claude_session::process_start(pid).unwrap_or(0))
+        }
     }
 
     thread_local! {
@@ -618,6 +623,10 @@ impl Guard {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "resume_guard_reuse_tests.rs"]
+mod reuse_tests;
 
 #[cfg(test)]
 #[path = "resume_guard_tests.rs"]

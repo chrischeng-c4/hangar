@@ -67,6 +67,8 @@ pub(crate) trait Processes: Send + Sync {
     fn table(&self) -> Vec<(u32, u32)>;
     fn args(&self, pid: u32) -> Vec<String>;
     fn cwd(&self, pid: u32) -> Option<PathBuf>;
+    /// When it started, in seconds since 1970. `None` when that is not known.
+    fn start(&self, pid: u32) -> Option<i64>;
 }
 
 /// Validates that `id` is a safe Claude Code session identifier:
@@ -112,6 +114,10 @@ impl Processes for Live {
     }
     fn cwd(&self, pid: u32) -> Option<PathBuf> {
         crate::folder::of_process(pid)
+    }
+    fn start(&self, pid: u32) -> Option<i64> {
+        // The system says 0 when it does not tell it.
+        process_start(pid).filter(|&start| start > 0)
     }
 }
 
