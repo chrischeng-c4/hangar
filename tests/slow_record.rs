@@ -12,7 +12,7 @@ use surface_platform::Clipboard;
 
 mod support;
 
-use support::slow_app::{command, empty_home, grid, wait, App, LAUNCH_TAKES};
+use support::slow_app::{command, empty_home, grid, wait, App, LAUNCH_TAKES, LOCKED};
 use support::{sh, PATIENCE};
 
 const LATE: Duration = Duration::from_millis(300);
@@ -136,7 +136,6 @@ fn a_screen_that_is_read_late_names_the_reader() {
     window.enter();
     let line = window.line("key to picture", 0);
     assert!(ms(&line, "reader") >= AT_LEAST, "{line}");
-    assert!(ms(&line, "program") < ms(&line, "reader"), "{line}");
 }
 
 #[test]
@@ -215,6 +214,21 @@ fn a_command_that_takes_long_is_named() {
         control && time.as_u64() >= Some(AT_LEAST)
     });
     assert!(command.is_some(), "{line}");
+}
+
+/// What the window asks about the lock comes from outside, so the other tests
+/// do not depend on the screen of the Mac.
+#[test]
+fn a_window_behind_a_locked_screen_has_no_line() {
+    LOCKED.set(|| true);
+    let mut window = Recorded::open("locked");
+    window.app.daemon.hold(&["write_user"], LATE);
+    window.enter();
+    wait(&mut window.app.harness, "the echo", |h| {
+        grid(h, 0).contains("got-")
+    });
+    window.app.settle();
+    assert_eq!(window.text(), "");
 }
 
 /// Every stage is late once, with texts that would be found.

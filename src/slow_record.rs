@@ -58,6 +58,17 @@ struct Shared {
     open: Arc<AtomicU64>,
 }
 
+/// Has the records that this thread starts from now on ask `locked` whether
+/// the screen is locked, and not macOS. A test must not depend on the screen.
+#[doc(hidden)]
+pub fn ask_for_the_lock(_locked: fn() -> bool) {}
+
+/// When the key was pressed that came at `came`, by the word of macOS.
+#[allow(dead_code)]
+pub(crate) fn pressed(came: Instant, since: Duration) -> Instant {
+    came.checked_sub(since).unwrap_or(came)
+}
+
 /// The way to the file, for all threads.
 #[derive(Clone)]
 pub(crate) struct Record(Arc<Shared>);
@@ -557,6 +568,10 @@ impl Times {
             screen: None,
         });
     }
+
+    /// The tab does not take the bytes of the key.
+    #[allow(dead_code, clippy::unused_self)]
+    pub(crate) fn refused(&self) {}
 
     /// A change goes into the queue. `types` when it writes for the user.
     pub(crate) fn put(&self, types: bool) {

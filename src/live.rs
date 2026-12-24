@@ -3271,10 +3271,19 @@ mod tests {
     struct Held {
         inner: InProcessTransport,
         asked: Mutex<Vec<(String, SearchDone)>>,
+        /// Takes no input any more.
+        full: AtomicBool,
+        times: Option<Arc<Times>>,
     }
 
     impl SessionTransport for Held {
+        fn times(&self) -> Option<&Times> {
+            self.times.as_deref()
+        }
         fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
             self.inner.write_user(bytes)
         }
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
@@ -3379,6 +3388,58 @@ mod tests {
         }
     }
 
+    /// The next thing that is typed, such as a report of the pointer, is not
+    /// that key.
+    #[test]
+    fn a_key_that_is_refused_is_not_measured() {
+        let folder = std::env::temp_dir().join(format!("rt-live-full-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("slow.jsonl");
+        let record = crate::slow_record::Record::with(file.clone(), || false, || false).unwrap();
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        options.inherit_env = false;
+        let times = Times::new(7, Some(record.clone()));
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(Terminal::spawn(options, || {}).unwrap()),
+            asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(true),
+            times: Some(Arc::clone(&times)),
+        });
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        let answered = || {
+            std::thread::sleep(Duration::from_millis(150));
+            times.put(true);
+            times.done(false);
+        };
+        live.text("x");
+        answered();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !record.is_written_for_test() {
+            assert!(Instant::now() < deadline, "the record hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let text = || std::fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(text(), "", "of the key that was refused");
+        // One that is taken has its line.
+        held.full.store(false, Ordering::SeqCst);
+        live.text("x");
+        answered();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !text().contains("key to rustermd") {
+            assert!(Instant::now() < deadline, "no line");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        live.end();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
         let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
@@ -3393,6 +3454,8 @@ mod tests {
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
             asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+            times: None,
         });
         let live = Live::from_transport(
             0,
@@ -3451,6 +3514,8 @@ mod tests {
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
             asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+            times: None,
         });
         printed(&held, "READY");
         let live = Live::from_transport(
