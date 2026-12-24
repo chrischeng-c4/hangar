@@ -14,6 +14,9 @@ mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
 pub mod auto_nudge;
+pub mod awake;
+#[cfg(test)]
+mod awake_tests;
 mod build_info;
 mod cells;
 mod claude_scan;
