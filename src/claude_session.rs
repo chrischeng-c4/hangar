@@ -2177,6 +2177,17 @@ mod tests {
     }
 
     #[test]
+    fn a_start_of_zero_is_a_process_that_cannot_be_asked() {
+        // The file has no `procStart`, so any known start would fit it.
+        let (dir, mut folder) = loaded_while_free("race-zero", r#"{"sessionId":"old"}"#);
+        folder.starts = starts_of(|_| Some(THEN));
+        assert_ne!(look(&folder, &[]), unknown());
+        folder.starts = starts_of(|_| Some(0));
+        assert_eq!(look(&folder, &[]), unknown());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn an_ended_process_that_is_still_in_the_table_gives_no_conversation() {
         // Asked as outside of tests.
         let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();

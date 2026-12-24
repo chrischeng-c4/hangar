@@ -812,6 +812,10 @@ impl ScanLoop {
 }
 
 #[cfg(test)]
+#[path = "claude_scan_ended_tests.rs"]
+mod ended_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal::ExitStatus;
