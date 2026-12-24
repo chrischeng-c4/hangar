@@ -125,6 +125,7 @@ pub mod worktree_diff;
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
@@ -1137,6 +1138,29 @@ pub struct ClosedTab {
     pub closed_at: Instant,
 }
 
+/// The tab ids of a window that attaches, each with the terminal of its tab.
+#[derive(Default)]
+struct TabNames(std::collections::HashMap<String, Option<SessionId>>);
+
+impl TabNames {
+    /// A tab id names one tab: the first one keeps it, and the next one gets a
+    /// new one.
+    fn give(&mut self, tab: &mut Session) {
+        if let Some(first) = self.0.get(&tab.tab_id) {
+            let number = |id: Option<SessionId>| id.map_or("none".to_owned(), |id| id.to_string());
+            eprintln!(
+                "{CLI}: terminal {} has the tab id {} of another tab (terminal {}); \
+                 it is shown as a tab with a new id",
+                number(tab.live),
+                tab.tab_id,
+                number(*first)
+            );
+            tab.tab_id = tab_id::new();
+        }
+        self.0.insert(tab.tab_id.clone(), tab.live);
+    }
+}
+
 /// State of the Material 3 Quit Choice Dialog (`⌘Q` / window close).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QuitDialog {
@@ -1967,9 +1991,19 @@ impl Rusterm {
             }
             None => Self::from_layout(layout, sessions, kept, by_id),
         };
+        for tab in rusterm.all_tabs_mut() {
+            if let Some(id) = tab.live {
+                sessions.name_terminal(id, &tab.tab_id);
+            }
+        }
         rusterm.daemon_connected = true;
         rusterm.daemon_pid = Some(status.daemon_pid);
         rusterm
+    }
+
+    fn all_tabs_mut(&mut self) -> impl Iterator<Item = &mut Session> {
+        let workspaces = self.profiles.iter_mut().flat_map(|p| &mut p.workspaces);
+        workspaces.flat_map(|w| &mut w.sessions)
     }
 
     /// Attaches the live sessions of the listed tabs, by tab id, in the
@@ -1981,28 +2015,45 @@ impl Rusterm {
         layout: Option<&DaemonLayout>,
         by_id: &mut std::collections::BTreeMap<SessionId, &daemon::SessionInfo>,
     ) {
-        let slots: std::collections::HashMap<String, SessionId> = layout
-            .iter()
-            .flat_map(|l| &l.workspaces)
-            .flat_map(|w| &w.tabs)
-            .filter_map(|t| Some((tab_id::normalized(t.tab_id.as_deref()?)?, t.live?)))
-            .collect();
+        let listed = || {
+            layout
+                .iter()
+                .flat_map(|l| &l.workspaces)
+                .flat_map(|w| &w.tabs)
+        };
+        let named: std::collections::HashSet<SessionId> = listed().filter_map(|t| t.live).collect();
+        // By tab id, and in their order when two tabs have the same one.
+        let mut slots = std::collections::HashMap::<String, VecDeque<Option<SessionId>>>::new();
+        for tab in listed() {
+            if let Some(id) = tab.tab_id.as_deref().and_then(tab_id::normalized) {
+                slots.entry(id).or_default().push_back(tab.live);
+            }
+        }
         for desk in &mut self.profiles {
             for tab in desk.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
+                let slot = slots.get_mut(&tab.tab_id).and_then(VecDeque::pop_front);
+                if tab.live.is_some() {
+                    continue;
+                }
                 let fits = |i: &&daemon::SessionInfo| {
                     i.binding.profile_id == desk.profile.id
                         && i.binding.auth_source == tab.auth_source
                 };
-                // The daemon's record of the tab comes first. Of two terminals
-                // with its id, the tab showed the one that the layout names.
-                let slot = slots.get(&tab.tab_id).copied();
-                let info = by_id
-                    .values()
-                    .copied()
-                    .filter(|i| i.tab_id.as_deref() == Some(tab.tab_id.as_str()))
-                    .filter(fits)
-                    .max_by_key(|i| (Some(i.id) == slot, i.exit.is_none(), i.id))
-                    .or_else(|| by_id.get(&slot?).copied().filter(fits));
+                // The layout says which terminal the tab showed. The daemon's
+                // record of a tab id is that of the start, and another tab can
+                // have the terminal now.
+                let info = slot
+                    .flatten()
+                    .and_then(|id| by_id.get(&id).copied().filter(fits))
+                    .or_else(|| {
+                        by_id
+                            .values()
+                            .copied()
+                            .filter(|i| i.tab_id.as_deref() == Some(tab.tab_id.as_str()))
+                            .filter(|i| !named.contains(&i.id))
+                            .filter(fits)
+                            .max_by_key(|i| (i.exit.is_none(), i.id))
+                    });
                 let Some(info) = info else {
                     continue;
                 };
@@ -2031,6 +2082,10 @@ impl Rusterm {
         kept: Option<&SavedDesk>,
         by_folder: bool,
     ) {
+        let mut names = TabNames::default();
+        for tab in self.all_tabs_mut() {
+            names.give(tab);
+        }
         for info in by_id.into_values() {
             if !info.binding.valid() {
                 continue;
@@ -2048,23 +2103,7 @@ impl Rusterm {
                     self.profiles.len() - 1
                 });
             let mut attached = sessions.attach_existing(info);
-            let mut tabs = self
-                .profiles
-                .iter()
-                .flat_map(|p| &p.workspaces)
-                .flat_map(|w| &w.sessions);
-            // A tab id names one tab.
-            if let Some(tab) = tabs.find(|tab| tab.tab_id == attached.tab_id) {
-                let other = tab
-                    .live
-                    .map_or_else(|| "none".to_owned(), |id| id.to_string());
-                eprintln!(
-                    "{CLI}: terminal {} has the tab id {} of another tab (terminal {other}); \
-                     it is shown as a tab with a new id",
-                    info.id, tab.tab_id
-                );
-                attached.tab_id = tab_id::new();
-            }
+            names.give(&mut attached);
             let list = &mut self.profiles[index].workspaces;
             if let Some(ws) = list.iter_mut().find(|w| w.name == info.workspace) {
                 // A daemon that keeps no tab ids: the file's tab in the same folder.
@@ -3293,7 +3332,7 @@ fn window(
         let kept_for_dedupe = kept.clone();
         let mut daemon_status = sessions.daemon_status();
         if let Some(status) = &mut daemon_status {
-            closed_tabs::end(status, kept.as_ref(), |id| sessions.end_closed(id));
+            closed_tabs::end(status, kept.as_ref(), |ids| sessions.end_closed(ids));
         }
         let mut rusterm = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
             Rusterm::reattach_from_daemon(&status, &sessions, kept.as_ref())
@@ -4611,11 +4650,12 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
             snapshot_live_session(&mut closed, sessions);
             if let Some(id) = closed.live {
                 tty::cancel_children((state, set_state), sessions, id);
+                // Its number stays, also when the terminal ends now: the next
+                // window looks for it when that message was lost.
                 if closed.exit.is_some() {
                     sessions.hard_close(id);
-                    closed.live = None;
-                } else if !sessions.park(id) {
-                    closed.live = None;
+                } else {
+                    sessions.park(id);
                 }
             }
         }
@@ -7225,14 +7265,11 @@ fn rpc_tab_close(
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
             snapshot_live_session(&mut session, sessions);
+            // Its number stays, see `close_tab`.
             if force || session.exit.is_some() {
                 sessions.hard_close(session_id);
-                session.live = None;
             } else {
                 parked = sessions.park(session_id);
-                if !parked {
-                    session.live = None;
-                }
             }
         }
         let mut evicted = None;

@@ -793,13 +793,38 @@ impl Sessions {
             .count()
     }
 
-    /// Ends the terminal of a tab that the window before this one had closed.
-    /// It waits, as the first layout does.
-    pub(crate) fn end_closed(&self, id: SessionId) -> std::io::Result<()> {
-        match &self.daemon {
-            Some(daemon) => daemon.client.close_session(id),
-            None => Err(std::io::ErrorKind::NotConnected.into()),
+    /// Ends the terminals of tabs that the window before this one had closed,
+    /// one after the other up to the first error, and returns those that ended
+    /// within [`LAST_WORDS`]. The first frame waits for this.
+    pub(crate) fn end_closed(&self, ids: Vec<SessionId>) -> Vec<SessionId> {
+        let Some(daemon) = &self.daemon else {
+            return Vec::new();
+        };
+        let client = Arc::clone(&daemon.client);
+        let end = Instant::now() + LAST_WORDS;
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for id in ids {
+                // One that is not ended in time is shown, so it must run on.
+                if Instant::now() >= end
+                    || client.close_session(id).is_err()
+                    || tell.send(id).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let mut ended = Vec::new();
+        while let Ok(id) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            ended.push(id);
         }
+        ended
+    }
+
+    /// Records which tab has the terminal `id`. `rustermd` knows only the tab
+    /// id that it was started with.
+    pub(crate) fn name_terminal(&self, id: SessionId, tab_id: &str) {
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
     }
 
     /// The window is about to end: ends the closed tabs, which nobody can
