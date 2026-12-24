@@ -238,7 +238,7 @@ With a stand-in for `claude` and made-up folders; no test reads the real `~/.cla
 | 4 | A permission question without the user | **Refused, the run goes on, and the user is told ("Needs you").** 2026-12-24 |
 | 5 | The list shows names and reasons, no text | Open. Recommendation: yes |
 | 6 | Which step is built first | **Step 4**, the shorter tab list: [#279](https://github.com/chrischeng-c4/rusterm/issues/279), [quiet-tabs.md](quiet-tabs.md). 2026-12-24 |
-| 7 | Version, and place in an epic | Open |
+| 7 | Version, and place in an epic | Step 4: the version after 0.9.0, 2026-12-24. The other steps and the epic are open |
 
 ## 14. Open points
 
