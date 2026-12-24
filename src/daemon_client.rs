@@ -1130,6 +1130,10 @@ impl DaemonClient {
     }
 
     pub(crate) fn open_subscription(&self) -> io::Result<Subscription> {
+        self.open_subscription_within(CLIENT_IO_TIMEOUT)
+    }
+
+    pub(crate) fn open_subscription_within(&self, _limit: Duration) -> io::Result<Subscription> {
         let mut stream = crate::peer::connect(&self.socket_path)?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)

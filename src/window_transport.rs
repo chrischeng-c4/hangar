@@ -15,7 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonPush, ProgramStatusReply, SessionInfo, DAEMON_PROTOCOL_VERSION};
-use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscription};
+use crate::daemon_client::{
+    line_in, DaemonClient, DaemonSessionTransport, Subscription, CLIENT_IO_TIMEOUT,
+};
 use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
@@ -339,6 +341,16 @@ impl Listener {
     pub(crate) fn start(
         client: &Arc<DaemonClient>,
         readers: &Arc<Readers>,
+        on_push: impl Fn(DaemonPush) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_within(client, readers, None, CLIENT_IO_TIMEOUT, on_push)
+    }
+
+    fn start_within(
+        client: &Arc<DaemonClient>,
+        readers: &Arc<Readers>,
+        _pid: Option<u32>,
+        _limit: Duration,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<Self> {
         let shared = Arc::<Listening>::default();
@@ -915,6 +927,10 @@ impl SessionTransport for WindowTransport {
         !self.mirror.old.load(Ordering::Acquire)
     }
 }
+
+#[cfg(test)]
+#[path = "subscription_tests.rs"]
+mod subscription_tests;
 
 #[cfg(test)]
 mod tests {
