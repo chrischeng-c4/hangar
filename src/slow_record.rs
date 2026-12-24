@@ -51,6 +51,7 @@ struct Line {
     /// Whether it waited when it did not run.
     seen: Option<Seen>,
     times: Vec<(&'static str, Duration)>,
+    counts: Vec<(&'static str, u32)>,
     /// The named parts of a turn.
     parts: Vec<(&'static str, Duration)>,
     lost: u64,
@@ -205,6 +206,7 @@ impl Line {
             cpu: None,
             seen: None,
             times: Vec::new(),
+            counts: Vec::new(),
             parts: Vec::new(),
             lost: 0,
         }
@@ -244,6 +246,9 @@ impl Line {
         }
         for &(name, time) in &self.times {
             put(name, ms(time).into());
+        }
+        for &(name, count) in &self.counts {
+            put(name, count.into());
         }
         if self.lost > 0 {
             put("lost", self.lost.into());
@@ -483,7 +488,11 @@ pub fn with_late_frames<M>(config: HostConfig<M>) -> HostConfig<M> {
             presented: late.presented,
             gpu: late.gpu,
             drawable: late.drawable,
-            ..Frame::at(late.wanted)
+            drawable_call: late.drawable_call,
+            configure: late.configure,
+            draw: late.draw,
+            skipped: late.skipped,
+            configured: late.configured,
         });
     })
 }
@@ -533,11 +542,16 @@ pub fn frame(late: Frame) {
     let ended = late.presented.unwrap_or_else(Instant::now);
     let mut line = Line::new(stage, late.wanted, ended);
     let all = ended.saturating_duration_since(late.wanted);
+    let known = late.gpu + late.drawable + late.configure + late.draw;
     line.times = vec![
         ("gpu", late.gpu),
         ("drawable", late.drawable),
-        ("rest", all.saturating_sub(late.gpu + late.drawable)),
+        ("drawable_call", late.drawable_call),
+        ("configure", late.configure),
+        ("draw", late.draw),
+        ("rest", all.saturating_sub(known)),
     ];
+    line.counts = vec![("skipped", late.skipped), ("configured", late.configured)];
     record.send(line);
 }
 
