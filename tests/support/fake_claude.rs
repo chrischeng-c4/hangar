@@ -156,7 +156,10 @@ impl FakeClaude {
         while !left.is_empty() {
             if let Some(rest) = left.strip_prefix("\x1b[200~") {
                 let (text, after) = rest.split_once("\x1b[201~").expect("a whole paste");
-                if (!self.question || self.has_text()) && !self.ignores_paste {
+                if text.is_empty() {
+                    // It finds a picture in the clipboard.
+                    self.text.push_str("[Image #1]");
+                } else if (!self.question || self.has_text()) && !self.ignores_paste {
                     self.paste(text);
                     self.question = self.asks_after_paste;
                 }

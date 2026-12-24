@@ -1966,6 +1966,9 @@ mod tests {
         assert!(!after(&[b"a", b"\x1b[13u"]));
         assert!(after(&[b"a", b"\x1b\r"]), "a new line in the text");
         assert!(after(&[b"\x1b[200~a\r\x1b[201~"]));
+        // ⌘V with a picture (#301): Codex and Antigravity get no letter.
+        assert!(!after(&[b"\x1b[200~\x1b[201~"]));
+        assert!(after(&[b"a", b"\x1b[200~\x1b[201~"]));
         assert!(!after(&[b"a", b"\x03"]), "Ctrl+C clears the line");
         assert!(!after(&[b"a", b"\x1b[99;5u"]));
         // They bring back what was typed before.

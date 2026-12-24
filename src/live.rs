@@ -3661,6 +3661,24 @@ mod tests {
     }
 
     #[test]
+    fn a_late_copy_of_nothing_is_an_empty_paste_and_a_failed_one_is_none() {
+        let script = "stty -echo -icanon; printf '\\033[?2004hREADY\\n'; exec cat -v";
+        for (copied, typed) in [
+            (Some(String::new()), "^[[200~^[[201~after"),
+            (None, "after"),
+        ] {
+            let (live, rx) = start_live(script, 80, 14);
+            wait_text(&live, &rx, "READY");
+            let copying = live.copies.borrow().start();
+            live.paste();
+            live.text("after");
+            copying.finish(&live.clipboard, copied);
+            let text = wait_text(&live, &rx, "after");
+            assert!(text.lines().any(|line| line.trim() == typed), "{text}");
+        }
+    }
+
+    #[test]
     fn claude_code_bang_paste_and_cmd_click_inject_native_bash_mode() {
         // Advertise OSC 7501 app=claude-code, enable bracketed paste (?2004h),
         // render a wrapped `! <cmd>` block, then echo raw stdin via `cat -v`.
