@@ -93,6 +93,8 @@ Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did no
 
 A tab that calls `rusterm restart` runs in rustermd, so its own shell lives on. The restart does not stop it.
 
+`rusterm restart` takes no arguments. `--help` and `-h` print its usage, and any other argument is refused with exit code 1; neither restarts the window.
+
 Preview: `rusterm-preview restart` uses the Preview control socket, its folder, and `open -n` on `Rusterm Preview.app` (the bundle of the running executable). The stable app is never addressed.
 
 ## Limits of the design
@@ -211,6 +213,25 @@ New sentences, approved by the user on 2026-12-20, as was stopping on the second
 - *The tabs were stopped. Open Rusterm again to resume them.* (after *This window stays open.* when rustermd was stopped and the restart did not go on)
 - *Rusterm cannot read when its own process started, so it does not restart. Try again.*
 - *The installed app is not this Rusterm.*
+
+## Closed tabs stay closed (#291)
+
+A tab closed with `⌘W` or `tab close` keeps its terminal for 60 s, so that `⌘⇧T` can take it back. `rustermd` knows nothing of the close until then. A window that ended within that time left the terminal running, and the next window showed every terminal that no list has: the closed tab came back at the end of its workspace, with its Claude running, and `rusterm restart` said that the tabs differ.
+
+- **A window that ends in order** ends the terminals of its closed tabs first. It waits for `rustermd` for 1 s at the most, together with the last layout and what was typed.
+- **A window that crashes, or a close that did not get out in time.** The snapshot in the layout names the closed tabs by tab id (`closed_tabs`). The next window ends their terminals before it attaches the others. The names are in the snapshot, because a `rustermd` that already runs keeps the snapshot whole and drops a field of the layout that it does not know. An older window ignores them.
+- **Only what is known to be closed is ended.** The layout names the tab id as closed, and neither the layout nor the saved file has the tab open. Every other terminal that no list has is shown as before: one without a tab id, one that the CLI opened, all of them when there is no layout. A closed tab whose terminal cannot be ended is shown too, so nothing runs unseen.
+- **The list of closed tabs does not outlive the window.** After a restart `tab reopen` does not bring back a tab that was closed before it, also within the 60 s.
+- **The check of the restart** stays exact: the same tab ids as before. A closed tab is in neither set.
+
+Two terminals can have one tab id, for example when an answer of `rustermd` was lost. The tab gets the one that the layout names for it, else the newest one that still runs. The other one is shown as a tab of its own with a new tab id, so a tab id never names two tabs. The restart that finds such a terminal says once that the tabs differ.
+
+A window that has ended the terminals of its closed tabs and stays open all the same reopens such a tab as after the 60 s: in a new shell, with the resume. A restart that does not start ends nothing. The terminal that gets a new tab id is named on stderr, with the numbers of both terminals.
+
+Limits:
+
+- A tab that is reopened right before a crash can still be named as closed, and its terminal is then ended. The layout without the name is sent when the reopening begins, before the tab is shown and without a delay, so this takes a crash within the time of that one message (about a millisecond, longer when `rustermd` is late).
+- A closed tab comes back when neither the close nor a layout with its name reached `rustermd`, and after a crash before the file was written (at most 1 s after the close).
 
 ## Conversations while tabs resume
 
