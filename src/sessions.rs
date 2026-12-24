@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use surface::CellGridFit;
 use surface_app::Queue;
@@ -416,6 +416,8 @@ struct ClaudeSetup {
     data: PathBuf,
     folders: Option<crate::context_usage::Folders>,
     on: bool,
+    /// When the start began.
+    since: SystemTime,
 }
 
 impl ClaudeSetup {
@@ -434,7 +436,7 @@ impl ClaudeSetup {
         let settings = self.folders.and_then(|folders| {
             // What an earlier shell of this tab left. Without the connection
             // nothing would replace it.
-            crate::context_usage::remove_record(&folders.data, tab_id);
+            crate::context_usage::remove_record_before(&folders.data, tab_id, self.since);
             let user = binding.config(&folders.home).join("settings.json");
             let exe = std::env::current_exe().ok()?;
             crate::context_usage::launch_settings(&exe, Some(&user))
@@ -1090,6 +1092,7 @@ impl Sessions {
             data: crate::restart_window::data_dir()?,
             folders: crate::context_usage::folders(),
             on: !self.plain.get(),
+            since: SystemTime::now(),
         })
     }
 
@@ -1959,64 +1962,59 @@ mod tests {
         let sock = PathBuf::from(format!("/tmp/hg-late-record-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let state = Arc::new(crate::daemon::DaemonState::new());
-        let server = crate::daemon::DaemonServer::start_with_state(&sock, state)
-            .expect("daemon start");
+        let server =
+            crate::daemon::DaemonServer::start_with_state(&sock, state).expect("daemon start");
         let client = DaemonClient::connect(&sock).expect("daemon connect");
         crate::restart_window::set_test_dir(Some(data.clone()));
 
-        let _app = weave_desktop::WeaveApp::new(
-            || {},
-            {
-                let data = data.clone();
-                move |cx| {
-                    let (woken_tx, _) = cx.channel::<SessionId>();
-                    let (answered_tx, _) = cx.channel::<Answer>();
-                    let (telem_tx, _) = cx.channel::<TelemetrySnapshot>();
-                    let (sys_tx, _) = cx.channel::<SystemMetrics>();
-                    let sessions = Sessions::new_with_daemon(
-                        || {
-                            Ok(Launch {
-                                options: crate::terminal::SpawnOptions::new("/bin/sh", "/tmp"),
-                                fallback: false,
-                            })
-                        },
-                        Clipboard::memory(),
-                        woken_tx,
-                        answered_tx,
-                        telem_tx,
-                        sys_tx,
-                        Arc::new(|_, _| {}),
-                        Some(Arc::new(client)),
-                    );
-                    let tab = crate::tab_id::new();
-                    let record = Record::from_status(br#"{"session_id":"s"}"#, 0).unwrap();
-                    let written = |at: SystemTime| {
-                        write_record(&data, &tab, &record).unwrap();
-                        let file = data.join("context").join(format!("{tab}.json"));
-                        let file = std::fs::File::options().write(true).open(file).unwrap();
-                        file.set_modified(at).unwrap();
-                    };
-                    let start = || {
-                        sessions
-                            .asker(&tab, "ws", &crate::profiles::Binding::default())
-                            .expect("a rustermd")
-                    };
+        let _app = weave_desktop::WeaveApp::new(|| {}, {
+            let data = data.clone();
+            move |cx| {
+                let (woken_tx, _) = cx.channel::<SessionId>();
+                let (answered_tx, _) = cx.channel::<Answer>();
+                let (telem_tx, _) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _) = cx.channel::<SystemMetrics>();
+                let sessions = Sessions::new_with_daemon(
+                    || {
+                        Ok(Launch {
+                            options: crate::terminal::SpawnOptions::new("/bin/sh", "/tmp"),
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                    Some(Arc::new(client)),
+                );
+                let tab = crate::tab_id::new();
+                let record = Record::from_status(br#"{"session_id":"s"}"#, 0).unwrap();
+                let written = |at: SystemTime| {
+                    write_record(&data, &tab, &record).unwrap();
+                    let file = data.join("context").join(format!("{tab}.json"));
+                    let file = std::fs::File::options().write(true).open(file).unwrap();
+                    file.set_modified(at).unwrap();
+                };
+                let start = || {
+                    sessions
+                        .asker(&tab, "ws", &crate::profiles::Binding::default())
+                        .expect("a rustermd")
+                };
 
-                    written(SystemTime::now() - Duration::from_secs(60));
-                    start().ready().map(drop).expect("ready");
-                    assert_eq!(read_record(&data, &tab), None, "of an earlier shell");
+                written(SystemTime::now() - Duration::from_secs(60));
+                start().ready().map(drop).expect("ready");
+                assert_eq!(read_record(&data, &tab), None, "of an earlier shell");
 
-                    let late = start();
-                    written(SystemTime::now());
-                    late.ready().map(drop).expect("ready");
-                    assert!(read_record(&data, &tab).is_some(), "of a newer shell");
+                let late = start();
+                written(SystemTime::now());
+                late.ready().map(drop).expect("ready");
+                assert!(read_record(&data, &tab).is_some(), "of a newer shell");
 
-                    move || {
-                        surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
-                    }
-                }
-            },
-        );
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            }
+        });
         crate::restart_window::set_test_dir(None);
         drop(server);
         let _ = std::fs::remove_dir_all(&data);
