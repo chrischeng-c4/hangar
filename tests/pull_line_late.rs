@@ -5,11 +5,11 @@
 
 mod support;
 
+use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusterm::pull_request::checkouts_read_by_this_thread;
@@ -50,7 +50,23 @@ printf '[{"number":%s,"title":"Title %s","url":"https://github.com/owner/repo-%s
 struct Checkout {
     folder: PathBuf,
     text: String,
-    released: Arc<AtomicBool>,
+    late: Arc<Mutex<Late>>,
+}
+
+/// The file that does not answer.
+#[derive(Default)]
+struct Late {
+    /// The end that writes, once somebody reads. While it is open, the read
+    /// waits.
+    pipe: Option<File>,
+    released: bool,
+}
+
+/// The end of the pipe that writes. It opens only while somebody reads.
+fn writer(pipe: &Path) -> Option<File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).custom_flags(libc::O_NONBLOCK);
+    open.open(pipe).ok()
 }
 
 impl Checkout {
@@ -64,7 +80,7 @@ impl Checkout {
         Self {
             folder,
             text,
-            released: Arc::default(),
+            late: Arc::default(),
         }
     }
 
@@ -77,22 +93,42 @@ impl Checkout {
             .status();
         assert!(made.expect("mkfifo").success());
         let (folder, text) = (self.folder.clone(), self.text.clone());
-        let released = Arc::clone(&self.released);
+        let late = Arc::clone(&self.late);
         std::thread::spawn(move || {
             std::thread::sleep(HELD);
-            let_go(&folder, &text, &released);
+            let_go(&folder, &text, &late);
         });
     }
 
     fn release(&self) {
-        let_go(&self.folder, &self.text, &self.released);
+        let_go(&self.folder, &self.text, &self.late);
+    }
+
+    /// Lets the window go on until somebody reads the configuration. The read
+    /// goes on waiting.
+    fn wait_for_reader(&self, window: &mut Window) {
+        let end = Instant::now() + PATIENCE;
+        let config = self.folder.join(".git/config");
+        loop {
+            let mut late = self.late.lock().unwrap();
+            assert!(!late.released, "it was let go");
+            late.pipe = late.pipe.take().or_else(|| writer(&config));
+            if late.pipe.is_some() {
+                return;
+            }
+            drop(late);
+            assert!(Instant::now() < end, "nobody reads the folder");
+            // The window learns from a wake which program is in the tab.
+            window.wakes_within(Duration::from_millis(10));
+        }
     }
 }
 
 /// The disk answers: those who wait for the file get its text, and the file is
 /// a plain one from now on.
-fn let_go(folder: &Path, text: &str, released: &AtomicBool) {
-    if released.swap(true, Ordering::SeqCst) {
+fn let_go(folder: &Path, text: &str, late: &Mutex<Late>) {
+    let mut late = late.lock().unwrap();
+    if std::mem::replace(&mut late.released, true) {
         return;
     }
     let (config, pipe) = (folder.join(".git/config"), folder.join(".git/late"));
@@ -102,12 +138,8 @@ fn let_go(folder: &Path, text: &str, released: &AtomicBool) {
         return;
     }
     let _ = std::fs::rename(&fresh, &config);
-    let open = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&pipe);
     // Without a reader it does not open, and nobody waits.
-    if let Ok(mut pipe) = open {
+    if let Some(mut pipe) = late.pipe.take().or_else(|| writer(&pipe)) {
         let _ = pipe.write_all(text.as_bytes());
     }
 }
@@ -158,24 +190,6 @@ fn root_of(scratch: &Scratch) -> PathBuf {
     std::fs::canonicalize(&scratch.0).unwrap()
 }
 
-/// Waits until the reader of the window is at the file of `checkout`.
-fn wait_for_reader(checkout: &Checkout) {
-    let end = Instant::now() + PATIENCE;
-    let config = checkout.folder.join(".git/config");
-    loop {
-        // It opens only while someone reads, and nothing is written.
-        let open = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&config);
-        if open.is_ok() {
-            return;
-        }
-        assert!(Instant::now() < end, "nobody reads the folder");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn a_folder_that_answers_late_does_not_hold_the_window() {
     let scratch = Scratch::new("pr-late");
@@ -214,7 +228,7 @@ fn a_tab_that_was_left_does_not_put_its_line_into_another() {
     at_once("two tabs", || {
         window.press("inspector-toggle-btn");
         window.see("ready");
-        wait_for_reader(&late);
+        late.wait_for_reader(&mut window);
         window.press("session-1");
         window.wait("the other agent", |w| {
             w.has("terminal-grid-1") && w.grid_of(1).text().contains("ready")
@@ -256,7 +270,9 @@ fn a_window_that_closes_does_not_wait_for_the_folder() {
     let mut window = window(&root, &[&late]);
     window.see("ready");
     late.hold();
-    at_once("the Inspector", || window.press("inspector-toggle-btn"));
-    wait_for_reader(&late);
+    at_once("the Inspector", || {
+        window.press("inspector-toggle-btn");
+        late.wait_for_reader(&mut window);
+    });
     at_once("the end of the window", || drop(window));
 }

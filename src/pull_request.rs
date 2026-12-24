@@ -1125,6 +1125,15 @@ fn schedule(shared: Arc<Shared>, settings: Settings, on_ready: Arc<dyn Fn() + Se
     }
 }
 
+/// What [`Lookups::look`] found with one read of a folder.
+pub struct Look {
+    pub checkout: Option<Checkout>,
+    pub status: Status,
+    /// The clock time at which the cached answer was stored, when the cache
+    /// holds one. It expires after the time to live.
+    pub stored_at: Option<Duration>,
+}
+
 /// The lookups of all folders, with the cache, the request limit and the
 /// worker threads.
 pub struct Lookups {
@@ -1154,18 +1163,35 @@ impl Lookups {
     }
 
     /// Returns the result for `folder` if it is cached, or starts a background
-    /// request and returns [`Status::Pending`]. Never waits for a program.
+    /// request and returns [`Status::Pending`]. Never waits for a program. It
+    /// reads the checkout of the folder, and a disk can be late.
     pub fn request(&self, folder: &Path) -> Status {
-        let Some(checkout) = checkout_for(folder) else {
-            return Status::Ready(Lookup::None);
+        self.look(folder).status
+    }
+
+    /// As [`Self::request`], with what one read of the folder also gives.
+    pub fn look(&self, folder: &Path) -> Look {
+        let checkout = checkout_for(folder);
+        let (status, stored_at) = match &checkout {
+            Some(checkout) => self.look_up(checkout),
+            None => (Status::Ready(Lookup::None), None),
         };
+        Look {
+            checkout,
+            status,
+            stored_at,
+        }
+    }
+
+    fn look_up(&self, checkout: &Checkout) -> (Status, Option<Duration>) {
         let now = self.settings.clock.now();
         let mut state = lock(&self.shared);
-        if let Some(result) = known_answer(&state, &checkout, now, self.settings.ttl) {
-            return Status::Ready(result);
+        if let Some(result) = known_answer(&state, checkout, now, self.settings.ttl) {
+            let stored_at = state.cache.get(&key_of(checkout)).map(|(at, _)| *at);
+            return (Status::Ready(result), stored_at);
         }
-        if state.shutdown || state.inflight.contains(&key_of(&checkout)) {
-            return Status::Pending;
+        if state.shutdown || state.inflight.contains(&key_of(checkout)) {
+            return (Status::Pending, None);
         }
         if rate_allows(&state, now, self.settings.min_interval) {
             start(
@@ -1173,23 +1199,15 @@ impl Lookups {
                 &mut state,
                 &self.settings,
                 &self.on_ready,
-                checkout,
+                checkout.clone(),
                 now,
             );
         } else {
             // Only the last folder waits: a walk over many tabs starts one request.
-            state.waiting = Some(checkout);
+            state.waiting = Some(checkout.clone());
             self.shared.wake.notify_all();
         }
-        Status::Pending
-    }
-
-    /// The clock time at which the cached answer for `folder` was stored, when
-    /// the cache holds one. That answer expires `ttl` after this time.
-    pub fn fetched_at(&self, folder: &Path) -> Option<Duration> {
-        let checkout = checkout_for(folder)?;
-        let state = lock(&self.shared);
-        state.cache.get(&key_of(&checkout)).map(|(at, _)| *at)
+        (Status::Pending, None)
     }
 
     /// Waits until the started requests have finished, and the waiting request,

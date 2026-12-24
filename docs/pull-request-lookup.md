@@ -179,16 +179,20 @@ Now one thread reads for the window (`PullWorker` in `src/pull_line.rs`):
 - The answer that the lookup gave is kept for as long as the cache of the lookup
   keeps it. So a tab that is shown again within that time has its line in the
   first frame, without the disk. The folder is read again behind it, and the line
-  changes only when the answer is another one.
+  changes only when the answer is another one. An answer that was read
+  while the folder was on another branch than the window named is not shown again
+  in this way.
 - Until there is an answer the window shows what it shows while `gh` runs: the
   line of the same folder and branch if it has one, and else nothing.
 - A request that finished, and an answer that expired, go to the thread and not
   to the window. The window is woken when there is another line to show.
-- An answer that comes for a tab that is not shown any more is kept for that tab
-  and not shown.
+- An answer that comes for a tab that is not shown any more is not shown. The
+  cache of the lookup has it, so the line comes after one read of the folder when
+  the tab is shown again.
 - A window that closes ends the lookup as before, and running programs with it.
-  When the disk holds the read at that moment, the window does not wait. A `gh`
-  that runs then ends by itself, at the latest at its timeout.
+  When the disk holds the read at that moment, the window does not wait for it,
+  and the thread ends the lookup when the disk answers. If the whole app has quit
+  by then, a `gh` that ran is not stopped and ends by itself. It only reads.
 
 No text, color or place changes.
 

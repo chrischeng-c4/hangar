@@ -3411,34 +3411,32 @@ fn window(
         let counter = inspector::ChangesWorker::start(move |folder, changes| {
             counted.send((folder, changes));
         });
-        // The lookup wakes the window when an answer is in or has expired.
+        // The lookup reads the disk on a thread of its own, and wakes the window
+        // when there is another line.
         let (woke, wakes) = cx.channel::<()>();
-        let pulls = Rc::new(RefCell::new(pull_line::PullLines::start(
+        let pulls = Rc::new(pull_line::PullWorker::start(
             pull_line::settings(),
-            Arc::new(move || {
+            move || {
                 let _ = woke.send(());
-            }),
-        )));
-        let asked_key = RefCell::new(None::<(PathBuf, Option<String>)>);
+            },
+        ));
+        let asked_key = RefCell::new(None::<pull_line::Key>);
         let asking = Rc::clone(&pulls);
         effect(move || {
             let key = state.with(Rusterm::pull_key);
             if *asked_key.borrow() != key {
-                let line = key.as_ref().and_then(|(folder, branch)| {
-                    asking.borrow_mut().ask(folder, branch.as_deref())
-                });
                 asked_key.replace(key.clone());
+                let line = asking.want(key.clone());
                 set_state.update(move |h| pull_line::show_answer(h, key, line));
             }
         });
-        let answering = Rc::clone(&pulls);
         cx.receive(wakes, move |()| {
             redraws::arrived("pull request");
             let key = state.with(Rusterm::pull_key);
-            let line = key
-                .as_ref()
-                .and_then(|(folder, branch)| answering.borrow_mut().ask(folder, branch.as_deref()));
-            set_state.update(move |h| pull_line::show_answer(h, key, line));
+            let line = key.as_ref().and_then(|key| pulls.known(key));
+            if line.is_some() && state.with(|h| h.pull_line != line) {
+                set_state.update(move |h| pull_line::show_answer(h, key, line));
+            }
         });
         let asked_tick = std::cell::Cell::new(None);
         let asked_folder = RefCell::new(None::<PathBuf>);
