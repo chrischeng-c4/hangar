@@ -116,7 +116,8 @@ fn a_holder_that_is_no_job_is_not_called_background() {
 #[test]
 fn an_unknown_conversation_names_the_command_and_the_risk() {
     let home = Home::new();
-    home.unknown("x");
+    home.said("x");
+    unsure_beside(&home);
     let notice = notice_of(&home, DEFAULT, "x");
     assert_eq!(
         notice.title(),
@@ -130,8 +131,7 @@ fn an_unknown_conversation_names_the_command_and_the_risk() {
              ended, run: claude --resume x"
         )
     );
-    let broken = r#"{"type":"continued-in"}"#.to_owned();
-    home.write(".rusterm", "x", &[said("user"), broken]);
+    home.write(".rusterm", "x", &[said("user")]);
     assert_eq!(
         notice_of(&home, PROFILE, "x").command,
         Some(format!(
@@ -324,7 +324,8 @@ fn wait_typed(log: &Path, line: &str) {
 #[test]
 fn an_unknown_conversation_has_no_resume_button() {
     let home = Home::new();
-    home.unknown("x");
+    home.said("x");
+    unsure_beside(&home);
     let (window, ..) = window(&home, vec![tab(Some("x"), None)]);
     assert!(has(&window, "resume-notice"));
     assert!(is_on(&window, "resume-copy") && is_on(&window, "resume-check"));
@@ -830,12 +831,21 @@ fn old() -> String {
     format!(".{}", crate::names::OLD.cli)
 }
 
-fn resume_in(folder: &str, id: &str) -> Option<String> {
-    let folder = match folder {
-        "default" => "~/.claude".to_owned(),
-        name => format!("~/{name}/profiles/{PROFILE}/claude"),
-    };
+fn resume_in_profile(id: &str) -> Option<String> {
+    let folder = format!("~/.rusterm/profiles/{PROFILE}/claude");
     Some(format!("CLAUDE_CONFIG_DIR={folder} claude --resume {id}"))
+}
+
+/// The notice of a conversation that is unknown, and that nobody is told how
+/// to resume.
+fn says_no_command(notice: &Notice) {
+    assert!(notice.title().ends_with("was not resumed"));
+    assert_eq!(notice.command, None);
+    let app = crate::names::APP;
+    assert_eq!(
+        text(notice),
+        format!("{app} could not tell whether it still runs.")
+    );
 }
 
 #[test]
@@ -863,70 +873,67 @@ fn an_unknown_conversation_that_went_on_names_its_end() {
     assert_eq!(notice.command.as_deref(), Some("claude --resume z"));
 }
 
+/// `--resume` of an older id hides the newer part from the tab.
 #[test]
-fn the_saved_id_is_named_when_the_end_cannot_be_told() {
+fn no_command_when_the_end_cannot_be_told() {
     let home = Home::new();
-    // The next session is not there, and the record of the next one is broken.
+    // The next session is not there, its record is broken, or the own one is.
     home.moved("x", "lost");
     home.moved("a", "b");
     home.unknown("b");
-    for id in ["x", "a"] {
-        let notice = notice_of(&home, DEFAULT, id);
-        assert_eq!(notice.command, Some(format!("claude --resume {id}")));
+    for id in ["x", "a", "b"] {
+        says_no_command(&notice_of(&home, DEFAULT, id));
     }
     // Two folders say two different ends.
     home.write(&old(), "p", &[said("user"), moved("p", "q")]);
     home.write(".rusterm", "p", &[said("user"), moved("p", "r")]);
     home.write(&old(), "q", &[said("user")]);
     home.write(".rusterm", "r", &[said("user")]);
-    let notice = notice_of(&home, PROFILE, "p");
-    assert_eq!(notice.command, resume_in(".rusterm", "p"));
+    says_no_command(&notice_of(&home, PROFILE, "p"));
+    // An end that `claude` would take for an option, and not the id before it.
+    home.moved("m", "-n");
+    home.said("-n");
+    unsure_beside(&home);
+    says_no_command(&notice_of(&home, DEFAULT, "m"));
 }
 
 #[test]
-fn the_command_of_a_profile_names_the_folder_with_the_whole_transcript() {
+fn a_tab_whose_end_cannot_be_told_can_check_again() {
+    let home = Home::new();
+    home.moved("x", "y");
+    let (mut window, state, ..) = window(&home, vec![tab(Some("x"), None)]);
+    assert!(has(&window, "resume-notice"));
+    assert!(!has(&window, "resume-copy") && !has(&window, "resume-now"));
+    assert!(is_on(&window, "resume-check"));
+    // The tab keeps the id, and the next session is found later.
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+    home.said("y");
+    unsure_beside(&home);
+    press(&mut window, "resume-check");
+    assert!(words(&window).contains("run: claude --resume y"));
+    assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+}
+
+#[test]
+fn a_profile_gets_a_command_only_for_its_own_whole_transcript() {
     let home = Home::new();
     unsure_beside(&home);
     // The copy in the new folder was made before the conversation went on.
     home.write(".rusterm", "x", &[said("user")]);
     home.write(&old(), "x", &[said("user"), moved("x", "y")]);
     home.write(&old(), "y", &[said("user")]);
-    let command = |id| notice_of(&home, PROFILE, id).command;
-    assert_eq!(command("x"), resume_in(&old(), "y"));
+    let notice = |id| notice_of(&home, PROFILE, id);
+    says_no_command(&notice("x"));
     // A shorter copy of the end is not enough.
     let both = [said("user"), said("assistant")];
     home.write(&old(), "y", &both);
     home.write(".rusterm", "y", &both[..1]);
-    assert_eq!(command("x"), resume_in(&old(), "y"));
-    // The folder of the profile comes first when it has as much.
+    says_no_command(&notice("x"));
     home.write(".rusterm", "y", &both);
-    home.write("default", "y", &both);
-    assert_eq!(command("x"), resume_in(".rusterm", "y"));
-    // And the default folder last.
-    home.write(&old(), "old", &both);
-    home.write("default", "old", &both);
-    assert_eq!(command("old"), resume_in(&old(), "old"));
+    assert_eq!(notice("x").command, resume_in_profile("y"));
     home.said("only-default");
-    assert_eq!(
-        command("only-default"),
-        resume_in("default", "only-default")
-    );
-}
-
-#[test]
-fn no_command_when_no_folder_has_the_transcript() {
-    let home = Home::new();
-    let dir = home.config("default").join("sessions");
-    home.running(9001, &["claude"], Some("/p"));
-    fs::write(dir.join("9001.json"), "half").unwrap();
-    let notice = notice_of(&home, PROFILE, "never-said");
-    assert!(notice.title().ends_with("was not resumed"));
-    assert_eq!(notice.command, None);
-    let app = crate::names::APP;
-    assert_eq!(
-        text(&notice),
-        format!("{app} could not tell whether it still runs.")
-    );
+    says_no_command(&notice("only-default"));
+    says_no_command(&notice("never-said"));
     // Without a profile there is one folder only, and Claude says what it thinks.
     let notice = notice_of(&home, DEFAULT, "never-said");
     assert_eq!(
@@ -935,9 +942,85 @@ fn no_command_when_no_folder_has_the_transcript() {
     );
 }
 
+/// In a tab of a profile `claude` is the launcher of Rusterm, which sets the
+/// folder itself. Runs in a process of its own, with its own home folder.
+#[test]
+fn the_command_of_a_profile_names_the_folder_that_its_launcher_sets() {
+    use std::process::Command;
+    const CHILD: &str = "RUSTERM_LAUNCHER_FOLDER_CHILD";
+    const NAME: &str = "the_command_of_a_profile_names_the_folder_that_its_launcher_sets";
+    if std::env::var_os(CHILD).is_none() {
+        let base = Home::new();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env_clear().env("HOME", &base.root).env(CHILD, "yes");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", profile);
+        }
+        let name = format!("resume_notice::tests::{NAME}");
+        let out = child.args(["--exact", &name]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let home = Home {
+        root: PathBuf::from(std::env::var_os("HOME").unwrap()),
+        processes: Default::default(),
+    };
+    unsure_beside(&home);
+    home.write(".rusterm", "x", &[said("user"), moved("x", "y")]);
+    home.write(".rusterm", "y", &[said("user")]);
+    // An older part of it is in the old folder.
+    home.write(&old(), "x", &[said("user")]);
+    let command = notice_of(&home, PROFILE, "x").command.unwrap();
+    let (folder, line) = command.split_once(' ').unwrap();
+    assert_eq!(line, "claude --resume y");
+    let folder = folder.strip_prefix("CLAUDE_CONFIG_DIR=~/").unwrap();
+    let mut profile = binding(PROFILE);
+    profile.auth_source = AuthSource::OAuth;
+    // Whatever folder the line gives, the launcher takes its own.
+    let mut claude = Command::new("claude");
+    claude.env("CLAUDE_CONFIG_DIR", home.config(&old()));
+    profile.configure(&mut claude).unwrap();
+    let set = claude
+        .get_envs()
+        .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR");
+    let set = Path::new(set.unwrap().1.unwrap()).to_owned();
+    assert_eq!(home.root.join(folder), set);
+    // It has what the command names.
+    assert!(set.join("projects/-p/y.jsonl").is_file());
+}
+
+#[test]
+fn no_command_when_a_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    unsure_beside(&home);
+    let both = [said("user")];
+    home.write(".rusterm", "x", &both);
+    home.write(&old(), "x", &both);
+    home.said("d");
+    assert_eq!(
+        notice_of(&home, PROFILE, "x").command,
+        resume_in_profile("x")
+    );
+    for (folder, profile, id) in [
+        (".rusterm".to_owned(), PROFILE, "x"),
+        // The older folder may have more of it.
+        (old(), PROFILE, "x"),
+        ("default".to_owned(), DEFAULT, "d"),
+    ] {
+        let locked = home.config(&folder).join("projects");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let notice = notice_of(&home, profile, id);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        says_no_command(&notice);
+    }
+}
+
 /// The conversation is free, but the profile cannot get its transcript.
 #[test]
-fn a_copy_that_fails_names_the_end_where_it_is() {
+fn a_copy_that_fails_gives_no_command() {
     use crate::resume_once::{look, Found, Look, Pending};
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
@@ -971,7 +1054,7 @@ fn a_copy_that_fails_names_the_end_where_it_is() {
     assert_eq!(saved, "x");
     for state in [pressed, started] {
         let notice = Notice::new("x", state, &binding(PROFILE), Some(&home.root));
-        assert_eq!(notice.command, resume_in(&old(), "y"));
+        says_no_command(&notice);
     }
 }
 
