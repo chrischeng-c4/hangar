@@ -15,10 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use surface_platform::HostConfig;
 
 use crate::names::CLI;
-use crate::slow_looks::{self, Looks, Seen, Waits};
 
 /// What takes longer than this is late.
 pub(crate) const LIMIT: Duration = Duration::from_millis(100);
@@ -48,10 +46,7 @@ struct Line {
     tab: Option<u64>,
     /// How long the thread of a turn really ran.
     cpu: Option<Duration>,
-    /// Whether it waited when it did not run.
-    seen: Option<Seen>,
     times: Vec<(&'static str, Duration)>,
-    counts: Vec<(&'static str, u32)>,
     /// The named parts of a turn.
     parts: Vec<(&'static str, Duration)>,
     lost: u64,
@@ -204,9 +199,7 @@ impl Line {
             at: SystemTime::now(),
             tab: None,
             cpu: None,
-            seen: None,
             times: Vec::new(),
-            counts: Vec::new(),
             parts: Vec::new(),
             lost: 0,
         }
@@ -220,20 +213,9 @@ impl Line {
         };
         put("at", time_text(self.at).into());
         put("stage", self.stage.into());
-        put(
-            "ms",
-            ms(self.ended.saturating_duration_since(self.began)).into(),
-        );
+        put("ms", ms(self.ended - self.began).into());
         if let Some(cpu) = self.cpu {
             put("cpu", ms(cpu).into());
-            if let Some(seen) = self.seen {
-                let all = self.ended.saturating_duration_since(self.began);
-                let stood = all.saturating_sub(cpu);
-                let waited = seen.waited.min(stood);
-                put("waited", ms(waited).into());
-                put("ready", ms(stood - waited).into());
-                put("looks", seen.looks.into());
-            }
         }
         put("load", load().into());
         if let Some(tab) = self.tab {
@@ -246,9 +228,6 @@ impl Line {
         }
         for &(name, time) in &self.times {
             put(name, ms(time).into());
-        }
-        for &(name, count) in &self.counts {
-            put(name, count.into());
         }
         if self.lost > 0 {
             put("lost", self.lost.into());
@@ -409,8 +388,6 @@ fn thread_ran() -> Duration {
 /// The turn of a thread that goes on now.
 struct Turn {
     record: Record,
-    /// `None` when the thread that looks did not start.
-    looks: Option<Looks>,
     /// When it began, and how long the thread had run until then.
     began: Option<(Instant, Duration)>,
     /// Nobody could see the window at the end of the turn before.
@@ -434,11 +411,7 @@ fn in_turn<T>(act: impl FnOnce(&mut Turn) -> T) -> Option<T> {
 
 fn turn_begins() {
     in_turn(|turn| {
-        let now = Instant::now();
-        turn.began = Some((now, thread_ran()));
-        if let Some(looks) = &turn.looks {
-            looks.turn_begins(now);
-        }
+        turn.began = Some((Instant::now(), thread_ran()));
         turn.number += 1;
         turn.open.clear();
         turn.done.clear();
@@ -448,7 +421,6 @@ fn turn_begins() {
 
 fn turn_ends() {
     in_turn(|turn| {
-        let seen = turn.looks.as_ref().and_then(Looks::turn_ends);
         let shared = &turn.record.0;
         shared.turns.open.store(false, Ordering::SeqCst);
         let hidden = (shared.hidden)();
@@ -466,7 +438,6 @@ fn turn_ends() {
         }
         let mut line = Line::new("turn", began, now);
         line.cpu = Some(thread_ran().saturating_sub(had_run));
-        line.seen = seen;
         let named: Duration = turn.done.iter().map(|(_, time)| *time).sum();
         turn.done.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         let parts = turn.done.iter().take(MOST_PARTS);
@@ -479,92 +450,10 @@ fn turn_ends() {
     });
 }
 
-/// Has the frames of a window written down that Surface finds late. The record
-/// is that of the window's thread at that time.
-pub fn with_late_frames<M>(config: HostConfig<M>) -> HostConfig<M> {
-    config.with_late_frames(LIMIT, |late| {
-        frame(Frame {
-            wanted: late.wanted,
-            presented: late.presented,
-            gpu: late.gpu,
-            drawable: late.drawable,
-            drawable_call: late.drawable_call,
-            configure: late.configure,
-            draw: late.draw,
-            skipped: late.skipped,
-            configured: late.configured,
-        });
-    })
-}
-
-/// What Surface says of a late frame (`LateFrame`, which only Surface can make).
-/// What each value is: `docs/slow-record.md`.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct Frame {
-    pub wanted: Instant,
-    /// `None` when it is not handed over yet.
-    pub presented: Option<Instant>,
-    pub gpu: Duration,
-    pub drawable: Duration,
-    /// The part of `drawable` inside the call.
-    pub drawable_call: Duration,
-    pub configure: Duration,
-    pub draw: Duration,
-    pub skipped: u32,
-    pub configured: u32,
-}
-
-impl Frame {
-    /// One that is not there yet and waited for nothing.
-    pub fn at(wanted: Instant) -> Self {
-        Self {
-            wanted,
-            presented: None,
-            gpu: Duration::ZERO,
-            drawable: Duration::ZERO,
-            drawable_call: Duration::ZERO,
-            configure: Duration::ZERO,
-            draw: Duration::ZERO,
-            skipped: 0,
-            configured: 0,
-        }
-    }
-}
-
-/// A frame was handed over late, or is not yet. Only hands the values over.
-#[doc(hidden)]
-pub fn frame(late: Frame) {
-    let Some(record) = in_turn(|turn| turn.record.clone()) else {
-        return;
-    };
-    let stage = late.presented.map_or("frame waits", |_| "frame");
-    let ended = late.presented.unwrap_or_else(Instant::now);
-    let mut line = Line::new(stage, late.wanted, ended);
-    let all = ended.saturating_duration_since(late.wanted);
-    let known = late.gpu + late.drawable + late.configure + late.draw;
-    line.times = vec![
-        ("gpu", late.gpu),
-        ("drawable", late.drawable),
-        ("drawable_call", late.drawable_call),
-        ("configure", late.configure),
-        ("draw", late.draw),
-        ("rest", all.saturating_sub(known)),
-    ];
-    line.counts = vec![("skipped", late.skipped), ("configured", late.configured)];
-    record.send(line);
-}
-
 /// Measures the turns of this thread from now on.
 pub(crate) fn watch(record: &Record) {
-    watch_with(record, slow_looks::waits);
-}
-
-/// `waits` says whether this thread waits. Another thread asks it.
-pub(crate) fn watch_with(record: &Record, waits: Waits) {
     let turn = Turn {
         record: record.clone(),
-        looks: Looks::start(waits),
         began: None,
         was_hidden: false,
         number: 0,
@@ -778,19 +667,6 @@ impl Times {
         }
     }
 
-    /// The next screen comes from something else than output, such as a scroll.
-    /// A key that has shown nothing yet cannot be told from it.
-    pub(crate) fn moved(&self) {
-        if self.record.is_some() {
-            Self::forget_unseen(&mut self.state());
-        }
-    }
-
-    fn forget_unseen(state: &mut State) {
-        let unseen = |key: &mut Key| key.printed.is_none() && key.screen.is_none();
-        state.key.take_if(unseen);
-    }
-
     /// A change goes into the queue. `types` when it writes for the user.
     pub(crate) fn put(&self, types: bool) {
         if self.record.is_none() {
@@ -823,8 +699,9 @@ impl Times {
             key.sent.get_or_insert(now);
         }
         if key.answered.is_some() {
-            if look {
-                Self::forget_unseen(&mut state);
+            // The next screen comes from this change and not from the key.
+            if look && key.printed.is_none() && key.screen.is_none() {
+                state.key = None;
             }
             return;
         }

@@ -308,8 +308,8 @@ fn no_text_gets_into_the_file() {
     window.turn();
     let text = window.text();
     let names = [
-        "at", "stage", "ms", "cpu", "waited", "ready", "looks", "load", "tab", "parts", "rest",
-        "lost", "before", "queue", "rustermd", "program", "reader", "window",
+        "at", "stage", "ms", "cpu", "load", "tab", "parts", "rest", "lost", "before", "queue",
+        "rustermd", "program", "reader", "window",
     ];
     assert!(!text.to_lowercase().contains("secret"), "{text}");
     for line in text.lines() {

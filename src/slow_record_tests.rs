@@ -7,11 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::slow_record::{
-    control_part, frame, part, pressed, turn, watch, watch_with, Frame, Record, Times, LIMIT,
-    MOST_BYTES,
+    control_part, part, pressed, turn, watch, Record, Times, LIMIT, MOST_BYTES,
 };
 
 const LATE: Duration = Duration::from_millis(150);
@@ -124,63 +123,6 @@ fn a_late_turn_has_the_time_that_its_thread_really_ran() {
     });
     assert!(ms(&busy["cpu"]) >= LATE.as_millis(), "{busy}");
     assert!(ms(&busy["cpu"]) <= ms(&busy["ms"]), "{busy}");
-}
-
-/// Runs for so long, and does not wait.
-fn busy(time: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < time {
-        std::hint::spin_loop();
-    }
-}
-
-/// `ready`, `waited` and `cpu` are the whole turn, but for the rounding.
-fn is_whole(line: &Value) -> bool {
-    let sum = ms(&line["cpu"]) + ms(&line["waited"]) + ms(&line["ready"]);
-    sum <= ms(&line["ms"]) + 1 && sum + 3 >= ms(&line["ms"])
-}
-
-#[test]
-fn a_late_turn_says_whether_its_thread_waited() {
-    let folder = Folder::new("waited");
-    watch(&record(&folder));
-    turn(|| sleep(LATE * 2));
-    let waits = first(&folder.file());
-    assert!(ms(&waits["looks"]) >= 1, "{waits}");
-    assert!(ms(&waits["waited"]) * 2 > ms(&waits["ms"]), "{waits}");
-    assert!(is_whole(&waits), "{waits}");
-    // What was seen in the turn before does not count for the next one.
-    turn(|| busy(LATE * 2));
-    let runs = until("the second line", || {
-        read(&folder.file()).into_iter().nth(1)
-    });
-    assert!(ms(&runs["looks"]) >= 1, "{runs}");
-    assert!(ms(&runs["waited"]) * 4 < ms(&runs["ms"]), "{runs}");
-    assert!(is_whole(&runs), "{runs}");
-}
-
-/// macOS says the same of a thread that runs and of one that could.
-#[test]
-fn a_thread_that_neither_ran_nor_waited_was_ready() {
-    let folder = Folder::new("ready");
-    watch_with(&record(&folder), |_| Some(false));
-    turn(|| sleep(LATE * 2));
-    let line = first(&folder.file());
-    assert_eq!(ms(&line["waited"]), 0, "{line}");
-    assert!(ms(&line["ready"]) * 2 > ms(&line["ms"]), "{line}");
-    assert!(is_whole(&line), "{line}");
-}
-
-#[test]
-fn a_turn_that_nobody_looked_at_does_not_say_why_it_stood() {
-    let folder = Folder::new("unknown");
-    watch_with(&record(&folder), |_| None);
-    turn(|| sleep(LATE));
-    let line = first(&folder.file());
-    for name in ["waited", "ready", "looks"] {
-        assert!(line.get(name).is_none(), "{line}");
-    }
-    assert!(line.get("cpu").is_some(), "{line}");
 }
 
 #[test]
@@ -386,79 +328,6 @@ fn output_that_changes_nothing_is_not_the_picture_of_a_key() {
 }
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
-
-/// The first one is still not shown, then it is, and the last one had another
-/// reason.
-#[test]
-fn a_late_frame_says_what_it_waited_for() {
-    let folder = Folder::new("frame");
-    watch(&record(&folder));
-    let ms = Duration::from_millis;
-    let wanted = Instant::now().checked_sub(ms(1500)).unwrap();
-    let waits = Frame {
-        gpu: ms(10),
-        drawable: ms(900),
-        drawable_call: ms(300),
-        skipped: 3,
-        ..Frame::at(wanted)
-    };
-    frame(waits);
-    frame(Frame {
-        presented: Some(wanted + ms(1400)),
-        drawable: ms(1250),
-        drawable_call: ms(650),
-        configure: ms(20),
-        draw: ms(30),
-        skipped: 4,
-        configured: 2,
-        ..waits
-    });
-    // The waits can overlap.
-    frame(Frame {
-        presented: Some(wanted + ms(200)),
-        gpu: ms(150),
-        drawable: ms(120),
-        ..Frame::at(wanted)
-    });
-    let lines = until("three lines", || {
-        Some(read(&folder.file())).filter(|lines| lines.len() == 3)
-    });
-    // All that a line has, but for these.
-    let of = |line: &Value| {
-        let mut line = line.as_object().unwrap().clone();
-        for other in ["at", "load"] {
-            line.remove(other).expect("in each line");
-        }
-        Value::Object(line)
-    };
-    let all = self::ms(&lines[0]["ms"]);
-    assert!(all >= 1500, "{lines:?}");
-    // The part of `drawable` is not taken away twice.
-    let rest = self::ms(&lines[0]["rest"]);
-    assert!((all - 911..=all - 910).contains(&rest), "{lines:?}");
-    let first = json!({
-        "stage": "frame waits", "ms": lines[0]["ms"], "gpu": 10, "drawable": 900,
-        "drawable_call": 300, "configure": 0, "draw": 0, "rest": lines[0]["rest"],
-        "skipped": 3, "configured": 0,
-    });
-    assert_eq!(of(&lines[0]), first);
-    let second = json!({
-        "stage": "frame", "ms": 1400, "gpu": 10, "drawable": 1250, "drawable_call": 650,
-        "configure": 20, "draw": 30, "rest": 90, "skipped": 4, "configured": 2,
-    });
-    assert_eq!(of(&lines[1]), second);
-    let third = json!({
-        "stage": "frame", "ms": 200, "gpu": 150, "drawable": 120, "drawable_call": 0,
-        "configure": 0, "draw": 0, "rest": 0, "skipped": 0, "configured": 0,
-    });
-    assert_eq!(of(&lines[2]), third);
-}
-
-/// Such as `--sample`, or while the window is made.
-#[test]
-fn a_late_frame_without_a_record_is_nothing() {
-    frame(Frame::at(Instant::now()));
-}
 
 #[test]
 fn a_hidden_window_writes_nothing() {
