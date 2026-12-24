@@ -30,6 +30,8 @@ struct Made {
 #[derive(Default)]
 struct Table {
     made: HashMap<u32, Made>,
+    /// The process ends when its start was asked once.
+    ends: bool,
     tables: AtomicUsize,
     asked: Mutex<Vec<u32>>,
 }
@@ -46,11 +48,18 @@ impl Processes for Table {
             .map_or_else(Vec::new, |p| p.args.clone())
     }
     fn cwd(&self, pid: u32) -> Option<PathBuf> {
-        self.made.get(&pid)?.cwd.clone()
+        self.made.get(&pid)?.cwd.clone().filter(|_| !self.ended())
     }
     fn start(&self, pid: u32) -> Option<i64> {
+        let ended = self.ended();
         self.asked.lock().unwrap().push(pid);
-        self.made.get(&pid)?.start
+        self.made.get(&pid)?.start.filter(|_| !ended)
+    }
+}
+
+impl Table {
+    fn ended(&self) -> bool {
+        self.ends && !self.asked.lock().unwrap().is_empty()
     }
 }
 
@@ -126,7 +135,9 @@ fn a_terminal_attached_with_the_id_of_a_killed_claude_is_not_hidden() {
     let runs = made(&["claude"], Some("/p"), Some(THEN));
     let (mut guard, _) = guard_of(&home, [(PID, now), (OTHER_PID, runs)]);
     assert_eq!(guard.ask("x"), Answer::Held);
-    assert_eq!(guard.job.unwrap().0, "j1");
+    assert_eq!(guard.job.as_ref().unwrap().0, "j1");
+    // The terminal shows that job, so it leaves no doubt about another one.
+    assert!(is_free(&guard.ask("y")));
 }
 
 #[test]
@@ -189,6 +200,19 @@ fn a_process_that_answers_nothing_has_ended() {
     assert_eq!(guard.ask("y"), Answer::Held, "until the next look");
 }
 
+#[test]
+fn another_process_that_ends_during_the_look_leaves_no_doubt() {
+    let home = left("");
+    let table = Arc::new(Table {
+        made: HashMap::from([(PID, made(&[], Some("/p"), Some(LATER)))]),
+        ends: true,
+        ..Table::default()
+    });
+    let mut guard = Guard::new(vec![home.config("default")], table);
+    assert!(is_free(&guard.ask("x")));
+    assert!(is_free(&guard.ask("y")));
+}
+
 /// As before.
 #[test]
 fn a_claude_with_its_own_file_holds_its_conversation_and_no_other() {
@@ -226,9 +250,11 @@ fn a_file_is_judged_in_each_folder_of_its_own() {
         made: HashMap::from([(PID, made(&["claude"], Some("/p"), Some(LATER)))]),
         ..Table::default()
     });
-    let mut guard = Guard::new(vec![home.config("default"), old], table);
+    let mut guard = Guard::new(vec![home.config("default"), old], table.clone());
     assert_eq!(guard.ask("x"), Answer::Held);
     assert!(is_free(&guard.ask("y")));
+    // One answer for both folders.
+    assert_eq!(*table.asked.lock().unwrap(), [PID]);
 }
 
 #[test]
