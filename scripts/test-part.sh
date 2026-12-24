@@ -41,6 +41,14 @@ if [[ -n "$list" ]]; then
     exit 0
 fi
 
-cargo test --workspace --locked "${targets[@]}"
-# Cargo does not run doc tests together with chosen targets.
-[[ "$part" != 1 ]] || cargo test --workspace --locked --doc
+# A failure does not stop what is behind it, so one run shows every failure
+# (#290). The part still fails, with the status of the first step that failed.
+status=0
+cargo test --workspace --locked --no-fail-fast "${targets[@]}" || status=$?
+if [[ "$part" == 1 ]]; then
+    # Cargo does not run doc tests together with chosen targets.
+    doc_status=0
+    cargo test --workspace --locked --no-fail-fast --doc || doc_status=$?
+    [[ "$status" != 0 ]] || status=$doc_status
+fi
+exit "$status"
