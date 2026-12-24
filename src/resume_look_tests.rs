@@ -682,6 +682,22 @@ fn a_conversation_that_the_close_finds_is_looked_for_too() {
     assert_eq!(entry, both(Some("y"), Some("own")));
 }
 
+/// "Resume" in another tab: the conversation that a tab is about to have counts
+/// as open, and the one that it is about to leave does not.
+#[test]
+fn a_press_in_another_tab_knows_the_conversation_that_was_seen() {
+    let home = Home::new();
+    chains(&home);
+    let mut shown = rusterm(vec![with_shell(Some("own"), Some("x")), tab(None, None)]);
+    let other = shown.workspaces[0].sessions[1].tab_id.clone();
+    let disk = Disk::under(&mut shown);
+    happens(&mut shown, &Claude("y", None));
+    let open = |shown: &Rusterm| Vec::from_iter(shown.click(&other, "y").unwrap().open);
+    assert_eq!(open(&shown), ["y"]);
+    disk.catch_up(&mut shown);
+    assert_eq!(open(&shown), ["y"]);
+}
+
 /// Its shell has ended, and the new one starts before the disk has answered:
 /// what was seen in the old one says nothing about the new one.
 #[test]

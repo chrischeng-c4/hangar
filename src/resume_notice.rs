@@ -423,7 +423,7 @@ impl Rusterm {
             .flat_map(|desk| &desk.workspaces)
             .flat_map(|workspace| &workspace.sessions)
             .filter(|tab| tab.tab_id != tab_id)
-            .filter_map(|tab| tab.claude_session_id.clone())
+            .filter_map(crate::resume_look::own_by_now)
             .collect();
         Some(Click {
             tab_id: tab_id.to_owned(),
