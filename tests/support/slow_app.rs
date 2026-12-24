@@ -60,6 +60,23 @@ impl App {
         file: Option<PathBuf>,
         before: impl FnOnce(&DaemonClient),
     ) -> Self {
+        let launch = || {
+            Ok(Launch {
+                options: sh(ECHO),
+                fallback: false,
+            })
+        };
+        Self::launching(tag, clipboard, file, launch, before)
+    }
+
+    /// The shell of each tab is what `launch` says.
+    pub fn launching(
+        tag: &str,
+        clipboard: Clipboard,
+        file: Option<PathBuf>,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+        before: impl FnOnce(&DaemonClient),
+    ) -> Self {
         let daemon = SlowDaemon::start(tag);
         before(&DaemonClient::connect(&daemon.direct).expect("connect"));
         let control = daemon.socket.with_extension("ctl");
@@ -67,12 +84,7 @@ impl App {
         let mut harness = Harness::open(1000., 600., move |wake| {
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
-                || {
-                    Ok(Launch {
-                        options: sh(ECHO),
-                        fallback: false,
-                    })
-                },
+                launch,
                 clipboard,
                 file,
                 Arc::new(rusterm::notify::NoopNotifier),
