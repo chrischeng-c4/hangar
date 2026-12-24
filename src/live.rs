@@ -1470,8 +1470,7 @@ impl Live {
         Some(action(move || {
             let _part = part("key");
             if live.transport.is_current() {
-                live.is_a_key();
-                live.send(&bytes);
+                live.send_key(&bytes);
                 return;
             }
             // The modes of the program are not known here.
@@ -1487,10 +1486,16 @@ impl Live {
         }))
     }
 
-    /// What is sent next is measured on its way.
-    fn is_a_key(&self) {
-        if let Some(times) = self.transport.times() {
+    /// [`Self::send`] of a key, which is measured on its way.
+    fn send_key(&self, bytes: &[u8]) {
+        let times = self.transport.times();
+        if let Some(times) = times {
             times.key();
+        }
+        if !self.send(bytes) {
+            if let Some(times) = times {
+                times.refused();
+            }
         }
     }
 
@@ -1498,8 +1503,7 @@ impl Live {
     pub fn text(&self, text: &str) {
         if !text.is_empty() {
             let _part = part("key");
-            self.is_a_key();
-            self.send(&input::paste(text, false));
+            self.send_key(&input::paste(text, false));
         }
     }
 

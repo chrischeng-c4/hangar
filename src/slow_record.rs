@@ -4,13 +4,13 @@
 //! Nothing here takes a text that is made at run time, apart from the name of
 //! a control method, which is looked up in a fixed list.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,8 +28,13 @@ const MOST_WAITING: usize = 64;
 const MOST_PARTS: usize = 4;
 /// A key after which the program prints nothing for so long has no picture.
 const NO_PICTURE: Duration = Duration::from_secs(2);
-/// The answer to a key can be known a little later than what it did.
-const ANSWER_IS_LATE: Duration = Duration::from_millis(50);
+/// A key press that is older is not the one that came now.
+const MOST_BEFORE: Duration = Duration::from_secs(10);
+/// How often the writer asks for the lock while the window has turns.
+const LOOKS: Duration = Duration::from_secs(1);
+/// What began so soon after the screen was found locked is not written. A look
+/// can come later than [`LOOKS`].
+const AFTER_LOCK: Duration = Duration::from_secs(2);
 
 /// A late moment. Its names are from the code.
 struct Line {
@@ -47,8 +52,27 @@ struct Line {
     lost: u64,
 }
 
+/// What the writer hears.
+enum News {
+    Line(Box<Line>),
+    /// The window has turns again.
+    Turns,
+}
+
+/// Whether the thread of the window has turns, for the writer.
+#[derive(Default)]
+struct Turns {
+    /// One goes on.
+    open: AtomicBool,
+    /// One began since the writer looked last.
+    began: AtomicBool,
+    /// The writer waits for news only.
+    asleep: AtomicBool,
+}
+
 struct Shared {
-    lines: SyncSender<Line>,
+    news: SyncSender<News>,
+    turns: Arc<Turns>,
     /// Lines that found no place since the last one that did.
     lost: AtomicU64,
     /// How often a turn ended while nobody could see the window.
@@ -61,12 +85,20 @@ struct Shared {
 /// Has the records that this thread starts from now on ask `locked` whether
 /// the screen is locked, and not macOS. A test must not depend on the screen.
 #[doc(hidden)]
-pub fn ask_for_the_lock(_locked: fn() -> bool) {}
+pub fn ask_for_the_lock(locked: fn() -> bool) {
+    LOCKED.set(locked);
+}
+
+thread_local! {
+    static LOCKED: Cell<fn() -> bool> = const { Cell::new(macos::is_locked) };
+}
 
 /// When the key was pressed that came at `came`, by the word of macOS.
-#[allow(dead_code)]
 pub(crate) fn pressed(came: Instant, since: Duration) -> Instant {
-    came.checked_sub(since).unwrap_or(came)
+    let since = Some(since).filter(|since| *since <= MOST_BEFORE);
+    since
+        .and_then(|since| came.checked_sub(since))
+        .unwrap_or(came)
 }
 
 /// The way to the file, for all threads.
@@ -76,18 +108,23 @@ pub(crate) struct Record(Arc<Shared>);
 impl Record {
     /// Nothing is written, and no file made, before something is late.
     pub(crate) fn start(file: PathBuf) -> Option<Self> {
-        Self::with(file, macos::is_hidden, macos::is_locked)
+        Self::with(file, macos::is_hidden, LOCKED.get())
     }
 
     /// `hidden` says whether the window cannot be seen now, and `locked`, which
     /// may take its time, the same of the whole screen.
     pub(crate) fn with(file: PathBuf, hidden: fn() -> bool, locked: fn() -> bool) -> Option<Self> {
-        let (lines, waiting) = sync_channel(MOST_WAITING);
+        let (news, waiting) = sync_channel(MOST_WAITING);
+        let turns = Arc::new(Turns {
+            asleep: AtomicBool::new(true),
+            ..Turns::default()
+        });
         #[cfg(test)]
         let open = Arc::<AtomicU64>::default();
         let writer = Writer {
             file,
             locked,
+            turns: Arc::clone(&turns),
             unseen: None,
             lost: 0,
             said: false,
@@ -102,7 +139,8 @@ impl Record {
             return None;
         }
         Some(Self(Arc::new(Shared {
-            lines,
+            news,
+            turns,
             lost: AtomicU64::new(0),
             hides: AtomicU64::new(0),
             hidden,
@@ -121,10 +159,20 @@ impl Record {
         let lost = line.lost;
         #[cfg(test)]
         self.0.open.fetch_add(1, Ordering::AcqRel);
-        if self.0.lines.try_send(line).is_err() {
+        if self.0.news.try_send(News::Line(Box::new(line))).is_err() {
             self.0.lost.fetch_add(lost + 1, Ordering::AcqRel);
             #[cfg(test)]
             self.0.open.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Never waits. A writer that has no place for it is not asleep.
+    fn turn_begins(&self) {
+        let turns = &self.0.turns;
+        turns.open.store(true, Ordering::SeqCst);
+        turns.began.store(true, Ordering::SeqCst);
+        if turns.asleep.swap(false, Ordering::SeqCst) {
+            let _ = self.0.news.try_send(News::Turns);
         }
     }
 
@@ -230,6 +278,7 @@ fn load() -> f64 {
 struct Writer {
     file: PathBuf,
     locked: fn() -> bool,
+    turns: Arc<Turns>,
     /// The last moment in which the screen was found locked.
     unseen: Option<Instant>,
     /// Lines that the disk did not take.
@@ -242,19 +291,53 @@ struct Writer {
 
 impl Writer {
     /// Ends with the last [`Record`].
-    fn run(mut self, waiting: &Receiver<Line>) {
-        for line in waiting {
-            self.take(line);
-            #[cfg(test)]
-            self.open.fetch_sub(1, Ordering::AcqRel);
+    fn run(mut self, waiting: &Receiver<News>) {
+        loop {
+            let news = if self.turns.asleep.load(Ordering::SeqCst) {
+                waiting.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                waiting.recv_timeout(LOOKS)
+            };
+            match news {
+                Ok(News::Line(line)) => {
+                    self.look();
+                    self.take(*line);
+                    #[cfg(test)]
+                    self.open.fetch_sub(1, Ordering::AcqRel);
+                }
+                Ok(News::Turns) => self.look(),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.look();
+                    self.sleeps_without_turns();
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn look(&mut self) {
+        if (self.locked)() {
+            self.unseen = Some(Instant::now());
+        }
+    }
+
+    fn sleeps_without_turns(&self) {
+        let turns = &self.turns;
+        let any = || turns.began.swap(false, Ordering::SeqCst) || turns.open.load(Ordering::SeqCst);
+        if !any() {
+            turns.asleep.store(true, Ordering::SeqCst);
+            // One that began in between may not have seen that.
+            if any() {
+                turns.asleep.store(false, Ordering::SeqCst);
+            }
         }
     }
 
     fn take(&mut self, mut line: Line) {
-        if (self.locked)() {
-            self.unseen = Some(Instant::now());
-        }
-        if self.unseen.is_some_and(|unseen| line.began <= unseen) {
+        if self
+            .unseen
+            .is_some_and(|unseen| line.began <= unseen + AFTER_LOCK)
+        {
             // Those before it are lost all the same.
             self.lost += line.lost;
             return;
@@ -332,12 +415,14 @@ fn turn_begins() {
         turn.number += 1;
         turn.open.clear();
         turn.done.clear();
+        turn.record.turn_begins();
     });
 }
 
 fn turn_ends() {
     in_turn(|turn| {
         let shared = &turn.record.0;
+        shared.turns.open.store(false, Ordering::SeqCst);
         let hidden = (shared.hidden)();
         if hidden {
             shared.hides.fetch_add(1, Ordering::AcqRel);
@@ -489,10 +574,21 @@ struct Key {
     sent: Option<Instant>,
     /// `rustermd` has said that it is written.
     answered: Option<Instant>,
-    /// The program has printed since then.
+    /// The program has printed since everything before the key was done.
     printed: Option<Instant>,
-    /// The newest other screen: asked, read, and its number.
+    /// The first other screen: asked, read, and its number.
     screen: Option<(Instant, Instant, u64)>,
+}
+
+impl Key {
+    /// The program has printed nothing for too long after the key.
+    fn is_silent(&self, now: Instant) -> bool {
+        let waits = self.printed.is_none() && self.screen.is_none();
+        waits
+            && self
+                .answered
+                .is_some_and(|at| now.saturating_duration_since(at) > NO_PICTURE)
+    }
 }
 
 /// A change to the tab.
@@ -546,18 +642,13 @@ impl Times {
         let now = Instant::now();
         let mut state = self.state();
         // One at a time, but a key that has no picture is not waited for.
-        let waits = state.key.as_ref().is_some_and(|key| {
-            key.number.is_some()
-                && !key
-                    .answered
-                    .is_some_and(|at| key.screen.is_none() && now - at > NO_PICTURE)
-        });
-        if waits {
+        let open = state.key.as_ref();
+        if open.is_some_and(|key| key.number.is_some() && !key.is_silent(now)) {
             return;
         }
         let before = state.put;
         state.key = Some(Key {
-            pressed: now.checked_sub(macos::since_key_press()).unwrap_or(now),
+            pressed: pressed(now, macos::since_key_press()),
             came: now,
             hides: record.hides(),
             before,
@@ -570,8 +661,11 @@ impl Times {
     }
 
     /// The tab does not take the bytes of the key.
-    #[allow(dead_code, clippy::unused_self)]
-    pub(crate) fn refused(&self) {}
+    pub(crate) fn refused(&self) {
+        if self.record.is_some() {
+            self.state().key.take_if(|key| key.number.is_none());
+        }
+    }
 
     /// A change goes into the queue. `types` when it writes for the user.
     pub(crate) fn put(&self, types: bool) {
@@ -588,8 +682,9 @@ impl Times {
         }
     }
 
-    /// A change is done. `failed` when it was dropped or not taken.
-    pub(crate) fn done(&self, failed: bool) {
+    /// A change is done. `look` when it was dropped or not taken, or when it
+    /// is one after which the screen is another one without any output.
+    pub(crate) fn done(&self, look: bool) {
         let Some(record) = &self.record else {
             return;
         };
@@ -603,18 +698,21 @@ impl Times {
         if done >= key.before {
             key.sent.get_or_insert(now);
         }
-        if key.answered.is_some() || key.number.is_none_or(|number| done < number) {
+        if key.answered.is_some() {
+            // The next screen comes from this change and not from the key.
+            if look && key.printed.is_none() && key.screen.is_none() {
+                state.key = None;
+            }
             return;
         }
-        if failed {
+        if key.number.is_none_or(|number| done < number) {
+            return;
+        }
+        if look {
             state.key = None;
             return;
         }
         key.answered = Some(now);
-        // The answer may be known later than the picture.
-        let early = |at: Instant| at + ANSWER_IS_LATE < now;
-        key.printed.take_if(|at| early(*at));
-        key.screen.take_if(|screen| early(screen.0));
         if now - key.pressed >= LIMIT && key.hides == record.hides() {
             let mut line = Line::new("key to rustermd", key.pressed, now);
             line.tab = Some(self.tab);
@@ -641,14 +739,10 @@ impl Times {
             return;
         };
         let now = Instant::now();
-        if key.answered.is_some() {
-            if key.printed.is_none() && key.answered.is_some_and(|at| now - at > NO_PICTURE) {
-                state.key = None;
-                return;
-            }
-            key.printed.get_or_insert(now);
+        if key.is_silent(now) {
+            state.key = None;
         } else {
-            key.printed = Some(now);
+            key.printed.get_or_insert(now);
         }
     }
 
@@ -675,13 +769,14 @@ impl Times {
         if let Some(change) = state.change.as_mut().filter(|_| current) {
             change.read.get_or_insert((now, number));
         }
-        if let Some(key) = state.key.as_mut().filter(|_| other) {
-            match (key.sent, key.answered, key.screen) {
-                (Some(sent), None, _) if asked >= sent => key.screen = Some((asked, now, number)),
-                (_, Some(answered), None) if asked + ANSWER_IS_LATE >= answered => {
-                    key.screen = Some((asked, now, number));
-                }
-                _ => {}
+        if !other {
+            return;
+        }
+        state.key.take_if(|key| key.is_silent(asked));
+        if let Some(key) = &mut state.key {
+            // The first one counts, also when the answer is heard later.
+            if key.screen.is_none() && key.sent.is_some_and(|sent| asked >= sent) {
+                key.screen = Some((asked, now, number));
             }
         }
     }
@@ -758,12 +853,14 @@ impl Times {
         // Without word of the program, the question for the screen was first.
         let asked = key.screen.map(|(asked, _, _)| asked);
         let printed = key.printed.or(asked);
+        // What the key did was there before the answer was heard.
+        let answered = key.answered.min(printed.or(key.answered));
         line.times = steps(
             key.pressed,
             &[
                 ("before", Some(key.came)),
                 ("queue", key.sent),
-                ("rustermd", key.answered),
+                ("rustermd", answered),
                 ("program", printed),
                 ("reader", key.screen.map(|(_, read, _)| read)),
                 ("window", Some(at)),

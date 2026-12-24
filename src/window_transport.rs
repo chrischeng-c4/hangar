@@ -265,11 +265,15 @@ struct Shared {
 }
 
 impl Shared {
-    fn mark(&self, id: SessionId) -> bool {
+    /// `printed` when `rustermd` says that the program printed.
+    fn mark(&self, id: SessionId, printed: bool) -> bool {
         let mut work = lock(&self.work);
         let Some(tab) = work.tabs.get_mut(&id) else {
             return false;
         };
+        if printed {
+            tab.mirror.times.printed();
+        }
         (tab.state_due, tab.screen_due) = (true, true);
         drop(work);
         self.changed.notify_all();
@@ -283,7 +287,7 @@ impl Shared {
         if let Some(tab) = lock(&self.work).tabs.get_mut(&id) {
             tab.told = false;
         }
-        self.mark(id);
+        self.mark(id, false);
     }
 
     fn mark_all(&self) {
@@ -311,7 +315,7 @@ impl tab_input::Heard for Input {
         self.mirror.input_ends(typed);
         self.mirror.times.done(look);
         if look {
-            self.readers.mark(self.id);
+            self.readers.mark(self.id, false);
         }
     }
 
@@ -467,14 +471,10 @@ impl Readers {
         let _ = self.record.set(record);
     }
 
-    /// The tab changed. `false` for a tab that is not one of these.
+    /// The program of the tab printed. `false` for a tab that is not one of
+    /// these.
     pub(crate) fn mark(&self, id: SessionId) -> bool {
-        if self.record.get().is_some() {
-            if let Some(tab) = lock(&self.shared.work).tabs.get(&id) {
-                tab.mirror.times.printed();
-            }
-        }
-        self.shared.mark(id)
+        self.shared.mark(id, true)
     }
 
     /// The tabs with news that the window was not woken for.
@@ -718,7 +718,7 @@ impl WindowTransport {
         }
         if self.readers.lost() {
             // Asked again, in case it answers now.
-            self.readers.mark(self.id);
+            self.readers.shared.mark(self.id, false);
             return Err(io::ErrorKind::NotConnected.into());
         }
         Ok(())
@@ -887,14 +887,14 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
         let now = self.direct.scroll_to_match(query, found);
-        self.readers.mark(self.id);
+        self.readers.shared.mark(self.id, false);
         now
     }
 
     /// Asks `rustermd` and waits.
     fn clear_scrollback(&self) -> bool {
         let cleared = self.direct.clear_scrollback();
-        self.readers.mark(self.id);
+        self.readers.shared.mark(self.id, false);
         cleared
     }
 
