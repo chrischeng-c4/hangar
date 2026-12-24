@@ -41,7 +41,7 @@ For a draft that really needs them, or for a branch that combines several pull r
 
     gh workflow run ci --ref <branch>
 
-This tests the branch as it is, without a merge with `main`. It does not count for the merge of a pull request: its last job has another name.
+This tests the branch as it is, without a merge with `main`. It does not count for the merge of a pull request: its last job has another name. A run by hand on the commit of a ready pull request does not stand in the way of its merge either, also when it is red or was cancelled (tried on 2026-12-25).
 
 ## `gate`
 
@@ -75,4 +75,3 @@ The search for the old name reads the documents too, so it runs in every run. It
 - **A ready pull request waits for `gate` and no run is there:** GitHub starts no run while the branch has a conflict with its base. Resolve it and push.
 - **There is no run at all for a commit:** `[skip ci]` and the like in a commit message stop it. Do not use them. A pull request then has no `gate` and waits, and in the message of a squash merge they leave `main` without a run.
 - **The run was cancelled and nothing replaced it:** `gh run rerun <run id>`. A repeated run keeps the state of its start. The run of a draft stays the run of a draft; push, or make the pull request a draft and ready again.
-Hangar
