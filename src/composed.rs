@@ -36,6 +36,8 @@ pub(crate) struct Composed {
     /// The rows of the part that the input method names, from a column to the
     /// one behind the part.
     named: Vec<(u32, u32, u32)>,
+    /// All cells of the text and its cursor, in the same form.
+    drawn: Vec<(u32, u32, u32)>,
 }
 
 /// One character of the text, with its place in the lines of the text.
@@ -175,7 +177,12 @@ impl Composed {
         };
 
         let mut cells = screen.cells().to_vec();
+        let mut covered: Vec<(u32, u32, u32)> = Vec::new();
         let mut draw = |(column, row): Place, cell: Cell| {
+            match covered.last_mut().filter(|part| part.0 == row) {
+                Some(part) => part.2 = column + 1,
+                None => covered.push((row, column, column + 1)),
+            }
             let from = (row * columns) as usize;
             put(
                 &mut cells[from..][..columns as usize],
@@ -251,7 +258,14 @@ impl Composed {
             grid,
             candidates,
             named,
+            drawn: covered,
         }
+    }
+
+    /// Whether the text or its cursor is on one of these cells.
+    pub fn covers(&self, row: u32, columns: Range<u32>) -> bool {
+        (self.drawn.iter())
+            .any(|&(on, from, to)| on == row && from < columns.end && columns.start < to)
     }
 
     /// The thick underlines, for the space of the grid. The underline of a
@@ -287,5 +301,44 @@ impl Composed {
             })
             .width(Length::Px(FIELD_WIDTH))
             .foreground(Color(0, 0, 0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "看一下" behind a prompt, with a part that an input method should not
+    /// name so.
+    fn named(from: usize, to: usize) -> Composed {
+        let screen = CellGrid::new(10, 2, vec![blank(); 20]).unwrap();
+        let composition = Composition {
+            text: "看一下".to_owned(),
+            selection: Some((from, to)),
+            replacement: 0..0,
+        };
+        Composed::over(&screen, &composition, (2, 0), false)
+    }
+
+    /// Nothing is marked that is not in the part, and the cursor is where the
+    /// part starts, or behind the text.
+    #[test]
+    fn a_named_part_that_is_wrong_marks_no_other_text() {
+        for (from, to, part, cursor) in [
+            // The wrong way round.
+            (6, 3, None, 6),
+            // Past the end of the text, partly and as a whole.
+            (6, 99, Some((0, 6, 8)), 6),
+            (50, 99, None, 8),
+            // Not at the start of a character.
+            (4, 9, Some((0, 6, 8)), 6),
+        ] {
+            let composed = named(from, to);
+            let grid = &composed.grid;
+            assert_eq!(grid.text().trim_end(), "  看一下", "{from}..{to}");
+            assert_eq!(composed.named, Vec::from_iter(part), "{from}..{to}");
+            let drawn = grid.cursor_state().unwrap();
+            assert_eq!((drawn.column, drawn.row), (cursor, 0), "{from}..{to}");
+        }
     }
 }

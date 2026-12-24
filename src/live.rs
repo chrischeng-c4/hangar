@@ -2531,11 +2531,17 @@ impl Live {
                     }
                     let live = Rc::clone(&pointer);
                     let clear = Rc::clone(&on_terminal_focus);
+                    // The press ends the composition before the action runs.
+                    let on_composed = pointer.command_press_on_composed(input);
                     Some(action(move || {
                         if input.phase == PointerPhase::Down {
                             clear();
                         }
-                        live.pointer_input(input);
+                        if on_composed {
+                            live.focus();
+                        } else {
+                            live.pointer_input(input);
+                        }
                     }))
                 })
                 .on_point_drag_with_bounds(self.drag.clone(), move |drag, bounds| {
@@ -2627,6 +2633,27 @@ impl Live {
             start,
             shown.snapshot.exit.is_some(),
         ))
+    }
+
+    /// Whether a ⌘ press is on text that is being composed. What the program
+    /// has under it cannot be seen, so it is not opened.
+    fn command_press_on_composed(&self, input: PointerInput) -> bool {
+        if input.phase != PointerPhase::Down
+            || input.button != Some(PointerButton::Primary)
+            || !input.modifiers.meta
+        {
+            return false;
+        }
+        let shown = self.shown.borrow();
+        let (row, column) = cells::cell_at(
+            &shown.snapshot,
+            shown.cell,
+            input.position.0 - input.bounds.x,
+            input.position.1 - input.bounds.y,
+        );
+        let column = u32::from(column);
+        self.composed(&shown)
+            .is_some_and(|composed| composed.covers(row.into(), column..column + 1))
     }
 
     /// The input method writes where the cursor is. Its value is always
@@ -2975,16 +3002,12 @@ fn overlay_rows(shown: &Shown, composed: Option<&Composed>) -> Vec<Option<Option
     let reach = (OVERLAY_REACH / shown.cell.width).ceil() as u16;
     let first = usize::from(size.columns.saturating_sub(reach));
     let free = |row: u16| {
-        let blank = |character| matches!(character, ' ' | '\0');
+        let columns = first as u32..size.columns.into();
         shown.snapshot.row(row)[first..]
             .iter()
-            .all(|cell| blank(cell.character))
+            .all(|cell| matches!(cell.character, ' ' | '\0'))
             // Text that is being composed is not covered either.
-            && composed.is_none_or(|composed| {
-                composed.grid.row(row.into())[first..]
-                    .iter()
-                    .all(|cell| blank(cell.character))
-            })
+            && !composed.is_some_and(|composed| composed.covers(row.into(), columns))
     };
     let mut taken = Vec::new();
     shown

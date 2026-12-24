@@ -7,9 +7,11 @@ mod support;
 
 use std::time::Duration;
 
+use serde_json::json;
+use support::slow_app::{self, App};
 use support::*;
 use surface::{Cell, CellCursorShape, CellFlags, CellGrid, Color, Rect};
-use surface_app::{GesturePhase, ImeEvent, MagnifyInput, Modifiers, ScrollInput};
+use surface_app::{Event, GesturePhase, ImeEvent, MagnifyInput, Modifiers, ScrollInput};
 
 /// The colors of the theme (`src/look.rs`, which is private).
 const FOREGROUND: Color = Color::rgb(0xe1, 0xe8, 0xec);
@@ -621,24 +623,129 @@ fn text_composed_in_the_history_is_at_the_top_left() {
     assert_eq!(window.grid(), before);
 }
 
+/// The row of the buttons of the first command, counted from the top.
+fn buttons(window: &Window) -> u32 {
+    let runtime = window.runtime();
+    let id = runtime.dom().by_id("bang-overlay-0-0").expect("buttons");
+    let bounds = runtime.computed().unwrap().nodes[id.index()].bounds;
+    ((bounds.y - window.origin_of(0).1) / CELL.1).floor() as u32
+}
+
 /// The buttons of a command look for another free row, as they do when the
-/// program writes at the end of the row of the command.
+/// program writes at the end of the row of the command. A composed space is
+/// text too.
 #[test]
 fn the_buttons_of_a_command_do_not_cover_the_text() {
     let mut window = near_the_end(4, 0, "\\033[A  ! echo demo");
-    let place = |window: &Window| {
-        let runtime = window.runtime();
-        let id = runtime.dom().by_id("bang-overlay-0-0").expect("buttons");
-        let bounds = runtime.computed().unwrap().nodes[id.index()].bounds;
-        ((bounds.y - window.origin_of(0).1) / CELL.1).floor() as u32
-    };
     let (_, row) = cursor(&window);
-    assert_eq!(place(&window), row - 1);
+    assert_eq!(buttons(&window), row - 1);
     // It is drawn one row higher, at the end of the row of the command.
-    window.preedit("一二三");
-    assert_eq!(place(&window), row);
+    for text in ["一二三", "    a"] {
+        window.preedit(text);
+        assert_eq!(buttons(&window), row, "{text:?}");
+        window.ime(ImeEvent::Cancel);
+        assert_eq!(buttons(&window), row - 1);
+    }
+}
+
+/// The command fills its row, so its buttons are in the free row under it.
+#[test]
+fn the_buttons_of_a_command_do_not_cover_the_cursor_behind_the_text() {
+    let command = format!("\\033[A  ! echo {}", "a".repeat(68));
+    let mut window = near_the_end(14, 0, &command);
+    let (start, row) = cursor(&window);
+    assert_eq!(buttons(&window), row);
+    // Only the cursor is where the buttons are.
+    window.preedit("看");
+    assert_eq!(cursor(&window), (start + 2, row));
+    assert_eq!(buttons(&window), row - 2);
     window.ime(ImeEvent::Cancel);
-    assert_eq!(place(&window), row - 1);
+    assert_eq!(buttons(&window), row);
+}
+
+#[test]
+fn a_window_that_loses_the_focus_ends_the_text_and_sends_nothing() {
+    let mut window =
+        Window::sh("stty -echo -icanon; echo ready; head -c 1 | od -An -tx1; echo end; read x");
+    window.see("ready");
+    let before = window.grid();
+    compose(&mut window, "看一下", Some((0, 3)));
+    window.runtime_mut().window_deactivated().unwrap();
+    window.draw();
+    assert_eq!(window.grid(), before);
+    assert!(thick(&window).is_empty());
+
+    window.runtime_mut().window_activated().unwrap();
+    window.draw();
+    assert_eq!(window.grid(), before);
+    // The first byte that the program gets is the next key.
+    window.type_text("z");
+    let screen = window.see("end").text();
+    assert!(screen.contains("7a"), "{screen}");
+}
+
+/// A program with a screen of its own starts or ends meanwhile.
+#[test]
+fn the_other_screen_of_the_terminal_keeps_the_text_at_the_cursor() {
+    let scratch = Scratch::new("composed-screens");
+    let gates = ["in", "out"].map(|name| scratch.0.join(name));
+    let mut options = sh(
+        "wait_for() { while [ ! -e \"$1\" ]; do sleep 0.02; done; }; \
+         printf 'one> '; wait_for \"$IN\"; printf '\\033[?1049h\\033[2;1Hfull> '; \
+         wait_for \"$OUT\"; printf '\\033[?1049l'; read x",
+    );
+    options.env.push(("IN".into(), gates[0].clone().into()));
+    options.env.push(("OUT".into(), gates[1].clone().into()));
+    let mut window = Window::open(Ok(options));
+    window.see("one>");
+    window.preedit("看");
+    for (gate, screen, at) in [
+        (None, "one> 看", (7, 0)),
+        (Some(&gates[0]), "\nfull> 看", (8, 1)),
+        (Some(&gates[1]), "one> 看", (7, 0)),
+    ] {
+        if let Some(gate) = gate {
+            std::fs::write(gate, "").unwrap();
+        }
+        window.until(screen, |grid| grid.text().trim_end() == screen);
+        assert_eq!(cursor(&window), at);
+    }
+    window.ime(ImeEvent::Cancel);
+    assert_eq!(window.grid().text().trim_end(), "one>");
+}
+
+/// What another program sends into the tab goes there at once, and the text
+/// that is not confirmed is no part of it.
+#[test]
+fn a_message_into_the_tab_does_not_take_the_text_with_it() {
+    let mut app = App::open("composed-send");
+    app.settle();
+    let compose = |app: &mut App, event| {
+        let id = "terminal-input-0".to_owned();
+        let runtime = app.harness.runtime_mut();
+        runtime.dispatch(Event::ImeFor { id, event }).unwrap();
+        app.harness.draw();
+    };
+    let preedit = |text: &str| ImeEvent::Preedit {
+        text: text.into(),
+        selection: Some((text.len(), text.len())),
+    };
+    compose(&mut app, preedit("看"));
+    assert_eq!(slow_app::grid(&app.harness, 0).trim_end(), "ready\n看");
+    let line = json!({"session_id": 0, "text": "one", "enter": true});
+    app.call("tab.send", line);
+    slow_app::wait(&mut app.harness, "the message", |harness| {
+        slow_app::grid(harness, 0).trim_end() == "ready\ngot-one\n看"
+    });
+    compose(&mut app, preedit(""));
+    compose(&mut app, ImeEvent::Commit("好".into()));
+    app.call(
+        "tab.send",
+        json!({"session_id": 0, "text": "", "enter": true}),
+    );
+    slow_app::wait(&mut app.harness, "the text", |harness| {
+        slow_app::grid(harness, 0).trim_end() == "ready\ngot-one\ngot-好"
+    });
 }
 
 #[test]
