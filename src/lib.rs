@@ -114,6 +114,7 @@ mod telemetry_view;
 pub mod terminal;
 pub mod transport;
 mod tty;
+mod typed_ahead;
 mod view;
 mod wake;
 mod wanted;
@@ -3854,10 +3855,14 @@ fn view_of(
         });
         CloseDecision::Cancel
     };
+    let quit_ui = ui.clone();
     cx.close_requested(move || {
         let decision = decide();
         if matches!(decision, CloseDecision::Allow) {
             set_state.update(Rusterm::log_lost_texts);
+            if let Some(sessions) = &quit_ui {
+                sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
+            }
         }
         decision
     });
@@ -3921,6 +3926,7 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
 /// here.
 pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
     set_state.update(Rusterm::log_lost_texts);
+    sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
     sessions.close_window();
 }
 
@@ -4006,10 +4012,22 @@ fn while_starting(
         h.settle_starts(sessions);
     });
     let free = state.with(|h| {
-        !h.shown_is_starting() && !h.has_modal_open() && !h.filter_focused.get() && !h.search_open
+        !h.shown_is_starting()
+            && !h.has_modal_open()
+            && !h.filter_focused.get()
+            && (!h.search_open || sessions.start_has_keyboard.get())
     });
     if before && free {
         sessions.focus(state.with(Rusterm::shown_live));
+    }
+    // `show` had no terminal yet to search in.
+    let found = state.with(|h| {
+        let arrived = before && !h.shown_is_starting() && h.search_open;
+        let live = sessions.live(h.shown_live().filter(|_| arrived)?)?;
+        Some(live.set_search(&h.search_query))
+    });
+    if let Some(found) = found {
+        set_state.update(|h| h.search_match = found);
     }
 }
 
@@ -4394,14 +4412,9 @@ fn create_workspace(
     else {
         return;
     };
-    let session = sessions.start_in(
-        &tab_id::new(),
-        Some(folder),
-        Some(&ws_name),
-        true,
-        &state.with(|h| h.profile.binding()),
-    );
     let ui = Some(Rc::clone(sessions));
+    let binding = state.with(|h| h.profile.binding());
+    let session = new_session(&ui, Some(folder.to_path_buf()), Some(&ws_name), binding);
     show(set_state, &ui, |rusterm| {
         let Some(form) = rusterm.form.take() else {
             return;
@@ -4439,7 +4452,8 @@ fn save_workspace_settings(
     sessions.focus(shown);
 }
 
-/// A new tab: a shell in `folder`, or a sample one when nothing runs.
+/// A new tab: a shell in `folder`, or a sample one when nothing runs. With
+/// `rustermd` the shell is started when the tab is shown, off this thread.
 fn new_session(
     ui: &Ui,
     folder: Option<PathBuf>,
@@ -4447,6 +4461,9 @@ fn new_session(
     binding: Binding,
 ) -> Session {
     if let Some(sessions) = ui {
+        if sessions.has_daemon() {
+            return sessions.unstarted(folder.as_deref(), &binding);
+        }
         sessions.start_in(
             &tab_id::new(),
             folder.as_deref(),
@@ -4561,7 +4578,10 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         let Some((ws_name, ws_folder, tab_index, mut closed)) = closed_ctx else {
             return;
         };
+        // A shell that is on its way is not for the closed tab any more.
+        closed.starting = None;
         if let Some(sessions) = &ui {
+            sessions.drop_kept(&closed.tab_id, None);
             snapshot_live_session(&mut closed, sessions);
             if let Some(id) = closed.live {
                 tty::cancel_children((state, set_state), sessions, id);
@@ -4655,7 +4675,13 @@ fn reopen_closed_tab_now(shared: Shared, ui: &Ui) -> Result<ReopenedTab, String>
     let started = match ui {
         Some(sessions) if !closed.revived => {
             let (id, folder, binding, name) = closed.to_start(shared.0);
-            Some(sessions.start_in(&id, folder.as_deref(), Some(&name), true, &binding))
+            Some(if sessions.has_daemon() {
+                let mut tab = sessions.unstarted(folder.as_deref(), &binding);
+                tab.tab_id = id;
+                tab
+            } else {
+                sessions.start_in(&id, folder.as_deref(), Some(&name), true, &binding)
+            })
         }
         _ => None,
     };
@@ -5378,13 +5404,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
             b
         });
-        let next = sessions.start_in(
-            &tab.unwrap_or_else(tab_id::new),
-            folder.as_deref(),
-            ws_name.as_deref(),
-            true,
-            &binding,
-        );
+        let tab = tab.unwrap_or_else(tab_id::new);
+        let next = if sessions.has_daemon() {
+            let mut next = sessions.unstarted(folder.as_deref(), &binding);
+            next.tab_id = tab;
+            next
+        } else {
+            sessions.start_in(&tab, folder.as_deref(), ws_name.as_deref(), true, &binding)
+        };
         show(set_state, &ui, |rusterm| {
             if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;
@@ -5612,6 +5639,9 @@ fn perform_close_workspace(set_state: WriteSignal<Rusterm>, ui: &Ui, index: usiz
     let mut to_close = Vec::new();
     set_state.update(|rusterm| {
         to_close = rusterm.close_workspace(index);
+        if let Some(sessions) = ui {
+            sessions.drop_kept_of_closed(rusterm);
+        }
     });
     if let Some(sessions) = ui {
         for id in to_close {
@@ -5639,6 +5669,9 @@ fn open_search((_, set_state): Shared, ui: &Ui, focus: &FocusQueue) -> Action {
         if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
             let matched = live.set_search(&query);
             set_state.update(|rusterm| rusterm.search_match = matched);
+        }
+        if let Some(sessions) = &ui {
+            sessions.start_has_keyboard.set(false);
         }
         if !telemetry_open {
             focus_node(&focus, "terminal-search-input");
@@ -7162,6 +7195,7 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        sessions.drop_kept(&session.tab_id, None);
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
             snapshot_live_session(&mut session, sessions);
