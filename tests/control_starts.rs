@@ -6,6 +6,7 @@ mod support;
 
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -336,6 +337,30 @@ fn after_a_time_out_no_shell_is_left_without_a_tab() {
     shells_become(&mut app, 1);
     // For the worktree none was asked for.
     assert_eq!(app.daemon.asked("spawn_session", None), before + 1);
+}
+
+/// The worktree is complete, and the call waits for another one.
+#[test]
+fn the_time_out_for_a_new_worktree_that_is_there_says_what_it_waits_for() {
+    empty_home();
+    let folder = Folder::new();
+    let repo = folder.repo(0);
+    let mut app = App::open("another");
+    app.settle();
+    let side = json!({"cwd": repo, "worktree": "side", "focus": false});
+    app.call("tab.open", side.clone());
+    let common = fs::File::open(folder.0.join("repo/.git")).unwrap();
+    // SAFETY: the file is open.
+    assert_eq!(unsafe { libc::flock(common.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let asked = app.begin("tab.open", side);
+    let error = app.end(&asked).expect_err("a time-out");
+    let place = folder.0.join("repo-wt/side");
+    let there = format!("the worktree {} is there", place.display());
+    assert!(error.contains(&there), "{error}");
+    let waits = "waits because a worktree of this repository is being made";
+    assert!(error.contains(waits), "{error}");
+    assert!(!error.contains("git still works on"), "{error}");
+    assert!(error.contains("no tab was made yet"), "{error}");
 }
 
 /// A script that sends and leaves.
@@ -807,6 +832,7 @@ fn a_closed_tab_whose_folder_is_gone_does_not_hide_the_older_ones() {
     let failed = app.call("tab.reopen", json!({}));
     let why = failed["shell_error"].as_str().expect("the reason");
     assert!(!why.is_empty() && failed["session_id"].is_u64(), "{failed}");
+    assert!(failed["claude_resume"].is_null(), "{failed}");
     assert_eq!(closed_paths(&mut app), [older.as_str()]);
     let list = app.ask("tab.list");
     let all = list["tabs"].as_array().expect("tabs").iter();
