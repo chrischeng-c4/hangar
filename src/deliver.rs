@@ -210,7 +210,8 @@ impl Answer {
 
 /// Whether a line is half written after `bytes` of the user.
 pub(crate) fn half_written_after(before: bool, bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
+    // ⌘V without a text is an empty paste.
+    if matches!(bytes, b"" | b"\x1b[200~\x1b[201~") {
         return before;
     }
     // Enter and Ctrl+C, also as the Kitty keyboard protocol writes them.

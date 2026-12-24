@@ -26,7 +26,7 @@ use weave_desktop::{action, Action};
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
 use crate::control::Call;
-use crate::copies::{Copied, Copies};
+use crate::copies::{self, Copied, Copies};
 use crate::deliver::steps;
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
@@ -377,7 +377,7 @@ fn at_once(bytes: Vec<u8>) -> Steps {
     vec![(Duration::ZERO, bytes)]
 }
 
-/// Whether a paste may have it. Refused before it is copied again: the
+/// Whether a paste may be so long. Refused before it is copied again: the
 /// terminal cannot take more.
 fn fits(text: &str) -> bool {
     let fits = text.len() <= INPUT_LIMIT - PASTE_MARKS;
@@ -387,9 +387,11 @@ fn fits(text: &str) -> bool {
             text.len()
         );
     }
-    fits && !text.is_empty()
+    fits
 }
 
+/// No text is an empty paste: Claude Code looks for a picture in the clipboard
+/// then (#301). Without bracketed paste it is nothing.
 fn paste_steps(text: &str, now: &Now) -> Steps {
     let bracketed = now.screen.bracketed_paste;
     at_once(input::paste_for_app(text, bracketed, now.is_claude_code()))
@@ -1401,21 +1403,14 @@ impl Live {
         // Asked before the clipboard is read: a copy that ends between the two
         // is in the clipboard then.
         let late = self.copies.borrow().late();
-        let text = match self.clipboard.get_text() {
-            Ok(text) => text.unwrap_or_default(),
-            Err(error) => {
-                eprintln!("{CLI}: {error}");
-                String::new()
-            }
-        };
-        self.paste_text(text, late);
+        self.paste_text(copies::text_of(&self.clipboard), late);
     }
 
-    /// Pastes what the clipboard had, or what the copy gives that was on its
-    /// way then.
-    pub(crate) fn paste_text(&self, text: String, late: Option<Arc<Copied>>) {
+    /// Pastes what [`copies::text_of`] gave, or what the copy gives that was
+    /// on its way then.
+    pub(crate) fn paste_text(&self, text: Option<String>, late: Option<Arc<Copied>>) {
         let Some(late) = late else {
-            if fits(&text) {
+            if let Some(text) = text.filter(|text| fits(text)) {
                 self.send_checked(text.len(), Box::new(move |now| paste_steps(&text, now)));
             }
             return;
