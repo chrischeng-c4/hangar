@@ -129,6 +129,11 @@ impl Session {
         self.live.is_none() && self.exit.is_none() && self.has_conversation()
     }
 
+    /// A tab whose shell is on its way.
+    pub(crate) fn is_starting_shell(&self) -> bool {
+        self.live.is_none() && self.starting.is_some()
+    }
+
     /// Puts the status of the last run aside: nothing runs, so it must not
     /// count. The file keeps it.
     fn park(&mut self) {
@@ -347,6 +352,8 @@ impl Rusterm {
             self.await_claude(tab_id);
         }
         self.starts.last = number;
+        // Nothing of an earlier start goes into this one.
+        sessions.drop_kept(tab_id, None);
         let start = Start {
             tab_id: tab_id.to_owned(),
             number,
@@ -384,6 +391,9 @@ impl Rusterm {
                 });
                 let Some(place) = place else {
                     // The tab was closed meanwhile.
+                    if self.place_of(&start.tab_id).is_none() {
+                        sessions.drop_kept(&start.tab_id, None);
+                    }
                     if let Ok(info) = shell {
                         sessions.close_unused(info.id);
                     }
@@ -421,8 +431,19 @@ impl Rusterm {
         let shown = self.is_shown(place);
         let tab = self.tab_mut(place);
         apply_started_session(tab, started);
-        if let Some(live) = tab.live.and_then(|id| sessions.live(id)) {
+        let live = tab.live.and_then(|id| sessions.live(id));
+        if let Some(live) = &live {
             live.set_visible(shown);
+        }
+        // What was typed while it started goes in first. A shell that did not
+        // start gets none of it.
+        match live.filter(|_| !tab.has_conversation()) {
+            Some(live) => {
+                if let Some(kept) = sessions.take_kept(&start.tab_id) {
+                    kept.type_into(&live);
+                }
+            }
+            None => sessions.drop_kept(&start.tab_id, Some(crate::typed_ahead::NOT_STARTED)),
         }
         self.check_and_resume(place, start, sessions);
     }

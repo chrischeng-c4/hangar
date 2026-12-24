@@ -26,7 +26,7 @@ use weave_desktop::{action, Action};
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
 use crate::control::Call;
-use crate::copies::Copies;
+use crate::copies::{Copied, Copies};
 use crate::deliver::steps;
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
@@ -1393,6 +1393,12 @@ impl Live {
                 String::new()
             }
         };
+        self.paste_text(text, late);
+    }
+
+    /// Pastes what the clipboard had, or what the copy gives that was on its
+    /// way then.
+    pub(crate) fn paste_text(&self, text: String, late: Option<Arc<Copied>>) {
         let Some(late) = late else {
             if fits(&text) {
                 self.send_checked(text.len(), Box::new(move |now| paste_steps(&text, now)));

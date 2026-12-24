@@ -112,6 +112,7 @@ mod telemetry_view;
 pub mod terminal;
 pub mod transport;
 mod tty;
+mod typed_ahead;
 mod view;
 mod wake;
 pub mod window_args;
@@ -3835,10 +3836,14 @@ fn view_of(
         });
         CloseDecision::Cancel
     };
+    let quit_ui = ui.clone();
     cx.close_requested(move || {
         let decision = decide();
         if matches!(decision, CloseDecision::Allow) {
             set_state.update(Rusterm::log_lost_texts);
+            if let Some(sessions) = &quit_ui {
+                sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
+            }
         }
         decision
     });
@@ -3902,6 +3907,7 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
 /// here.
 pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
     set_state.update(Rusterm::log_lost_texts);
+    sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
     sessions.close_window();
 }
 
@@ -4305,14 +4311,9 @@ fn create_workspace(
     else {
         return;
     };
-    let session = sessions.start_in(
-        &tab_id::new(),
-        Some(folder),
-        Some(&ws_name),
-        true,
-        &state.with(|h| h.profile.binding()),
-    );
     let ui = Some(Rc::clone(sessions));
+    let binding = state.with(|h| h.profile.binding());
+    let session = new_session(&ui, Some(folder.to_path_buf()), Some(&ws_name), binding);
     show(set_state, &ui, |rusterm| {
         let Some(form) = rusterm.form.take() else {
             return;
@@ -4349,7 +4350,8 @@ fn save_workspace_settings(
     sessions.focus(shown);
 }
 
-/// A new tab: a shell in `folder`, or a sample one when nothing runs.
+/// A new tab: a shell in `folder`, or a sample one when nothing runs. With
+/// `rustermd` the shell is started when the tab is shown, off this thread.
 fn new_session(
     ui: &Ui,
     folder: Option<PathBuf>,
@@ -4357,6 +4359,9 @@ fn new_session(
     binding: Binding,
 ) -> Session {
     if let Some(sessions) = ui {
+        if sessions.has_daemon() {
+            return sessions.unstarted(folder.as_deref(), &binding);
+        }
         sessions.start_in(
             &tab_id::new(),
             folder.as_deref(),
@@ -4471,7 +4476,10 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         let Some((ws_name, ws_folder, tab_index, mut closed)) = closed_ctx else {
             return;
         };
+        // A shell that is on its way is not for the closed tab any more.
+        closed.starting = None;
         if let Some(sessions) = &ui {
+            sessions.drop_kept(&closed.tab_id, None);
             snapshot_live_session(&mut closed, sessions);
             if let Some(id) = closed.live {
                 tty::cancel_children((state, set_state), sessions, id);
@@ -4565,7 +4573,13 @@ fn reopen_closed_tab_now(shared: Shared, ui: &Ui) -> Result<ReopenedTab, String>
     let started = match ui {
         Some(sessions) if !closed.revived => {
             let (id, folder, binding, name) = closed.to_start(shared.0);
-            Some(sessions.start_in(&id, folder.as_deref(), Some(&name), true, &binding))
+            Some(if sessions.has_daemon() {
+                let mut tab = sessions.unstarted(folder.as_deref(), &binding);
+                tab.tab_id = id;
+                tab
+            } else {
+                sessions.start_in(&id, folder.as_deref(), Some(&name), true, &binding)
+            })
         }
         _ => None,
     };
@@ -5284,13 +5298,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
             b
         });
-        let next = sessions.start_in(
-            &tab.unwrap_or_else(tab_id::new),
-            folder.as_deref(),
-            ws_name.as_deref(),
-            true,
-            &binding,
-        );
+        let tab = tab.unwrap_or_else(tab_id::new);
+        let next = if sessions.has_daemon() {
+            let mut next = sessions.unstarted(folder.as_deref(), &binding);
+            next.tab_id = tab;
+            next
+        } else {
+            sessions.start_in(&tab, folder.as_deref(), ws_name.as_deref(), true, &binding)
+        };
         show(set_state, &ui, |rusterm| {
             if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;

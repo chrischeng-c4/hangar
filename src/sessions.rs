@@ -238,6 +238,8 @@ pub(crate) struct Sessions {
     pub(crate) looked: RefCell<HashMap<u64, Look>>,
     /// Each command and dialog that waits for a new shell holds a clone.
     on_the_way: Arc<()>,
+    /// What is typed in new tabs before their shells run, by tab id.
+    pub(crate) kept: RefCell<std::collections::HashMap<String, crate::typed_ahead::Kept>>,
     /// How a thread gets something done in the window.
     way_back: RefCell<Option<Sender<OnWindow>>>,
     /// What goes on when a tab has its shell, in the order it began to wait.
@@ -480,6 +482,7 @@ impl Sessions {
             claude_unread: RefCell::default(),
             looked: RefCell::default(),
             on_the_way: Arc::default(),
+            kept: RefCell::default(),
             way_back: RefCell::default(),
             waiting: RefCell::default(),
         }
@@ -1323,6 +1326,20 @@ impl Sessions {
         self.home.as_deref()
     }
 
+    /// The clipboard now, and the ⌘C that is on its way, if one is.
+    pub(crate) fn clipboard_now(&self) -> (String, Option<std::sync::Arc<crate::copies::Copied>>) {
+        // Asked before the clipboard is read, as for a paste in a tab.
+        let late = self.copies.late();
+        let text = match self.clipboard.get_text() {
+            Ok(text) => text.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("{CLI}: {error}");
+                String::new()
+            }
+        };
+        (text, late)
+    }
+
     /// The copies of the window, for a copy button that is not in a tab.
     pub(crate) fn copies(&self) -> &Copies {
         &self.copies
@@ -1480,12 +1497,17 @@ impl Sessions {
         *self.queue.borrow_mut() = Some(queue);
     }
 
-    /// Gives the keyboard to the terminal of `id`, if it has one.
+    /// Gives the keyboard to the terminal of `id`, if it has one. Without an
+    /// `id` the shown tab has no shell: a new one takes the keys all the same.
     pub fn focus(&self, id: Option<SessionId>) {
         if self.background_request.get() {
             return;
         }
-        if let Some(live) = id.and_then(|id| self.live(id)) {
+        let Some(id) = id else {
+            self.focus_node(crate::typed_ahead::FIELD);
+            return;
+        };
+        if let Some(live) = self.live(id) {
             live.focus();
         }
     }
