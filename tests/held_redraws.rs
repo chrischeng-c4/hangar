@@ -19,12 +19,26 @@ const HOLDS: [Duration; 2] = [Duration::from_millis(100), Duration::from_secs(1)
 fn send(app: &App, method: &'static str, params: Value) -> Receiver<Result<Value, String>> {
     let (answer, answered) = mpsc::channel();
     let control = app.control.clone();
+    let asked = params.clone();
+    let before = rusterm::control::handed_on(&asked);
     std::thread::spawn(move || {
+        // The first text is slow on its way, so a late one is always tested.
+        if params["text"] == "one" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let sent = rusterm::control::send_request(&control, method, params);
         let _ = answer.send(sent.map_err(|error| error.to_string()));
     });
-    // The next command comes after this one.
-    std::thread::sleep(Duration::from_millis(30));
+    // The next command comes after this one is in the window's queue.
+    let deadline = Instant::now() + PATIENCE;
+    while rusterm::control::handed_on(&asked) == before {
+        assert!(
+            Instant::now() < deadline,
+            "{method} {asked} did not reach the window: {:?}",
+            answered.try_recv()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     answered
 }
 
@@ -77,7 +91,14 @@ fn commands_that_waited_are_done_once_and_in_their_order() {
         );
         assert_eq!(answer(&mut app, &first)["sent"], true);
         assert_eq!(answer(&mut app, &second)["sent"], true);
-        assert_eq!(got(&app, 0, "got-two"), ["got-one", "got-two"], "{hold:?}");
+        // A command that was done twice is typed before this later one.
+        let end = send(&app, "tab.send", line("end"));
+        assert_eq!(answer(&mut app, &end)["sent"], true);
+        assert_eq!(
+            got(&app, 0, "got-end"),
+            ["got-one", "got-two", "got-end"],
+            "{hold:?}"
+        );
     }
 }
 
@@ -89,6 +110,16 @@ fn a_program_that_ended_meanwhile_is_shown_as_ended() {
         app.settle();
         // The end of the input ends the program of the tab in view.
         app.direct.write_user(1, b"\x04").expect("write");
+        // It has ended before the hold begins, however slow the shell is.
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let sessions = app.direct.status().expect("status").sessions;
+            if sessions.iter().any(|s| s.id == 1 && s.exit.is_some()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no end: {sessions:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(hold);
         let deadline = Instant::now() + PATIENCE;
         loop {
