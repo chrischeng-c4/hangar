@@ -99,6 +99,14 @@ impl SlowDaemon {
         self.held.1.notify_all();
     }
 
+    /// Tells the window something, as `rustermd` does to a subscriber.
+    pub fn push(&self, value: &serde_json::Value) {
+        let line = format!("{value}\n");
+        for stream in &mut self.held.0.lock().unwrap().subscribers {
+            let _ = stream.write_all(line.as_bytes());
+        }
+    }
+
     /// Ends the connection of the next request of this kind.
     pub fn cut(&self, op: &str, when: Cut) {
         self.held.0.lock().unwrap().cut.push((op.to_owned(), when));

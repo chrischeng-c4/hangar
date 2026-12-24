@@ -132,6 +132,16 @@ pub(crate) enum Answer {
         folder: Result<(PathBuf, WorktreeLayout), &'static str>,
     },
     Picked(PathBuf),
+    /// The main checkout of the repository that holds the folder of a workspace.
+    Checkout {
+        folder: PathBuf,
+        main: PathBuf,
+    },
+    /// Whether a profile may be removed, for the question with this number.
+    ProfileIdle(u64, Result<(), String>),
+    /// The switch of the telemetry panel with this number has arrived, or was
+    /// given up.
+    Switched(u64),
 }
 
 /// The stable DOM ID of the Folder text field in the "New workspace" dialog.
@@ -158,6 +168,8 @@ pub(crate) struct Form {
     chosen: Option<usize>,
     /// Why the folder cannot be used.
     pub error: Option<&'static str>,
+    /// The main checkout of the folder that the workspace has.
+    pub checkout: Option<PathBuf>,
     /// Create/Save was asked for and the folder is being looked at.
     pub checking: bool,
     /// Where keyboard focus was before opening the dialog (e.g. `workspace-filter`).

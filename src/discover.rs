@@ -67,8 +67,26 @@ pub struct RepoEntry {
     pub not_started_tab_ids: Vec<String>,
 }
 
+thread_local! {
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has looked at a folder in a build with debug
+/// assertions. The thread that draws the window must not: a disk can be late.
+#[doc(hidden)]
+pub fn looks_of_this_thread() -> usize {
+    LOOKS.get()
+}
+
+fn note_look() {
+    if cfg!(debug_assertions) {
+        LOOKS.set(LOOKS.get() + 1);
+    }
+}
+
 /// Fast zero-spawn classification of `root` as `"repo"`, `"group"`, or `"folder"`.
 pub fn workspace_kind(root: &Path) -> &'static str {
+    note_look();
     let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if has_dot_git(&root_canon) {
         return "repo";
@@ -102,6 +120,7 @@ pub fn workspace_kind(root: &Path) -> &'static str {
 ///   `kind = "group"`, listing each child repo with its path and branch.
 /// - Else: `kind = "folder"`.
 pub fn discover_workspace(root: &Path) -> Discovery {
+    note_look();
     let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if let Some((main_checkout, common_git_dir)) = resolve_repo_dirs(&root_canon) {
         let worktrees = discover_worktrees(&root_canon, main_checkout.as_deref(), &common_git_dir);
@@ -219,7 +238,8 @@ pub(crate) fn layout_of_main(main: &Path) -> WorktreeLayout {
 
 /// The main checkout of the repository that holds `folder`. For a worktree of
 /// a bare repository it is that worktree.
-fn main_checkout(folder: &Path) -> Result<PathBuf, String> {
+pub(crate) fn main_checkout(folder: &Path) -> Result<PathBuf, String> {
+    note_look();
     let canon_input = fs::canonicalize(folder).map_err(|err| {
         format!(
             "repository path {} is not accessible: {err}",

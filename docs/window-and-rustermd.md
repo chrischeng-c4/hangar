@@ -147,7 +147,7 @@ Kept input is not saved. Whenever it is dropped, one line goes to the log with t
 
 ## Control commands (part 3)
 
-A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status`, `workspace list` and the like) answer from the mirror at once, with no request.
+A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status` and the like) answer from the mirror at once, with no request. `workspace list` and the other commands that answer with a workspace need a worker for one thing, the kind of its folder.
 
 - Answers and errors keep their text.
 - Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
@@ -193,6 +193,19 @@ It opens at once, with its text field and what the window knows: the last result
 
 While a worktree is made, a second Enter does nothing. Escape closes the picker, git goes on, and no tab opens after that.
 
+## Small waits (part 4, first step)
+
+These do not start a shell, so they need no state "starting". Nothing new is seen.
+
+**The switches of the telemetry panel** go to one background thread, which sends them in the order in which they were made. Of two values for the same switch that still wait, only the newer one is sent. A reset is always sent. Until the answer is there, the panel shows what was pressed and not an older value that `rustermd` tells meanwhile, so the next press starts from the right one. One piece of news after the answer can still be from before it; the next one counts, also when rush has refused the switch. A window that closes gives them the same last second as the layout.
+
+**Removing a profile.** A worker asks `rustermd` whether an agent of the profile still works. Nothing is removed before the answer is there. Then the window looks again, because a tab can have been opened in the meantime: the same conditions hold as at the press. The profile is removed only when the question is still open for the same profile. Cancel and Esc take the removal back. While the answer is on its way, a second press does nothing.
+
+**Two looks at the disk.** They had no limit, so a network drive that does not answer stopped the window.
+
+- `kind` in the answers of the `workspace` commands is found out by the control worker. The command itself is carried out in the window as before. When the disk does not answer, only the caller waits, until its time-out.
+- The path of a new worktree in the workspace settings comes from a look on a thread, once when the settings open. The line is there when the answer is. Another choice of "Worktree location" changes it without the disk.
+
 ## Every call from the window thread to rustermd or git
 
 | Call | Where it comes from | New way | Part |
@@ -215,8 +228,11 @@ While a worktree is made, a second Enter does nothing. Escape closes the picker,
 | `spawn_session` | `tab open`, `ws create`, `tab reopen`, a command for a tab without a shell | control worker, then attached | 3 B |
 | `spawn_session` | new tab (also a chosen row of the tab picker, and the shell after ⌘W closed the last tab of a workspace), new workspace, ⌘⇧T, Start again and Try again, a saved tab that is shown | worker; the tab is there at once in the state "starting" and, without a conversation to resume, [keeps what is typed](#new-tabs-by-mouse-or-key-part-b2) until its shell runs | 4 |
 | `save_layout`, `set_auto_nudge` | every change of tab, every change of the status of an agent | a background thread for each, only the newest value | 1 |
-| `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4 |
-| `pipeline` (`CheckIdle`) | removing a profile | worker | 4 |
+| `set_telemetry_open`, `set_gate`, `set_debug`, `reset_stats` | telemetry panel | a background thread, in order | 4, first step |
+| `pipeline` (`CheckIdle`) | removing a profile | worker, then a second look in the window | 4, first step |
+| the kind of a folder, which only reads files | `workspace list` and other `workspace` commands | control worker | 4, first step |
+| the check of a folder and its worktree layout, which only read files | `workspace create`, and `workspace update` with a new folder | control worker | 3 B for `create`, then `update` |
+| the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
@@ -313,6 +329,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - A paste, a send and a button on a screen that is late or was never read; a copy in one tab and a paste in another; a subscription that broke (`tests/window_late.rs`).
 - Control commands with late answers: `tab read`, `ws discover` and `tab send` do not stop the window, a text is "sent" only when it is written, and what a caller gave up is not carried out later (`tests/control_waits.rs`).
 - Commands that start a shell, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). The tab picker: `tests/quick_tabs.rs`. A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
+- The telemetry switches, removing a profile, and the two looks at the disk (`tests/small_waits.rs`).
 - New tabs by mouse or key with a `rustermd` that takes 2 s: each action is answered in less than 100 ms, the window thread makes no request, and what is typed right after it arrives in the new tab in order; and each row of the table above (`tests/new_tabs.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
