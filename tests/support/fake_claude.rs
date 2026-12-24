@@ -56,6 +56,8 @@ pub struct FakeClaude {
     pub status_line: Option<&'static str>,
     /// How often `Ctrl+S` was pressed.
     pub stash_keys: usize,
+    /// How many letters the cursor stands before the end of the text.
+    pub back: usize,
     pastes: Vec<(String, String)>,
 }
 
@@ -88,6 +90,7 @@ impl Default for FakeClaude {
             offers: None,
             status_line: None,
             stash_keys: 0,
+            back: 0,
             pastes: Vec::new(),
         }
     }
@@ -160,12 +163,27 @@ impl FakeClaude {
                 left = after.to_owned();
                 continue;
             }
+            // Other arrows and a report of the focus change nothing here.
+            let silent = ["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[I"];
+            if let Some(key) = silent.iter().find(|key| left.starts_with(**key)) {
+                let letters = self.text.chars().count();
+                self.back = match *key {
+                    "\x1b[D" => (self.back + 1).min(letters),
+                    "\x1b[C" => self.back.saturating_sub(1),
+                    _ => self.back,
+                };
+                left.drain(..key.len());
+                continue;
+            }
             let key = left.remove(0);
             self.press(key);
         }
     }
 
     fn press(&mut self, key: char) {
+        if matches!(key, '\x13' | '\r') {
+            self.back = 0;
+        }
         match key {
             _ if self.question && !self.has_text() => {
                 self.sent.push(format!("ANSWER {key:?}"));
@@ -205,7 +223,14 @@ impl FakeClaude {
             }
             _ if self.normal_mode => {}
             '!' if self.text.is_empty() && !self.shell => self.shell = true,
-            key => self.text.push(key),
+            // It opens a help, which is not drawn here.
+            '?' if !self.has_text() => {}
+            key => {
+                let before = self.text.chars().count() - self.back;
+                let at = self.text.char_indices().nth(before);
+                self.text
+                    .insert(at.map_or(self.text.len(), |(at, _)| at), key);
+            }
         }
     }
 
@@ -276,7 +301,10 @@ impl FakeClaude {
                 };
                 lines.push(format!("{sign} {line}"));
             }
-            let end = body.last().map_or(0, |line| line.chars().count());
+            let end = body.last().map_or(0, |line| {
+                let before = line.chars().count().saturating_sub(self.back);
+                line.chars().take(before).map(width).sum()
+            });
             cursor = Some((lines.len(), end + 3));
             if let (true, Some(rest)) = (self.inline, self.offers) {
                 let line = lines.last_mut().expect("the box");
@@ -318,7 +346,7 @@ impl FakeClaude {
 
     /// The rows of the draft, broken at the width of the box.
     fn body(&self) -> Vec<String> {
-        let width = self.columns - 3;
+        let columns = self.columns - 3;
         let mut rows = Vec::new();
         let mut text = self.text.clone();
         while let (true, Some(at)) = (self.drops_joined, text.find('\u{200d}')) {
@@ -326,12 +354,31 @@ impl FakeClaude {
             text.remove(at);
         }
         for line in text.split('\n') {
-            let letters: Vec<char> = line.chars().collect();
-            if letters.is_empty() {
-                rows.push(String::new());
+            let (mut row, mut used) = (String::new(), 0);
+            for letter in line.chars() {
+                if used + width(letter) > columns {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                row.push(letter);
+                used += width(letter);
             }
-            rows.extend(letters.chunks(width).map(|row| row.iter().collect()));
+            rows.push(row);
         }
         rows
+    }
+}
+
+/// How many columns the terminal gives a letter.
+fn width(letter: char) -> usize {
+    match letter {
+        '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{1f300}'..='\u{1faff}' => 2,
+        _ => 1,
     }
 }

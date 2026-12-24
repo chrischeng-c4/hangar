@@ -815,6 +815,8 @@ mod tests {
         /// How long the program needs to draw, and what it drew when.
         lag: Duration,
         drawn: Vec<(Instant, FakeClaude)>,
+        /// It draws nothing before.
+        hangs_until: Option<Instant>,
         /// The sender goes away in the first pause.
         leaves: Option<Arc<AtomicBool>>,
     }
@@ -825,6 +827,7 @@ mod tests {
             Self {
                 drawn: vec![(time, claude.clone())],
                 lag: Duration::from_millis(8),
+                hangs_until: None,
                 claude,
                 typed: 7,
                 half: false,
@@ -888,7 +891,8 @@ mod tests {
             }
             // The first one was there before.
             let mut seen = self.drawn.iter().skip(1);
-            let seen = seen.rfind(|(at, _)| *at + self.lag <= self.time);
+            let hangs = self.hangs_until.is_some_and(|until| self.time < until);
+            let seen = seen.rfind(|(at, _)| !hangs && *at + self.lag <= self.time);
             let claude = &seen.unwrap_or(&self.drawn[0]).1;
             let screen = self.screen.clone().unwrap_or_else(|| claude.screen());
             let (columns, rows) = (self.claude.columns as u16, self.claude.rows as u16);
@@ -976,6 +980,233 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// All of them are clearly later than two looks at the box are apart.
+    const LATE: [u64; 4] = [200, 400, 900, 1300];
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn letters_that_are_drawn_late_are_a_draft() {
+        let long = "a\nb\nc\nd\ne\nf";
+        for lag in LATE {
+            for keys in [
+                &["o", "k"][..],
+                &["!", "l", "s"],
+                &["標題", "一"],
+                &["cafe", "\u{301}"],
+                &["o", "k", " "],
+                &["\x1b[200~see this\x1b[201~"],
+                &["\x1b[200~1\n2\n3\n4\n5\n6\x1b[201~"],
+                &["\x1b[200~1\n2\n3\n4\n5\n6\x1b[201~", "x", "y"],
+            ] {
+                for text in ["ok then", long] {
+                    let mut tab = Model::new(FakeClaude::default());
+                    tab.lag = ms(lag);
+                    keys.iter().for_each(|key| tab.user(key));
+                    let draft = tab.claude.draft();
+                    let answer = tab.send(text);
+                    let what = format!("{lag} ms, {keys:?}, {text:?}");
+                    assert_eq!(answer, Answer::Sent(Draft::Restored), "{what}");
+                    assert_eq!(tab.claude.sent, [text], "{what}");
+                    assert_eq!(tab.claude.draft(), draft, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The box does not tell them from what was there before.
+    #[test]
+    fn a_blank_or_an_emoji_that_is_drawn_late_is_a_draft() {
+        for lag in [200, 400, 900] {
+            for key in [" ", "👍"] {
+                let mut tab = Model::new(FakeClaude::default());
+                tab.lag = ms(lag);
+                tab.user(key);
+                let answer = tab.send("hi");
+                assert_eq!(answer, Answer::Sent(Draft::Restored), "{lag} {key:?}");
+                assert_eq!(tab.claude.sent, ["hi"], "{lag} {key:?}");
+                assert_eq!(tab.claude.draft(), key);
+            }
+        }
+    }
+
+    #[test]
+    fn letters_that_are_not_drawn_at_all_stop_the_message() {
+        for keys in ["ok", "o", "標題", "\x1b[200~1\n2\n3\n4\n5\n6\x1b[201~"] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.lag = Duration::from_secs(3600);
+            tab.user(keys);
+            let start = tab.time;
+            let answer = tab.send("hi");
+            assert!(tab.writes.is_empty(), "{keys:?}: {:?}", tab.writes);
+            let Answer::Not { why, stashed } = answer else {
+                panic!("sent");
+            };
+            assert!(why.passes() && !stashed, "{keys:?}: {why:?}");
+            let reason = answer.reason().unwrap();
+            assert!(
+                reason.contains("not to be seen in the input box"),
+                "{reason}"
+            );
+            // The keys behind it wait for so long.
+            assert!(tab.time - start < ms(1800), "{:?}", tab.time - start);
+        }
+    }
+
+    /// The box ends with the second `abc` before it is drawn.
+    #[test]
+    fn a_text_that_was_typed_before_is_no_proof() {
+        for lag in [200, 400, 900] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.lag = ms(lag);
+            tab.user("my abc");
+            tab.time += Duration::from_secs(5);
+            tab.user("\x13");
+            tab.user("abc");
+            assert_eq!(tab.send("hi"), not(Why::TwoDrafts), "{lag}");
+            assert_eq!(tab.claude.stash, Some(("my abc".into(), false)));
+            assert_eq!(tab.claude.draft(), "abc");
+            assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+        }
+    }
+
+    #[test]
+    fn a_letter_that_switches_the_box_is_waited_for() {
+        for lag in LATE {
+            for (key, why) in [("!", Why::ShellMode), ("/", Why::Menu), ("@src", Why::Menu)] {
+                let mut tab = Model::new(FakeClaude::default());
+                tab.lag = ms(lag);
+                tab.user(key);
+                assert_eq!(tab.send("ls"), not(why), "{lag} {key}");
+                assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_broken_into_rows_is_found() {
+        for (columns, keys) in [
+            (24, "one two three four five six seven eight"),
+            (24, "標題一二三四五六七八九十甲乙丙丁"),
+            (25, "a標題一二三四五六七八九十甲乙丙丁"),
+        ] {
+            let mut claude = FakeClaude::default();
+            claude.columns = columns;
+            let mut tab = Model::new(claude);
+            tab.lag = ms(400);
+            keys.chars().for_each(|key| tab.user(&key.to_string()));
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::Restored), "{keys}");
+            assert_eq!(tab.claude.sent, ["hi"], "{keys}");
+            assert_eq!(tab.claude.draft(), keys);
+        }
+    }
+
+    /// Only its end is in view, so nobody sees the letters in front of it, or
+    /// that the box is in shell mode.
+    #[test]
+    fn a_tall_message_behind_letters_of_a_claude_that_hangs_gets_no_enter() {
+        let tall = format!("{}\nb\nc\nd", "word ".repeat(150));
+        for key in ["!", "ok"] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.hangs_until = Some(tab.time + ms(11_500));
+            tab.user(key);
+            tab.time += Duration::from_secs(11);
+            assert!(matches!(tab.send(&tall), Answer::Not { .. }), "{key}");
+            assert!(tab.claude.sent.is_empty(), "{key}: {:?}", tab.claude.sent);
+        }
+    }
+
+    /// In the normal mode of vim they are commands.
+    #[test]
+    fn letters_that_draw_nothing_stop_a_message_only_for_some_seconds() {
+        for (normal_mode, key) in [(true, "j"), (false, "?")] {
+            let mut claude = FakeClaude::default();
+            claude.normal_mode = normal_mode;
+            let mut tab = Model::new(claude);
+            tab.user(key);
+            assert!(matches!(tab.send("hi"), Answer::Not { .. }), "{key}");
+            assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+            tab.time += Duration::from_secs(11);
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None), "{key}");
+            assert_eq!(tab.claude.sent, ["hi"]);
+        }
+    }
+
+    /// `Ctrl+S` in a box that is empty by then would bring back a stash.
+    #[test]
+    fn a_deletion_that_is_drawn_late_is_waited_for() {
+        for lag in [200, 400, 900] {
+            let mut tab = Model::new(FakeClaude::with_draft("x"));
+            tab.lag = ms(lag);
+            tab.user("\x7f");
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None), "{lag}");
+            assert_eq!(tab.claude.sent, ["hi"]);
+            assert_eq!(tab.claude.stash_keys, 0);
+        }
+    }
+
+    #[test]
+    fn an_enter_or_a_stash_of_the_user_that_is_drawn_late_is_waited_for() {
+        for lag in [200, 400, 900] {
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            tab.lag = ms(lag);
+            tab.user("\r");
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None), "{lag}");
+            assert_eq!(tab.claude.sent, ["my draft", "hi"]);
+            assert_eq!(tab.claude.stash_keys, 0);
+
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            tab.lag = ms(lag);
+            tab.user("\x13");
+            tab.user("x");
+            assert_eq!(tab.send("hi"), not(Why::TwoDrafts), "{lag}");
+            assert_eq!(tab.claude.stash, Some(("my draft".into(), false)));
+            assert_eq!(tab.claude.draft(), "x");
+        }
+    }
+
+    /// How long it takes to send `hi`.
+    fn takes(tab: &mut Model) -> Duration {
+        let start = tab.time;
+        assert!(matches!(tab.send("hi"), Answer::Sent(_)));
+        tab.time - start
+    }
+
+    #[test]
+    fn a_key_that_draws_nothing_delays_a_message_by_a_second_at_most() {
+        let usual = takes(&mut Model::new(FakeClaude::default()));
+        for key in ["\x1b[A", "\x1b[C"] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.user(key);
+            let time = takes(&mut tab);
+            assert!(time > ms(1000) && time <= usual + ms(1000), "{time:?}");
+            // It is not waited for again.
+            assert_eq!(takes(&mut tab), usual);
+        }
+        // Reports of the focus and the mouse are no keys.
+        for report in ["\x1b[I", ""] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.user(report);
+            assert_eq!(takes(&mut tab), usual, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn letters_that_are_in_the_box_do_not_delay_a_message() {
+        let usual = takes(&mut Model::new(FakeClaude::with_draft("my draft")));
+        // In the middle of the text too.
+        for (before, draft) in [("", "my draft ok"), ("\x1b[D\x1b[D", "my dra okft")] {
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            tab.user(before);
+            tab.user(" ok");
+            let time = takes(&mut tab);
+            assert!(time <= usual + ms(150), "{time:?}, not {usual:?}");
+            assert_eq!(tab.claude.draft(), draft);
         }
     }
 
