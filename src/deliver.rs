@@ -2,6 +2,7 @@
 //! The rules are in `docs/message-and-draft.md`.
 
 use std::io;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::control::Call;
@@ -268,19 +269,13 @@ pub(crate) fn steps(text: &str, paste: bool, enter: bool, now: &Now) -> Steps {
 /// Tries until the message is sent, or until it is clear that it will not be.
 /// It waits, so the thread that draws does not call it.
 pub(crate) fn deliver(to: &dyn SessionTransport, message: &Message) -> Answer {
-    deliver_until(to, message, Instant::now(), &mut || {})
+    deliver_until(to, message, Instant::now())
 }
 
-/// The same, until `end` when that is later. `before` runs before each try.
-pub(crate) fn deliver_until(
-    to: &dyn SessionTransport,
-    message: &Message,
-    end: Instant,
-    before: &mut dyn FnMut(),
-) -> Answer {
+/// The same, until `end` when that is later.
+pub(crate) fn deliver_until(to: &dyn SessionTransport, message: &Message, end: Instant) -> Answer {
     let end = end.max(Instant::now() + WAITS);
     loop {
-        before();
         let answer = to.deliver(message.clone());
         match answer {
             Answer::Not { why, .. } if why.passes() && Instant::now() < end => {
@@ -333,9 +328,22 @@ pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Resul
     }
 }
 
-pub(crate) fn works(now: &Now) -> bool {
+fn works(now: &Now) -> bool {
     let status = now.status.as_ref();
     status.is_some_and(|status| status.state == State::Working)
+}
+
+/// Says for the next text whether Claude Code is at work without this one. Only
+/// the look that the Enter or the held keys are based on says it: in an older
+/// one it may not have begun yet (#326).
+fn note_work(message: &Message, now: &Now) {
+    message.call.idle.store(!works(now), Ordering::Release);
+}
+
+/// Whether Claude Code was at work before the Enter of this message, or before
+/// its keys. When neither was typed nobody knows, and it counts as working.
+pub(crate) fn worked(message: &Call) -> bool {
+    !message.idle.load(Ordering::Acquire)
 }
 
 /// How far a message is.
@@ -476,6 +484,7 @@ fn attempt(
     let Some(there) = there.filter(whole) else {
         return Ok(Err(Why::NotShown));
     };
+    note_work(message, &now);
     course.entered = true;
     tab.write(ENTER)?;
     // Another text is not enough: it can be a new line or a suggestion.
@@ -686,6 +695,7 @@ fn keys(
         (true, false) => Steps::new(),
         _ => steps(&message.text, message.paste, enter, &now),
     };
+    note_work(message, &now);
     course.typed = true;
     for (pause, bytes) in writes {
         tab.pause(pause)?;
@@ -858,6 +868,12 @@ mod tests {
         hangs_until: Option<Instant>,
         /// The sender goes away in the first pause.
         leaves: Option<Arc<AtomicBool>>,
+        /// How often it was looked at, and in which look the program is at work
+        /// for the first time. A question is answered by then.
+        looks: usize,
+        works_from: Option<usize>,
+        /// How many writes there were before that look.
+        worked_after: Option<usize>,
     }
 
     impl Model {
@@ -879,6 +895,9 @@ mod tests {
                 prompt: false,
                 scrolled: 0,
                 leaves: None,
+                looks: 0,
+                works_from: None,
+                worked_after: None,
             }
         }
 
@@ -954,6 +973,14 @@ mod tests {
 
     impl Tab for Model {
         fn look(&mut self) -> io::Result<Now> {
+            self.looks += 1;
+            if self.works_from == Some(self.looks) {
+                self.worked_after = Some(self.writes.len());
+                let drawn = self.drawn.iter_mut().map(|(_, claude)| claude);
+                for claude in drawn.chain([&mut self.claude]) {
+                    (claude.question, claude.working) = (false, true);
+                }
+            }
             if self.broken_after.is_some_and(|n| self.writes.len() >= n) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
@@ -1861,6 +1888,104 @@ mod tests {
         assert_eq!(outlives(&mut tab, true), (STAYS, Ok(())));
         let mut tab = Model::new(FakeClaude::with_draft("my draft"));
         assert_eq!(outlives(&mut tab, false), (STAYS, Ok(())));
+    }
+
+    /// Tries until it is over, and says what the text knows of the work before.
+    fn note_of(tab: &mut Model, text: &str, whom: For) -> (Answer, bool) {
+        let message = Message {
+            whom,
+            ..message(text)
+        };
+        for _ in 0..20 {
+            let answer = try_now(tab, &message);
+            if !matches!(answer, Answer::Not { why, .. } if why.passes()) {
+                return (answer, worked(&message.call));
+            }
+            tab.time += NEXT_TRY;
+        }
+        panic!("{text:?} is tried again and again");
+    }
+
+    /// Claude Code begins to work in each look in turn (#326). Before the Enter
+    /// it is no sign that it has outlived the text, and after it, it is one.
+    #[test]
+    fn only_work_that_begins_after_the_enter_is_a_sign_of_life() {
+        let keys = For::ClaudeKeys { enter: false };
+        for (text, whom) in [("exit", For::Claude), ("", KEYS), ("\x04", keys)] {
+            for asks in [false, true] {
+                let (mut before, mut after) = (0, 0);
+                // While it asks, no text goes in, so it has to answer soon.
+                for look in 1..=if asks { 3 } else { 9 } {
+                    let what = format!("{text:?}, asks: {asks}, look {look}");
+                    let mut claude = FakeClaude::default();
+                    claude.question = asks;
+                    if whom == KEYS {
+                        claude.text = "exit".into();
+                    }
+                    let mut tab = Model::new(claude);
+                    tab.works_from = Some(look);
+                    let (answer, worked) = note_of(&mut tab, text, whom);
+                    assert_eq!(answer, Answer::Sent(Draft::None), "{what}");
+                    let last = tab.writes.len();
+                    let early = tab.worked_after.is_some_and(|writes| writes < last);
+                    assert_eq!(worked, early, "{what}");
+                    *if early { &mut before } else { &mut after } += 1;
+                    // Now it works in any case.
+                    tab.works_from = Some(tab.looks + 1);
+                    tab.writes.clear();
+                    let waits = if early { STAYS } else { Duration::ZERO };
+                    assert_eq!(outlives(&mut tab, worked), (waits, Ok(())), "{what}");
+                }
+                assert!(
+                    before > 0 && (asks || after > 0),
+                    "{text:?} {before} {after}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_got_no_enter_says_nothing_about_the_work() {
+        let mut ignores = FakeClaude::default();
+        ignores.ignores_paste = true;
+        let mut asks = FakeClaude::default();
+        asks.asks_after_paste = true;
+        for (claude, why) in [(ignores, Why::NotShown), (asks, Why::QuestionCame)] {
+            let mut tab = Model::new(claude);
+            assert_eq!(note_of(&mut tab, "hi", For::Claude), (not(why), true));
+        }
+        let mut tab = Model::new(FakeClaude::default());
+        assert_eq!(
+            note_of(&mut tab, "\x1b", For::Claude),
+            (not(Why::NoText), true)
+        );
+        tab.broken_after = Some(0);
+        assert_eq!(
+            note_of(&mut tab, "hi", For::Claude),
+            (not(Why::NoAnswer), true)
+        );
+    }
+
+    /// A Claude Code that was at work before the text, and asks again and again:
+    /// it is alive, and the next text waits until it has worked for a while.
+    #[test]
+    fn a_question_that_comes_back_delays_the_next_text_and_does_not_refuse_it() {
+        let mut works = FakeClaude::default();
+        works.working = true;
+        let mut asks = works.clone();
+        asks.question = true;
+        let mut tab = Model::new(works.clone());
+        let start = tab.time;
+        let after = Duration::from_millis;
+        for (at, claude) in [(500, &asks), (1500, &works), (3000, &asks), (4000, &works)] {
+            tab.drawn.push((start + after(at), claude.clone()));
+        }
+        let (time, answer) = outlives(&mut tab, true);
+        assert_eq!(answer, Ok(()));
+        assert!(
+            time >= after(4000) + STAYS && time <= after(4000) + STAYS + 2 * NEXT_TRY,
+            "{time:?}"
+        );
     }
 
     #[test]
