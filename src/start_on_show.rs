@@ -118,6 +118,11 @@ impl Session {
             .any(|id| claude_session::is_valid_session_id(id))
     }
 
+    /// Whether the conversation of the tab was seen in it, and not its end.
+    pub(crate) fn runs_its_own(&self) -> bool {
+        self.claude_session_id.is_some() && !self.resume_pending
+    }
+
     /// A saved Claude tab in which nothing runs yet.
     pub(crate) fn not_started(&self) -> bool {
         self.live.is_none()
@@ -172,7 +177,11 @@ impl Rusterm {
         for place in self.also_holding() {
             let tab = self.tab_mut(place);
             if tab.live.is_none() {
+                // Another one that it waits for is still its own to resume.
+                let own = tab.claude_session_id.clone();
+                let other = tab.waiting_claude_session_id.take();
                 resume_once::leave_the_conversation(tab);
+                tab.waiting_claude_session_id = other.filter(|other| own.as_ref() != Some(other));
             }
         }
         for place in self.waiting_for_another() {
@@ -264,6 +273,7 @@ impl Rusterm {
                 let waits = tab.waiting_claude_session_id.as_ref();
                 let Some(id) = waits
                     .filter(|id| tab.live.is_some() && Some(*id) != tab.claude_session_id.as_ref())
+                    .filter(|_| !tab.runs_its_own())
                 else {
                     continue;
                 };

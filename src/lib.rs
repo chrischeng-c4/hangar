@@ -719,6 +719,13 @@ pub struct Session {
     /// A conversation that was not resumed because it may still run. It is
     /// kept until the tab takes it up.
     pub waiting_claude_session_id: Option<String>,
+    /// The conversation that the tab took up while its profile was not seen
+    /// signed in: it waits again when its Claude ends before that. Another one
+    /// of the tab waits meanwhile. For this run.
+    taken_up_early: Option<String>,
+    /// What the Claude in the tab was told to resume, once that was counted:
+    /// after a `/resume` or `/clear` it says nothing any more. For this run.
+    counted_resume: Option<String>,
     /// Active or restored Claude Code / user session name (e.g. from `/rename`), if any.
     pub session_name: Option<String>,
     /// The last session name the tab had, for Start Claude.
@@ -773,6 +780,8 @@ impl Session {
             last_active_seq: 0,
             claude_session_id: None,
             waiting_claude_session_id: None,
+            taken_up_early: None,
+            counted_resume: None,
             session_name: None,
             former_name: None,
             tty_parent: None,
@@ -2453,7 +2462,11 @@ impl Rusterm {
                     return false;
                 }
                 let next = resolved_session_update(session, exit, report, detected_claude);
-                if self.takes_up_waiting(session, detected_claude) {
+                let resumed = detected_claude.and_then(|info| info.resumed.as_ref());
+                if self.takes_up_waiting(session, detected_claude)
+                    || self.notice_is_over(session, detected_claude)
+                    || session.counted_resume.as_ref() != resumed
+                {
                     return true;
                 }
                 (
@@ -2490,9 +2503,12 @@ impl Rusterm {
     /// waits for, and may forget it. A custom profile must have been seen
     /// signed in: until then the next start tries again.
     fn takes_up_waiting(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
-        let signed_in =
-            self.profile.id == profiles::DEFAULT || self.signed_in.contains(&self.profile.id);
-        signed_in && self.shows_waiting(tab, detected)
+        self.is_signed_in(&self.profile.id) && self.shows_waiting(tab, detected)
+    }
+
+    /// Whether the profile needs no sign-in, or was seen signed in.
+    pub(crate) fn is_signed_in(&self, profile: &str) -> bool {
+        profile == profiles::DEFAULT || self.signed_in.contains(profile)
     }
 
     fn shows_waiting(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
@@ -2505,16 +2521,35 @@ impl Rusterm {
         let Some(info) = detected else {
             return false;
         };
+        if info.id == *id {
+            return true;
+        }
+        // Only a conversation that is new in the tab says more than its id.
+        if tab.claude_session_id.as_deref() == Some(info.id.as_str()) {
+            return false;
+        }
         let resumed = info.resumed.as_deref();
-        info.id == *id
-            || resumed.is_some_and(|from| claude_session::names(from, id))
-            // The chain is read only for a conversation that is new in the tab.
-            || tab.claude_session_id.as_deref() != Some(info.id.as_str())
-                && resume_guard::Guard::transcripts_of(
-                    &resume_guard::Places::current(),
-                    &self.profile.id,
-                )
-                .takes_up(id, &info.id, resumed)
+        let resumed = resumed.filter(|_| tab.counted_resume != info.resumed);
+        resumed.is_some_and(|from| claude_session::names(from, id))
+            || self.leads_to(id, &info.id, resumed)
+    }
+
+    /// Whether the conversation `id` went on in `seen`, or in what a process
+    /// was told to resume.
+    fn leads_to(&self, id: &str, seen: &str, resumed: Option<&str>) -> bool {
+        let places = resume_guard::Places::current();
+        let mut guard = resume_guard::Guard::transcripts_of(&places, &self.profile.id);
+        guard.takes_up(id, seen, resumed)
+    }
+
+    /// The conversation of the tab that waits on when the tab takes up the
+    /// other one. None when it went on in what the tab shows now.
+    fn other_of_two(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> Option<String> {
+        let own = tab.claude_session_id.as_ref()?;
+        let two = tab.waiting_claude_session_id.as_ref() != Some(own);
+        let waits =
+            two && self.shows_waiting(tab, detected) && !self.leads_to(own, &detected?.id, None);
+        waits.then(|| own.clone())
     }
 
     /// Asks once whether the profile of a tab is signed in, when only that
@@ -2524,7 +2559,7 @@ impl Rusterm {
         let session = &self.workspaces[ws].sessions[tab];
         if self.signed_in.contains(&id)
             || !self.may_ask_sign_in(&id, Instant::now())
-            || !self.shows_waiting(session, detected)
+            || !self.wants_sign_in(session, detected)
         {
             return;
         }
@@ -2540,6 +2575,11 @@ impl Rusterm {
             let ok = auth::Job::Check.execute(&binding).is_ok();
             tx.send((binding.profile_id, ok));
         });
+    }
+
+    /// Whether an id of the tab depends on the sign-in of its profile.
+    fn wants_sign_in(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
+        self.shows_waiting(tab, detected) || detected.is_some() && tab.taken_up_early.is_some()
     }
 
     fn may_ask_sign_in(&self, profile: &str, now: Instant) -> bool {
@@ -2562,8 +2602,10 @@ impl Rusterm {
                 continue;
             }
             for tab in desk.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
-                if tab.waiting_claude_session_id == tab.claude_session_id {
-                    tab.waiting_claude_session_id = None;
+                let early = tab.taken_up_early.take();
+                let waiting = &mut tab.waiting_claude_session_id;
+                if *waiting == tab.claude_session_id || early.is_some() && *waiting == early {
+                    *waiting = None;
                 }
             }
         }
@@ -2603,18 +2645,25 @@ impl Rusterm {
             let name_changed = prev_name != next.session_name;
             let seq = status_changed.then(|| self.next_activity_seq());
             let now = (self.clock)();
-            let taken_up =
-                self.takes_up_waiting(&self.workspaces[ws_idx].sessions[tab_idx], detected_claude);
+            // With `keep_claude` the ids stay, whatever still runs there.
+            let seen = detected_claude.filter(|_| !keep_claude);
+            let taken_up = self.takes_up_waiting(&self.workspaces[ws_idx].sessions[tab_idx], seen);
             if !taken_up {
                 self.ask_sign_in(ws_idx, tab_idx, detected_claude);
             }
+            let tab = &self.workspaces[ws_idx].sessions[tab_idx];
+            let other = self.other_of_two(tab, seen);
+            let signed_in = self.is_signed_in(&self.profile.id);
+            let early = (tab.waiting_claude_session_id.clone())
+                .filter(|_| !signed_in && self.shows_waiting(tab, seen));
+            let waits_next = other.as_ref().or(tab.waiting_claude_session_id.as_ref());
+            let has_other = waits_next.is_some_and(|next| self.holds_elsewhere(id, next));
             // The id of a profile that is not signed in stays, and the
             // conversation is in the tab all the same.
-            let tab_id = &self.workspaces[ws_idx].sessions[tab_idx].tab_id;
+            let tab_id = &tab.tab_id;
             if let Some(notice) = self.notices.get(tab_id) {
-                let tab = &self.workspaces[ws_idx].sessions[tab_idx];
                 let shows = self.shows(tab, &notice.id, detected_claude);
-                if taken_up || shows {
+                if taken_up || shows || self.notice_is_over(tab, detected_claude) {
                     let tab_id = tab_id.clone();
                     self.notices.remove(&tab_id);
                 }
@@ -2623,6 +2672,25 @@ impl Rusterm {
             let session = &mut ws.sessions[tab_idx];
             if taken_up {
                 session.waiting_claude_session_id = None;
+            }
+            if other.is_some() {
+                session.waiting_claude_session_id = other;
+            }
+            if early.is_some() {
+                session.taken_up_early = early;
+            }
+            if !keep_claude {
+                session.counted_resume = seen.and_then(|info| info.resumed.clone());
+            }
+            if next.claude_session_id.is_none() {
+                // Its Claude has ended, perhaps because there was no sign-in.
+                let early = session.taken_up_early.take();
+                let back = !signed_in && next.exit.is_none();
+                if back && early.is_some() && early != session.waiting_claude_session_id {
+                    let other = std::mem::replace(&mut session.waiting_claude_session_id, early);
+                    next.claude_session_id = other.filter(|_| !has_other);
+                    next.resume_pending = next.claude_session_id.is_some();
+                }
             }
             restart_status_clock(session, &next, now);
             session.exit = next.exit;
@@ -4860,7 +4928,9 @@ pub(crate) fn restore_closed_tab(
             &mut kept.claude_session_id,
             &mut kept.waiting_claude_session_id,
         ] {
-            let open = id.as_deref().is_some_and(|id| state.with(|h| h.holds(id)));
+            let open = id
+                .as_deref()
+                .is_some_and(|id| state.with(|h| h.shows_in_a_tab(id)));
             if open {
                 taken = true;
                 let id = id.take().unwrap_or_default();
