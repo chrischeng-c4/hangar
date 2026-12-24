@@ -1102,6 +1102,8 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let extra = UnixStream::connect(&cap_sock).unwrap();
+    // The server says no and closes at once, before this side goes on.
+    std::thread::sleep(std::time::Duration::from_millis(200));
     extra
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
