@@ -550,10 +550,10 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 | `saved_tab_session` (`lib.rs`) | Read; an id that is not safe is dropped, as today | `unsafe_waiting_id_is_dropped` |
 | `attach_listed` (`lib.rs`) | Goes to the attached tab | `waiting_id_survives_a_reattach` |
 | `attach_unlisted` (`lib.rs`) | A tab with a waiting id is not free for a match by folder | `a_waiting_tab_is_not_taken_by_folder` |
-| `resume_saved_claude_tabs` (`lib.rs`) | Without a `claude_session_id`, the waiting id is asked. With both, the newer one is resumed and the other waits on | one for each case |
-| `reopen_closed_tab_now` and the list of closed tabs (`lib.rs`) | Closing a tab keeps it in the closed entry; reopening brings it back. It ends with the entry | `waiting_id_comes_back_with_a_reopened_tab` |
+| `resume_saved_claude_tabs` (`lib.rs`) | Without a `claude_session_id`, the waiting id is asked. With both, the newer one is resumed and the other waits on. When the newer one is the one it waits for and it is not free (another tab has it, held or unknown), its own is resumed | one for each case |
+| `reopen_closed_tab_now` and the list of closed tabs (`lib.rs`) | Closing a tab keeps it in the closed entry; reopening brings it back. It ends with the entry. A reopened tab leaves an id only to a tab that **shows** that conversation, not to one that waits for it too (`shows_in_a_tab`) | `waiting_id_comes_back_with_a_reopened_tab`, `a_reopened_tab_gets_its_conversation_when_another_one_only_waits` |
 | The copy of a tab at `lib.rs` (`claude_session_id: None` for a new tab) | A new or copied tab gets none | `a_copied_tab_has_no_waiting_id` |
-| `also_holding`, `holds` (`resume_once.rs`) | Counts as held. A tab that shows the conversation comes before one that waits for it | `one_conversation_one_tab_with_a_waiting_one` |
+| `also_holding` (`resume_once.rs`) | Counts as held. A tab that shows the conversation comes before one that waits for it | `one_conversation_one_tab_with_a_waiting_one` |
 | `leave_the_conversation` (`resume_once.rs`) | Clears both | `the_tab_that_leaves_forgets_both` |
 | `holds_elsewhere`, `claim_claude`, `not_resumable` (`stop_check.rs`) | The tab that shows it takes it; the other loses the waiting id. A waiting tab is not "missing" | one for each |
 | `name_the_doubles`, removal of doubles, `has_id` (`claude_scan.rs`) | The same on the raw file, for both fields | `doubles_across_both_fields` |
@@ -575,6 +575,8 @@ Rusterm never ends a background process. Its work belongs to the user. The same 
 
 - `detect` finds a member of the chain of X; or
 - `detect` finds **any** conversation in a `claude` process that was started with `--resume` of a member of the chain. This is the case of a user who resumes and types `/clear` at once: the window may never see X itself, but the process that opened X shows that it was taken up.
+
+**A tab with two ids keeps both** ([#281](https://github.com/chrischeng-c4/rusterm/issues/281)): when the tab takes up X and has another conversation of its own, that one takes the place of X and waits. When it is an earlier part of what was taken up, it goes. In a profile that was not seen signed in (4.9), X is the tab's own one at once, so the file has both. When that Claude ends before the profile was seen signed in, X waits again and the other one is the tab's own again. The starts after it follow the rule above: the one that was written last is resumed and the other waits. So a second conversation that was only opened, and not written, gives way to the first one at the next start, once and not back and forth. A limit: that X waits again is known in memory only. After a restart of the window, or when the whole shell ends, X is forgotten in this tab when its Claude ends before the sign-in was seen, and the other one waits on. The transcript of X stays on the disk.
 
 It is not cleared while the profile is not signed in (4.9), and not by another `claude` that the user starts in the tab. Test: `resume_then_clear_before_the_next_scan_clears_the_waiting_id`.
 
@@ -843,6 +845,7 @@ How it works:
 
 - "Held" says who holds the conversation: the job id and its folder (`jobId` in the session file), or another process.
 - A window that attaches to tabs that run on asks the guard for the waiting ones too, so the notice is there after a restart of the window. A conversation that was written in the last minute is watched first, in the background, and its notice comes then.
+- **Not over the tab's own Claude** ([#257](https://github.com/chrischeng-c4/rusterm/issues/257)): a tab whose own conversation runs gets no notice about another one that it waits for, and a notice that is there goes when the conversation that was the tab's own then is seen in it. It goes on waiting, and the next start asks again. A limit: when that Claude ended while no window was open, the notice comes only at the start after. Another `claude` that the user starts in the tab does not end the notice.
 - "Resume" in the Inspector shows this notice in the tab when the guard refuses. The tab does not keep that conversation: it was only asked for, and the next start does not resume it there.
 - When a job and the terminal that sent it to the background are both open, the job is named.
 - "Resume" types only when the tab is still open after the look. A check copies no transcript into a profile.
