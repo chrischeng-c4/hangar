@@ -169,6 +169,7 @@ fn a_change_in_docs_and_design_is_only_documents() {
 
 #[test]
 fn one_other_file_and_everything_runs() {
+    let repo = Repo::new();
     for file in [
         "src/lib.rs",
         "src/docs/new.md",
@@ -196,7 +197,7 @@ fn one_other_file_and_everything_runs() {
         "docs/$(a).md",
         "docs/-a.md",
     ] {
-        let repo = Repo::new();
+        git(repo.path(), &["reset", "-q", "--hard", &repo.base]);
         repo.write("docs/new.md", "new\n");
         if file == "docs" {
             fs::remove_dir_all(repo.path().join("docs")).unwrap();
