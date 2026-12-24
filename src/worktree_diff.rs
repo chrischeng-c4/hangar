@@ -6,7 +6,7 @@
 //! configuration names is started.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,6 +46,21 @@ pub struct WorktreeDiff {
     pub total_deletions: usize,
 }
 
+/// Why there is no count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CountError {
+    /// The folder is gone, or git has no working tree there.
+    NoRepository,
+    /// A step failed or was too slow, so nothing is known about the changes.
+    Failed(String),
+}
+
+impl From<String> for CountError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
 /// How long [`inspect`] may take, all its `git` calls together.
 pub const TIME_LIMIT: Duration = Duration::from_secs(10);
 
@@ -56,6 +71,28 @@ const MOST_OUTPUT: u64 = 8 * 1024 * 1024;
 
 /// An untracked file that is larger is counted as a file, not by its lines.
 const MOST_FILE: u64 = 1024 * 1024;
+
+/// What git said, and what it ended with. There is no code after a signal.
+struct Answer {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+type Reader = std::thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
+/// Reads a pipe on a thread, so that git never waits for a reader. More than
+/// [`MOST_OUTPUT`] is an error: a part of the output gives a wrong count.
+fn read_all(pipe: impl Read + Send + 'static) -> Reader {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.take(MOST_OUTPUT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MOST_OUTPUT {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes)
+    })
+}
 
 /// A folder to read without any program that its own configuration names.
 struct Repo<'a> {
@@ -134,6 +171,8 @@ impl<'a> Repo<'a> {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "none")
+            // `is_work_tree` reads a message of git.
+            .env("LC_ALL", "C")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -150,36 +189,56 @@ impl<'a> Repo<'a> {
         cmd
     }
 
-    fn output(&self, args: &[&str], ok: &[i32]) -> Result<String, String> {
+    fn is_late(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Runs git to its end, whatever it ends with. Its messages go to
+    /// `messages`.
+    fn ask(&self, args: &[&str], messages: Stdio) -> Result<Answer, String> {
         let failed = || format!("git {} failed", args.join(" "));
+        let late = || format!("git {} took too long", args.join(" "));
+        if self.is_late() {
+            return Err(late());
+        }
         let mut child = self
             .command(args)
+            .stderr(messages)
             .spawn()
             .map_err(|e| format!("failed to run git: {e}"))?;
-        let pipe = child.stdout.take().ok_or_else(failed)?;
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut pipe = pipe.take(MOST_OUTPUT);
-            pipe.read_to_end(&mut bytes).map(|_| bytes)
-        });
+        let out = read_all(child.stdout.take().ok_or_else(failed)?);
+        let err = child.stderr.take().map(read_all);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < self.deadline => {
+                Ok(None) if !self.is_late() => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("git took too long".to_owned());
+                    return Err(late());
                 }
             }
         };
-        let bytes = reader.join().map_err(|_| failed())?.map_err(|_| failed())?;
-        if !status.code().is_some_and(|code| ok.contains(&code)) {
-            return Err(failed());
+        let text = |reader: Reader| match reader.join() {
+            Ok(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => Err(failed()),
+        };
+        Ok(Answer {
+            code: status.code(),
+            out: text(out)?,
+            err: err.map_or(Ok(String::new()), text)?,
+        })
+    }
+
+    fn output(&self, args: &[&str], ok: &[i32]) -> Result<String, String> {
+        let answer = self.ask(args, Stdio::null())?;
+        if answer.code.is_some_and(|code| ok.contains(&code)) {
+            Ok(answer.out)
+        } else {
+            Err(format!("git {} failed", args.join(" ")))
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn run(&self, args: &[&str]) -> Result<String, String> {
@@ -198,16 +257,43 @@ impl<'a> Repo<'a> {
         ])
     }
 
+    /// Whether git has a working tree here. Only its own word that there is no
+    /// repository counts as a no.
+    fn is_work_tree(&self) -> Result<bool, String> {
+        let answer = self.ask(&["rev-parse", "--is-inside-work-tree"], Stdio::piped())?;
+        if answer.code == Some(0) {
+            Ok(answer.out.trim() == "true")
+        } else if answer.err.contains("not a git repository") {
+            Ok(false)
+        } else {
+            Err(format!("git rev-parse failed: {}", answer.err.trim()))
+        }
+    }
+
+    /// Whether `HEAD` is a branch without a commit. `rev-parse` finds no commit
+    /// for a branch that is damaged too, but `symbolic-ref` fails there.
+    fn has_no_commit(&self) -> Result<bool, String> {
+        let head = self.ask(&["rev-parse", "--verify", "--quiet", "HEAD"], Stdio::null())?;
+        match head.code {
+            Some(0) => Ok(false),
+            Some(1) => self.run(&["symbolic-ref", "--quiet", "HEAD"]).map(|_| true),
+            _ => Err("git rev-parse HEAD failed".to_owned()),
+        }
+    }
+
     /// The lines of an untracked file. A link, a pipe and a large file have
-    /// none.
-    fn lines_of(&self, path: &str) -> usize {
+    /// none. After the time limit nothing is read.
+    fn lines_of(&self, path: &str) -> Result<usize, String> {
+        if self.is_late() {
+            return Err("reading the new files took too long".to_owned());
+        }
         let file = self.dir.join(path);
         let small = std::fs::symlink_metadata(&file)
             .is_ok_and(|meta| meta.is_file() && meta.len() <= MOST_FILE);
-        if !small || Instant::now() >= self.deadline {
-            return 0;
+        if !small {
+            return Ok(0);
         }
-        std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
+        Ok(std::fs::read_to_string(file).map_or(0, |text| text.lines().count()))
     }
 
     /// The untracked files that `ls-files` listed.
@@ -219,7 +305,7 @@ impl<'a> Repo<'a> {
                 Ok(ChangedFile {
                     path: path.to_owned(),
                     status: FileStatus::Untracked,
-                    additions: self.lines_of(path),
+                    additions: self.lines_of(path)?,
                     deletions: 0,
                 })
             })
@@ -245,13 +331,17 @@ fn resolve_base(repo: &Repo, base: DiffBase) -> String {
 }
 
 /// Counts the changed files and lines of the worktree at `dir` without
-/// acquiring `.git/index.lock`.
-pub fn inspect(dir: &Path, base: DiffBase) -> Result<WorktreeDiff, String> {
+/// acquiring `.git/index.lock`. There is a count only when every step worked.
+pub fn inspect(dir: &Path, base: DiffBase) -> Result<WorktreeDiff, CountError> {
     inspect_within(dir, base, TIME_LIMIT)
 }
 
 /// [`inspect`] that gives up after `limit`.
-pub fn inspect_within(dir: &Path, base: DiffBase, limit: Duration) -> Result<WorktreeDiff, String> {
+pub fn inspect_within(
+    dir: &Path,
+    base: DiffBase,
+    limit: Duration,
+) -> Result<WorktreeDiff, CountError> {
     inspect_by(Path::new(GIT), dir, base, limit)
 }
 
@@ -261,18 +351,28 @@ pub(crate) fn inspect_by(
     dir: &Path,
     base: DiffBase,
     limit: Duration,
-) -> Result<WorktreeDiff, String> {
+) -> Result<WorktreeDiff, CountError> {
+    if std::fs::metadata(dir).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Err(CountError::NoRepository);
+    }
     let repo = Repo::open(git, dir, limit)?;
-    let inside = repo.run(&["rev-parse", "--is-inside-work-tree"])?;
-    if inside.trim() != "true" {
-        return Err("not a git worktree".to_owned());
+    if !repo.is_work_tree()? {
+        return Err(CountError::NoRepository);
     }
 
-    let base_ref = resolve_base(&repo, base);
     let mut file_map: BTreeMap<String, ChangedFile> = BTreeMap::new();
 
     // 1. Tracked changes against `base_ref` (works even when index.lock is held).
-    if let Ok(name_status) = repo.diff("--name-status", &base_ref) {
+    let base_ref = resolve_base(&repo, base);
+    let name_status = match repo.diff("--name-status", &base_ref) {
+        Ok(name_status) => Some(name_status),
+        // Without a commit there is nothing to compare with, only new files.
+        // It is asked only now: on a busy Mac each start of git can take
+        // seconds.
+        Err(_) if repo.has_no_commit()? => None,
+        Err(why) => return Err(why.into()),
+    };
+    if let Some(name_status) = name_status {
         for line in name_status.lines() {
             let mut parts = line.split('\t');
             let Some(code) = parts.next() else {
@@ -299,10 +399,9 @@ pub(crate) fn inspect_by(
                 },
             );
         }
-    }
 
-    // 2. Per-file +add/-del counts against `base_ref`.
-    if let Ok(numstat) = repo.diff("--numstat", &base_ref) {
+        // 2. Per-file +add/-del counts against `base_ref`.
+        let numstat = repo.diff("--numstat", &base_ref)?;
         for line in numstat.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() < 3 {
@@ -325,10 +424,9 @@ pub(crate) fn inspect_by(
     }
 
     // 3. Untracked files (lock-free `ls-files --others --exclude-standard`).
-    if let Ok(untracked) = repo.run(&["ls-files", "--others", "--exclude-standard"]) {
-        for file in repo.new_files(&untracked)? {
-            file_map.entry(file.path.clone()).or_insert(file);
-        }
+    let untracked = repo.run(&["ls-files", "--others", "--exclude-standard"])?;
+    for file in repo.new_files(&untracked)? {
+        file_map.entry(file.path.clone()).or_insert(file);
     }
 
     let files: Vec<ChangedFile> = file_map.into_values().collect();
@@ -351,8 +449,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Long enough for a busy Mac.
-    pub(crate) const PLENTY: Duration = Duration::from_secs(60);
+    /// Long enough for a busy Mac, where one start of git took 19 seconds.
+    pub(crate) const PLENTY: Duration = Duration::from_secs(300);
 
     /// The three steps that a count is made of, by a word of their arguments.
     const STEPS: [&str; 3] = ["--name-status", "--numstat", "ls-files"];
@@ -386,7 +484,13 @@ pub(crate) mod tests {
             file
         }
 
+        /// The first start of a new program is slow on a Mac, so each test has
+        /// only one of these.
         pub(crate) fn git(&self) -> PathBuf {
+            let file = self.0.join("git");
+            if file.exists() {
+                return file;
+            }
             self.program("git", "")
         }
 
@@ -402,11 +506,15 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn run(&self, repo: &Path, args: &[&str]) {
-            let done = Command::new(self.git())
+            let done = Command::new(GIT)
                 .arg("-C")
                 .arg(repo)
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
                 .args(args)
+                .env("HOME", self.0.join("home"))
+                .env_remove("XDG_CONFIG_HOME")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .expect("git runs");
             assert!(done.status.success(), "git {args:?}: {done:?}");
@@ -455,11 +563,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_step_that_says_too_much_is_an_error_and_not_a_part_of_the_count() {
+        let scratch = Scratch::new("much");
+        let repo = scratch.changed_repo("repo");
+        // One byte more than is read, and git itself ends well.
+        let much = format!("head -c {} /dev/zero; exit 0", MOST_OUTPUT + 1);
+        let (git, asked) = scratch.git_with("ls-files", &much);
+        let count = inspect_by(&git, &repo, DiffBase::Head, PLENTY);
+        assert!(asked.exists());
+        assert!(count.is_err());
+    }
+
+    #[test]
     fn a_step_that_is_too_slow_is_an_error_and_not_a_count() {
         let scratch = Scratch::new("slow");
         let repo = scratch.changed_repo("repo");
         for step in STEPS {
-            let (git, asked) = scratch.git_with(step, "exec sleep 300");
+            let asked = scratch.0.join(format!("asked{step}"));
+            // The other steps are answered at once, without the real git.
+            let answers = format!(
+                "case \"$*\" in\n*{step}*) : > '{}'; exec sleep 300;;\n\
+                 *--is-inside-work-tree*) echo true;;\nesac\nexit 0",
+                asked.display()
+            );
+            let git = scratch.program(&format!("git{step}"), &answers);
             // On a busy Mac the steps before this one can use up the time, so
             // there is more of it until the slow step is reached.
             for seconds in [1, 4, 16, 64] {

@@ -448,10 +448,10 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 | #75 | 5. Button only at a prompt with nothing typed; does nothing otherwise | `start_button_only_at_empty_prompt` | unit |
 | #75 | 6. After start: agent content; focus in terminal | `start_switches_content_and_focus` | integration |
 | #75 | 7. `claude` missing: shell shows its own error; tab stays usable | `missing_claude_shows_shell_error` | integration (stub PATH) |
-| #245 | 1. A step that fails or is too slow gives an error | `a_step_that_fails_is_an_error_and_not_a_count`, `a_step_that_is_too_slow_is_an_error_and_not_a_count`, `new_files_are_not_counted_after_the_time_limit` | unit (stand-in for `git`) |
-| #245 | 2. A failed count leaves the line as it was; the next good one replaces it | `a_failed_count_keeps_the_last_good_one_until_the_next` | unit (worker, damaged index) |
+| #245 | 1. A step that fails or is too slow gives an error | `a_step_that_fails_is_an_error_and_not_a_count`, `a_step_that_says_too_much_is_an_error_and_not_a_part_of_the_count`, `a_step_that_is_too_slow_is_an_error_and_not_a_count`, `new_files_are_not_counted_after_the_time_limit` | unit (stand-in for `git`) |
+| #245 | 2. A failed count leaves the line as it was; the next good one replaces it | `a_failed_count_keeps_the_last_good_one_until_the_next`, `a_repository_that_git_cannot_read_keeps_its_count` | unit (worker, damaged index or configuration) |
 | #245 | 3. No repository, no line | `a_folder_that_is_no_repository_any_more_loses_its_count`, `the_changes_line_counts_a_repository_and_is_absent_elsewhere` | unit, integration |
-| #245 | 4. A repository without a commit counts its new files | `a_repository_without_a_commit_counts_its_new_files` | unit |
+| #245 | 4. A repository without a commit counts its new files | `a_repository_without_a_commit_counts_its_new_files`, `a_branch_that_cannot_be_read_is_not_a_repository_without_a_commit` | unit |
 | #245 | A kept count does not outlive its folder | `a_failed_count_shows_no_number_of_another_folder`, `a_folder_that_was_made_again_does_not_keep_the_old_count` | unit (worker) |
 
 ## 8. Out of scope

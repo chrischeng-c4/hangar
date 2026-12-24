@@ -3,6 +3,7 @@
 //! changed files.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -25,7 +26,7 @@ use crate::view::{
     agent_look, group, icon, icon_button, inline, medium, mono, spacer, status_look, symbol,
     tab_of, text, V,
 };
-use crate::worktree_diff::{inspect_by, DiffBase, GIT, TIME_LIMIT};
+use crate::worktree_diff::{inspect_by, CountError, DiffBase, GIT, TIME_LIMIT};
 use crate::{
     close_inspector, open_tab_settings, toggle_inspector, AutoNudgeSource, Program, Rusterm,
     Session, Shared, Status, Ui,
@@ -240,14 +241,38 @@ pub(crate) struct Changes {
 /// How old the count of the shown folder may get.
 const REFRESH: Duration = Duration::from_secs(10);
 
-/// Counts the changes of `folder` with the program `git`.
-pub(crate) fn count_by(git: &Path, folder: &Path, limit: Duration) -> Option<Changes> {
-    let diff = inspect_by(git, folder, DiffBase::Head, limit).ok()?;
-    (!diff.files.is_empty()).then_some(Changes {
+/// Counts the changes of `folder` with the program `git`. Without a repository
+/// there are none. An error means that nothing is known about them.
+pub(crate) fn count_by(
+    git: &Path,
+    folder: &Path,
+    limit: Duration,
+) -> Result<Option<Changes>, String> {
+    let diff = match inspect_by(git, folder, DiffBase::Head, limit) {
+        Ok(diff) => diff,
+        Err(CountError::NoRepository) => return Ok(None),
+        Err(CountError::Failed(why)) => return Err(why),
+    };
+    Ok((!diff.files.is_empty()).then_some(Changes {
         files: diff.files.len(),
         additions: diff.total_additions,
         deletions: diff.total_deletions,
-    })
+    }))
+}
+
+/// Which folder is at `path` now: one that is made again there is another.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// What the line of a folder shows.
+struct Counted {
+    /// When it was last tried, with or without success.
+    at: Instant,
+    /// The last good count, and the folder that it is of.
+    changes: Option<Changes>,
+    of: Option<(u64, u64)>,
 }
 
 /// Counts the changes of the folder that is asked for, on its own thread. It
@@ -266,14 +291,14 @@ impl ChangesWorker {
     /// [`Self::start`] with another way to count and another age of a count.
     pub(crate) fn start_with(
         refresh: Duration,
-        count: impl Fn(&Path) -> Option<Changes> + Send + 'static,
+        count: impl Fn(&Path) -> Result<Option<Changes>, String> + Send + 'static,
         found: impl Fn(PathBuf, Option<Changes>) + Send + 'static,
     ) -> Self {
         let (ask, asked) = mpsc::channel::<Option<PathBuf>>();
         let _ = thread::Builder::new()
             .name("inspector changes".to_owned())
             .spawn(move || {
-                let mut counted: HashMap<PathBuf, (Instant, Option<Changes>)> = HashMap::new();
+                let mut counted: HashMap<PathBuf, Counted> = HashMap::new();
                 let mut wanted: Option<PathBuf> = None;
                 loop {
                     let Some(folder) = &wanted else {
@@ -283,16 +308,27 @@ impl ChangesWorker {
                         }
                         continue;
                     };
-                    let left = counted.get(folder).map_or(Duration::ZERO, |(at, _)| {
-                        refresh.saturating_sub(at.elapsed())
+                    let left = counted.get(folder).map_or(Duration::ZERO, |last| {
+                        refresh.saturating_sub(last.at.elapsed())
                     });
                     match asked.recv_timeout(left) {
                         Ok(next) => wanted = next,
                         Err(RecvTimeoutError::Disconnected) => return,
                         Err(RecvTimeoutError::Timeout) => {
-                            let changes = count(folder);
-                            let before = counted.get(folder).and_then(|(_, before)| *before);
-                            counted.insert(folder.clone(), (Instant::now(), changes));
+                            let count = count(folder);
+                            // After the count: the folder can be made again
+                            // while it runs.
+                            let of = identity(folder);
+                            let last = counted.get(folder);
+                            let before = last.and_then(|last| last.changes);
+                            // A failed count says nothing, so the last good
+                            // one of this folder stays.
+                            let changes = count.unwrap_or_else(|_| {
+                                last.filter(|last| last.of == of)
+                                    .and_then(|last| last.changes)
+                            });
+                            let at = Instant::now();
+                            counted.insert(folder.clone(), Counted { at, changes, of });
                             if changes != before {
                                 found(folder.clone(), changes);
                             }
