@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use surface_platform::HostConfig;
 
 use crate::names::CLI;
+use crate::slow_looks::{self, Looks, Seen, Waits};
 
 /// What takes longer than this is late.
 pub(crate) const LIMIT: Duration = Duration::from_millis(100);
@@ -47,6 +48,8 @@ struct Line {
     tab: Option<u64>,
     /// How long the thread of a turn really ran.
     cpu: Option<Duration>,
+    /// Whether it waited when it did not run.
+    seen: Option<Seen>,
     times: Vec<(&'static str, Duration)>,
     /// The named parts of a turn.
     parts: Vec<(&'static str, Duration)>,
@@ -200,6 +203,7 @@ impl Line {
             at: SystemTime::now(),
             tab: None,
             cpu: None,
+            seen: None,
             times: Vec::new(),
             parts: Vec::new(),
             lost: 0,
@@ -220,6 +224,14 @@ impl Line {
         );
         if let Some(cpu) = self.cpu {
             put("cpu", ms(cpu).into());
+            if let Some(seen) = self.seen {
+                let all = self.ended.saturating_duration_since(self.began);
+                let stood = all.saturating_sub(cpu);
+                let waited = seen.waited.min(stood);
+                put("waited", ms(waited).into());
+                put("ready", ms(stood - waited).into());
+                put("looks", seen.looks.into());
+            }
         }
         put("load", load().into());
         if let Some(tab) = self.tab {
@@ -392,6 +404,8 @@ fn thread_ran() -> Duration {
 /// The turn of a thread that goes on now.
 struct Turn {
     record: Record,
+    /// `None` when the thread that looks did not start.
+    looks: Option<Looks>,
     /// When it began, and how long the thread had run until then.
     began: Option<(Instant, Duration)>,
     /// Nobody could see the window at the end of the turn before.
@@ -415,7 +429,11 @@ fn in_turn<T>(act: impl FnOnce(&mut Turn) -> T) -> Option<T> {
 
 fn turn_begins() {
     in_turn(|turn| {
-        turn.began = Some((Instant::now(), thread_ran()));
+        let now = Instant::now();
+        turn.began = Some((now, thread_ran()));
+        if let Some(looks) = &turn.looks {
+            looks.turn_begins(now);
+        }
         turn.number += 1;
         turn.open.clear();
         turn.done.clear();
@@ -425,6 +443,7 @@ fn turn_begins() {
 
 fn turn_ends() {
     in_turn(|turn| {
+        let seen = turn.looks.as_ref().and_then(Looks::turn_ends);
         let shared = &turn.record.0;
         shared.turns.open.store(false, Ordering::SeqCst);
         let hidden = (shared.hidden)();
@@ -442,6 +461,7 @@ fn turn_ends() {
         }
         let mut line = Line::new("turn", began, now);
         line.cpu = Some(thread_ran().saturating_sub(had_run));
+        line.seen = seen;
         let named: Duration = turn.done.iter().map(|(_, time)| *time).sum();
         turn.done.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         let parts = turn.done.iter().take(MOST_PARTS);
@@ -483,8 +503,14 @@ pub fn frame(wanted: Instant, presented: Option<Instant>, gpu: Duration, drawabl
 
 /// Measures the turns of this thread from now on.
 pub(crate) fn watch(record: &Record) {
+    watch_with(record, slow_looks::waits);
+}
+
+/// `waits` says whether this thread waits. Another thread asks it.
+pub(crate) fn watch_with(record: &Record, waits: Waits) {
     let turn = Turn {
         record: record.clone(),
+        looks: Looks::start(waits),
         began: None,
         was_hidden: false,
         number: 0,

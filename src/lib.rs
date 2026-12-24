@@ -96,6 +96,7 @@ pub mod rush_bridge;
 mod sample;
 mod sessions;
 mod shell_commands;
+mod slow_looks;
 #[doc(hidden)]
 pub mod slow_record;
 #[cfg(test)]
