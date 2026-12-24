@@ -96,6 +96,9 @@ impl Supervisor {
         }
         let id = s.build["build_id"].as_str().unwrap_or_default();
         let known = self.active_id == id && !self.state.is_empty();
+        if self.active_id != id {
+            self.late = 0;
+        }
         self.active_id = id.into();
         self.check = Some(Instant::now());
         match self.check_build(dir, program, s) {
