@@ -10,6 +10,8 @@ const COMPARE: Duration = Duration::from_secs(30);
 /// How soon a program that did not answer in time is asked again. The wait
 /// doubles while it stays silent.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
+/// How many waits are shorter than [`COMPARE`]: 2, 4, 8 and 16 s.
+const SHORT_WAITS: u32 = 4;
 
 #[derive(Default)]
 pub(super) struct Supervisor {
@@ -102,13 +104,14 @@ impl Supervisor {
                 self.wait = COMPARE;
                 self.late = 0;
             }
-            // No answer is no state: what was known about this daemon still holds.
+            // No answer is no state: what was known about this daemon still
+            // holds, until all the short waits have passed without one.
             Err(Late) => {
-                if !known {
+                if !known || self.late == SHORT_WAITS {
                     self.state = "Unavailable".into();
                 }
                 self.wait = (ASK_AGAIN * 2u32.pow(self.late)).min(COMPARE);
-                self.late = (self.late + 1).min(4);
+                self.late = (self.late + 1).min(SHORT_WAITS);
             }
         }
         self.state.clone()
