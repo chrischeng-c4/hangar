@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::awake::{options, Activity, Awake, Commands, MacOs, AFTER, LOOK};
+use super::awake::{self, Activity, Awake, Commands, MacOs, AFTER, LOOK};
 use super::control::{Call, ControlEnvelope, ControlRequest};
 use super::{ProfileState, Program, Rusterm, Session, Status, Workspace};
 use crate::terminal::ExitStatus;
@@ -211,6 +211,38 @@ fn nobody_waits_for_macos() {
     told.stays(&["begin", "end"]);
 }
 
+/// macOS answers an end only when the test says so.
+struct Gated(Told, mpsc::Sender<()>, mpsc::Receiver<()>);
+
+impl Activity for Gated {
+    fn begin(&mut self) {
+        self.0 .0.lock().unwrap().push(("begin", Instant::now()));
+    }
+
+    fn end(&mut self) {
+        self.0 .0.lock().unwrap().push(("end", Instant::now()));
+        let _ = self.1.send(());
+        let _ = self.2.recv_timeout(PATIENCE);
+    }
+}
+
+#[test]
+fn short_work_while_macos_is_late_is_not_lost() {
+    let told = Told::default();
+    let (ends, ending) = mpsc::channel();
+    let (go, gate) = mpsc::channel();
+    let awake = Awake::start(Box::new(Gated(told.clone(), ends, gate)), SHORT, FAST);
+    awake.programs(true);
+    told.wait(&["begin"]);
+    awake.programs(false);
+    ending.recv_timeout(PATIENCE).expect("an end");
+    awake.programs(true);
+    awake.programs(false);
+    go.send(()).unwrap();
+    told.wait(&["begin", "end", "begin", "end"]);
+    drop(go);
+}
+
 fn envelope(method: &str, tty: bool) -> ControlEnvelope {
     ControlEnvelope {
         request: ControlRequest {
@@ -263,7 +295,7 @@ fn a_window_without_an_activity_holds_nothing() {
 #[test]
 fn an_activity_is_for_one_window() {
     let told = Told::default();
-    super::awake::hold_with(StandIn(told.clone(), Duration::ZERO), SHORT);
+    awake::hold_with(StandIn(told.clone(), Duration::ZERO), SHORT);
     let (first, second) = (Awake::of_this_window(), Awake::of_this_window());
     second.programs(true);
     told.stays(&[]);
@@ -285,11 +317,12 @@ fn the_mac_and_the_display_may_still_go_to_sleep() {
     const NO_DISPLAY_SLEEP: u64 = 1 << 40;
     const USER_INITIATED: u64 = 0x00FF_FFFF | NO_SYSTEM_SLEEP;
     const LATENCY_CRITICAL: u64 = 0xFF_0000_0000;
-    assert_eq!(options() & NO_SYSTEM_SLEEP, 0);
-    assert_eq!(options() & NO_DISPLAY_SLEEP, 0);
+    let options = awake::options().0;
+    assert_eq!(options & NO_SYSTEM_SLEEP, 0);
+    assert_eq!(options & NO_DISPLAY_SLEEP, 0);
     // Either one alone leaves the app held back.
     assert_eq!(
-        options(),
+        options,
         USER_INITIATED & !NO_SYSTEM_SLEEP | LATENCY_CRITICAL
     );
 }
@@ -316,7 +349,7 @@ fn only_a_program_that_runs_and_says_so_is_at_work() {
     let at_work = |tab: Session| {
         let other = Session::new("~/b", None, Program::Shell, Status::Idle);
         let first = Workspace::new("first", vec![other]);
-        Rusterm::new(vec![first, Workspace::new("second", vec![tab])]).has_program_at_work()
+        Rusterm::new(vec![first, Workspace::new("second", vec![tab])]).is_at_work()
     };
     assert!(at_work(tab(Status::Running)));
     for status in [Status::Waiting, Status::Idle, Status::Done, Status::Failed] {
@@ -332,6 +365,11 @@ fn only_a_program_that_runs_and_says_so_is_at_work() {
     let mut restored = tab(Status::Running);
     restored.restored_status_pending = true;
     assert!(!at_work(restored));
+    // It has this status until it ends, also while it waits for a password or
+    // for the browser of a sign-in.
+    let mut interactive = tab(Status::Running);
+    interactive.tty_parent = Some(7);
+    assert!(!at_work(interactive));
 }
 
 #[test]
@@ -341,7 +379,18 @@ fn a_program_of_another_profile_is_at_work_too() {
     let mut tab = Session::new("~/a", None, Program::Claude, Status::Running);
     tab.live = Some(1);
     other.workspaces = vec![Workspace::new("other", vec![tab])];
-    assert!(!rusterm.has_program_at_work());
+    assert!(!rusterm.is_at_work());
     rusterm.profiles.push(other);
-    assert!(rusterm.has_program_at_work());
+    assert!(rusterm.is_at_work());
+}
+
+/// The command that brought it has its answer already.
+#[test]
+fn a_text_that_waits_for_claude_is_work() {
+    let mut tab = Session::new("~/a", None, Program::Claude, Status::Idle);
+    tab.live = Some(1);
+    let mut rusterm = Rusterm::new(vec![Workspace::new("first", vec![tab])]);
+    assert!(!rusterm.is_at_work());
+    super::held_text::tests::hold_three(&mut rusterm);
+    assert!(rusterm.is_at_work());
 }

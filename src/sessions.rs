@@ -1405,6 +1405,15 @@ impl Sessions {
                 .is_some_and(|scan| scan.scanner().unreachable())
     }
 
+    /// Whether `rustermd` is gone, for a thread that must not keep the readers.
+    pub(crate) fn daemon_gone(&self) -> impl Fn() -> bool + Send + 'static {
+        let readers = self.daemon.as_ref().map(|d| Arc::downgrade(&d.readers));
+        move || {
+            let gone = |readers: &Weak<Readers>| readers.upgrade().is_none_or(|r| r.lost());
+            readers.as_ref().is_some_and(gone)
+        }
+    }
+
     /// Whether the sampler runs at the rate of the open telemetry panel.
     #[cfg(test)]
     pub(crate) fn telemetry_sampling(&self) -> bool {

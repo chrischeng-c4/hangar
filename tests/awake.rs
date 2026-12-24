@@ -58,9 +58,13 @@ impl Told {
 }
 
 fn open(tag: &str, late: Duration) -> (App, Told) {
+    open_for(tag, late, SHORT)
+}
+
+fn open_for(tag: &str, late: Duration, after: Duration) -> (App, Told) {
     empty_home();
     let told = Told::default();
-    hold_with(StandIn(told.clone(), late), SHORT);
+    hold_with(StandIn(told.clone(), late), after);
     let launch = || {
         Ok(Launch {
             options: sh(AGENT),
@@ -109,14 +113,17 @@ fn a_program_that_waits_for_the_user_does_not_hold_it() {
 
 #[test]
 fn a_tab_that_is_not_shown_counts_and_the_last_one_ends_it() {
-    let (mut app, told) = open("aw-hidden", Duration::ZERO);
+    // Long enough for the report of the other tab to arrive on a busy computer.
+    let after = Duration::from_secs(2);
+    let (mut app, told) = open_for("aw-hidden", Duration::ZERO, after);
     app.second_tab();
     say(&app, 0, "work");
     told.wait(&mut app, &["begin"]);
     say(&app, 1, "work");
     app.settle();
     say(&app, 0, "rest");
-    told.stays(&mut app, &["begin"]);
+    app.serve(after * 2);
+    assert_eq!(told.all(), ["begin"]);
     say(&app, 1, "rest");
     told.wait(&mut app, &["begin", "end"]);
 }

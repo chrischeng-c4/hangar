@@ -3227,9 +3227,11 @@ fn window(
             copies: Default::default(),
         });
         let (control_tx, control_rx) = cx.channel::<control::ControlEnvelope>();
+        let awake = awake::Awake::of_this_window();
         let control_server = control_socket.and_then(|socket_path| {
-            let tx = control_tx.clone();
+            let (tx, commands) = (control_tx.clone(), awake.commands());
             match control::ControlServer::start(socket_path, move |envelope| {
+                commands.keep(&envelope);
                 tx.send(envelope);
             }) {
                 Ok(server) => Some(server),
@@ -3348,6 +3350,7 @@ fn window(
             then((state, set_state), &back_sessions);
             later::run_waiting((state, set_state), &back_sessions);
         });
+        awake.follow((state, set_state), &sessions);
         let group_sessions = Rc::clone(&sessions);
         effect(move || {
             if state.with(|h| h.next_group_is_due(&group_sessions)) {
