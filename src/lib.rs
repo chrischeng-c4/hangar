@@ -49,6 +49,7 @@ use quick_tabs::{
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;
+mod link_box;
 mod link_files;
 pub(crate) mod links;
 mod live;

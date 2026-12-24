@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod fake_claude;
+pub mod held;
 pub mod slow_app;
 pub mod slow_daemon;
 

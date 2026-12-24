@@ -6,143 +6,17 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rusterm::daemon_client::requests_of_this_thread;
-use support::slow_app::{self, command, empty_home, App};
+use support::held::{
+    cursor, event, find, keys, lines, opened, over, place, underlined, was_opened, window, A_WHILE,
+    COMMAND, NONE, NOTHING,
+};
+use support::slow_app::{self, command, App};
 use support::{sh, Scratch, Window, PATIENCE};
-use surface::{CellFlags, CellGrid, Rect};
-use surface_app::{
-    CursorStyle, Event, Key, Modifiers, PointerButton, PointerInput, PointerPhase, Runtime,
-    ScrollInput,
-};
-use weave_desktop::WeaveApp;
-
-const NONE: Modifiers = Modifiers {
-    shift: false,
-    control: false,
-    alt: false,
-    meta: false,
-};
-const COMMAND: Modifiers = Modifiers { meta: true, ..NONE };
-/// Long enough for an answer that must not come.
-const A_WHILE: Duration = Duration::from_millis(400);
-
-/// An empty home folder, and a program that notes what it is told to open.
-fn opened() -> &'static PathBuf {
-    static LOG: OnceLock<PathBuf> = OnceLock::new();
-    empty_home();
-    LOG.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("held-link");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (log, program) = (dir.join("opened"), dir.join("open"));
-        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display());
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(&log, "").unwrap();
-        std::env::set_var("RUSTERM_OPEN_PROGRAM", &program);
-        log
-    })
-}
-
-fn was_opened(what: &str) -> bool {
-    let log = std::fs::read_to_string(opened()).unwrap();
-    log.lines().any(|line| line.ends_with(what))
-}
-
-fn window(script: &str) -> Window {
-    opened();
-    let mut window = Window::sh(script);
-    window.see("READY");
-    // The program gets the size of the window a moment later.
-    window.settle(Duration::from_millis(300));
-    window.draw();
-    window
-}
-
-/// The middle of a cell of the shown terminal, in the window.
-fn place(runtime: &Runtime<WeaveApp>, tab: u64, column: u32, row: u32) -> (f32, f32) {
-    let dom = runtime.dom();
-    let node = dom.by_id(&format!("terminal-grid-{tab}")).expect("a grid");
-    let bounds = runtime.computed().expect("a layout").nodes[node.index()].bounds;
-    let grid = dom.get(node).unwrap().cell_grid_value().unwrap();
-    let height = bounds.height / grid.rows() as f32;
-    (
-        bounds.x + (column as f32 + 0.5) * 8.,
-        bounds.y + (row as f32 + 0.5) * height.floor(),
-    )
-}
-
-fn event(
-    runtime: &mut Runtime<WeaveApp>,
-    phase: PointerPhase,
-    position: (f32, f32),
-    modifiers: Modifiers,
-) {
-    let pressed = matches!(phase, PointerPhase::Down | PointerPhase::Up);
-    runtime
-        .dispatch_pointer_input(PointerInput {
-            phase,
-            button: pressed.then_some(PointerButton::Primary),
-            position,
-            bounds: Rect::default(),
-            modifiers,
-            click_count: u32::from(phase == PointerPhase::Down) as _,
-        })
-        .expect("the pointer is taken");
-}
-
-/// Moves the pointer to a cell of the first tab. As in the app, a change of
-/// the keys is told before the move that carries them.
-fn over(window: &mut Window, column: u32, row: u32, modifiers: Modifiers) {
-    keys(window, modifiers);
-    let at = place(window.runtime(), 0, column, row);
-    event(window.runtime_mut(), PointerPhase::Move, at, modifiers);
-    window.draw();
-}
-
-/// The keys change, and the pointer does not move.
-fn keys(window: &mut Window, modifiers: Modifiers) {
-    window.runtime_mut().dispatch_modifiers(modifiers).unwrap();
-    window.draw();
-}
-
-fn cursor(window: &Window, column: u32, row: u32) -> CursorStyle {
-    let (x, y) = place(window.runtime(), 0, column, row);
-    window.runtime().cursor_at(x, y)
-}
-
-/// The underlined text of each row that has any.
-fn underlined(grid: &CellGrid) -> Vec<String> {
-    (0..grid.rows())
-        .map(|row| {
-            let line = grid.row(row).iter();
-            line.filter(|cell| cell.flags.contains(CellFlags::UNDERLINE))
-                .map(|cell| cell.character)
-                .filter(|&c| c != '\0')
-                .collect::<String>()
-        })
-        .filter(|text| !text.is_empty())
-        .collect()
-}
-
-fn lines(window: &Window) -> Vec<String> {
-    underlined(&window.grid())
-}
-
-/// Where `text` begins on the screen. Every character before it is narrow.
-fn find(window: &Window, text: &str) -> (u32, u32) {
-    let screen = window.grid().text();
-    let mut rows = screen.lines().enumerate();
-    let found = rows.find_map(|(row, line)| Some((line.find(text)? as u32, row as u32)));
-    found.unwrap_or_else(|| panic!("no {text:?}:\n{screen}"))
-}
-
-const NOTHING: [&str; 0] = [];
+use surface::CellFlags;
+use surface_app::{CursorStyle, Event, Key, Modifiers, PointerPhase, ScrollInput};
 
 #[test]
 fn the_whole_address_is_underlined_on_every_row_while_command_is_held() {
@@ -348,9 +222,9 @@ fn a_link_of_the_program_is_underlined_only_when_a_click_opens_it() {
     let mut window = window(&format!(
         "printf '{}\\n{}\\n{}\\n'; echo READY; read x",
         osc(same, same),
-        osc("https://example.com/osc-other", "the pull request"),
+        osc("ftp://example.com/osc-other", "the pull request"),
         osc(
-            "https://evil.example/osc-bad",
+            "https://example.com@evil.example/osc-bad",
             "https://example.com/osc-good"
         ),
     ));

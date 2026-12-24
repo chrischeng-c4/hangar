@@ -78,6 +78,11 @@ impl FileCheck {
         self.0.state().wake = Some(Arc::new(wake));
     }
 
+    /// Asks the disk now, on the thread of the caller.
+    pub fn is_there(&self, path: &Path) -> bool {
+        (self.0.exists)(path)
+    }
+
     /// The first of `paths` that exists, as far as is known now. A question
     /// that is new, or put `again`, is answered later, and the window is woken
     /// when the answer is another one.
