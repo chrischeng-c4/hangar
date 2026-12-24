@@ -36,6 +36,8 @@ pub(crate) struct Composed {
     /// The rows of the part that the input method names, from a column to the
     /// one behind the part.
     named: Vec<(u32, u32, u32)>,
+    /// All cells of the text and its cursor, in the same form.
+    drawn: Vec<(u32, u32, u32)>,
 }
 
 /// One character of the text, with its place in the lines of the text.
@@ -175,7 +177,12 @@ impl Composed {
         };
 
         let mut cells = screen.cells().to_vec();
+        let mut covered: Vec<(u32, u32, u32)> = Vec::new();
         let mut draw = |(column, row): Place, cell: Cell| {
+            match covered.last_mut().filter(|part| part.0 == row) {
+                Some(part) => part.2 = column + 1,
+                None => covered.push((row, column, column + 1)),
+            }
             let from = (row * columns) as usize;
             put(
                 &mut cells[from..][..columns as usize],
@@ -251,7 +258,14 @@ impl Composed {
             grid,
             candidates,
             named,
+            drawn: covered,
         }
+    }
+
+    /// Whether the text or its cursor is on one of these cells.
+    pub fn covers(&self, row: u32, columns: Range<u32>) -> bool {
+        (self.drawn.iter())
+            .any(|&(on, from, to)| on == row && from < columns.end && columns.start < to)
     }
 
     /// The thick underlines, for the space of the grid. The underline of a
