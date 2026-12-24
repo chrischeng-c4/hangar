@@ -1,0 +1,132 @@
+//! A home folder for each test program, so that no test reads or writes the
+//! home of the user (#346, #183). The rules are in docs/test-homes.md.
+//!
+//! Every file in `tests/` and the unit tests in `src/` include this file. That
+//! is enough for whatever inherits the environment of the test program: it is
+//! set before `main`. A program that must not inherit it is started with
+//! [`Alone::alone`].
+
+// Each test program uses its own part of this.
+#![allow(dead_code)]
+
+use std::ffi::{CStr, OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use rusterm::terminal::SpawnOptions;
+
+/// Set for a test program that has its home. A test program that another one
+/// starts keeps what it is given, also when that is no home at all.
+const KEPT: &str = "RUSTERM_TEST_HOME";
+/// A made-up folder that stands for the home of the user.
+pub const USER: &str = "RUSTERM_TEST_USER_HOME";
+
+/// They name files of the user, wherever the home is.
+const NAMES_FILES_OF_THE_USER: &[&str] = &[
+    "BASH_ENV",
+    "CLAUDE_CONFIG_DIR",
+    "ENV",
+    "GIT_CONFIG_GLOBAL",
+    "INPUTRC",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "ZDOTDIR",
+];
+
+static MADE: OnceLock<PathBuf> = OnceLock::new();
+
+/// bash and ksh write their history to `HISTFILE`. The one of zsh and tcsh is
+/// in the home folder, whatever this says.
+fn variables(home: PathBuf) -> [(&'static str, OsString); 2] {
+    [("HOME", home.into()), ("HISTFILE", "/dev/null".into())]
+}
+
+fn temporary() -> PathBuf {
+    let folder = std::env::temp_dir();
+    folder.canonicalize().unwrap_or(folder)
+}
+
+/// Whether the folder is one that a test made for itself.
+fn is_temporary(folder: impl AsRef<Path>) -> bool {
+    let folder = folder.as_ref();
+    let real = folder.canonicalize().unwrap_or_else(|_| folder.to_owned());
+    let made_up_user = std::env::var_os(USER).is_some_and(|user| Path::new(&user) == folder);
+    let places = [
+        temporary(),
+        "/private/tmp".into(),
+        "/private/var/folders".into(),
+        env!("CARGO_MANIFEST_DIR").into(),
+    ];
+    !made_up_user && places.iter().any(|place| real.starts_with(place))
+}
+
+/// The home of the user, only to look for an installed program in it, never
+/// for data. A program that is found there still gets the home of the test.
+pub fn of_the_user() -> PathBuf {
+    if let Some(user) = std::env::var_os(USER) {
+        return user.into();
+    }
+    // SAFETY: the entry is read before the next call that could change it,
+    // and its folder is a string that ends with a zero.
+    let folder = unsafe {
+        let entry = libc::getpwuid(libc::getuid());
+        assert!(!entry.is_null(), "no entry for this user");
+        CStr::from_ptr((*entry).pw_dir).to_bytes().to_owned()
+    };
+    PathBuf::from(OsStr::from_bytes(&folder))
+}
+
+/// The home of this test program: a folder of its own, or the one that the
+/// test file chose with `set_var`.
+pub fn home() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home.expect("a test program has a home folder");
+    assert!(home != of_the_user(), "{} is of the user", home.display());
+    home
+}
+
+/// Starting a program with an environment of its own.
+pub trait Alone {
+    /// The program inherits nothing. It gets only what the test gives it, the
+    /// home of the test program and no history file. Without a `HOME` a shell
+    /// takes the home of the user from the user database. What the test sets
+    /// itself, before or after this for a tab and after it for a [`Command`],
+    /// wins.
+    fn alone(&mut self) -> &mut Self;
+}
+
+impl Alone for SpawnOptions {
+    fn alone(&mut self) -> &mut Self {
+        self.inherit_env = false;
+        self
+    }
+}
+
+impl Alone for Command {
+    fn alone(&mut self) -> &mut Self {
+        self.env_clear()
+    }
+}
+
+/// The unit tests ask this for each tab that they start: `given` are the
+/// variables of the program, where `None` removes one.
+pub fn check<'a>(
+    program: &Path,
+    inherits: bool,
+    given: impl Iterator<Item = (&'a OsStr, Option<&'a OsStr>)>,
+) {
+    let mut home = std::env::var_os("HOME").filter(|_| inherits);
+    for (_, value) in given.filter(|(name, _)| *name == "HOME") {
+        home = value.map(OsStr::to_owned);
+    }
+    assert!(
+        home.is_some_and(|home| Path::new(&home) != of_the_user()),
+        "a test starts {} with the home of the user: use `alone()` of \
+         tests/support/home.rs",
+        program.display()
+    );
+}
