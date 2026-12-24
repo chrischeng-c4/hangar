@@ -1,6 +1,6 @@
 # Many Claude conversations, few at work
 
-**Status: draft, 2026-12-24. A plan, no code. Not approved.** The version and the place in an epic are not decided. The screens are only described; artboards come before any of them is built.
+**Status: draft, 2026-12-24. A plan, no code. The user has decided the points marked in section 13; the rest is not approved.** The version and the place in an epic are not decided. The screens are only described; artboards come before any of them is built.
 
 Issue: [#277](https://github.com/chrischeng-c4/rusterm/issues/277). Related: [#241](https://github.com/chrischeng-c4/rusterm/issues/241) (finished tabs and sleep, PR #242), [#252](https://github.com/chrischeng-c4/rusterm/issues/252) (mailbox, PR #253), [#217](https://github.com/chrischeng-c4/rusterm/issues/217) ([start when shown](restart-window.md)), [#96](https://github.com/chrischeng-c4/rusterm/issues/96) (deliver when idle).
 
@@ -13,7 +13,7 @@ An outside program can serve many conversations with Claude, for example 50, of 
 
 ## 2. Recommendation
 
-**A conversation is not a tab.** The outside program starts Claude for one message and lets it end. A tab exists only while the user looks at a conversation or works in it. Rusterm adds three small things, in this order:
+**A conversation is not a tab.** The outside program starts Claude for one message and lets it end. A tab exists only while the user looks at a conversation or works in it. The user tries A and D by hand before one of them is chosen (step 0). The shorter tab list (step 4) is built first, because it helps in every way. After that Rusterm adds three small things, in this order:
 
 1. Open a conversation by its id in a tab, once and guarded.
 2. A command that runs Claude on a conversation only while nothing else has it. Without it, answers get lost without an error (section 4).
@@ -117,7 +117,7 @@ Three points that are easy to miss:
 Smallest Rusterm part, after sleep by hand exists (#241, step 2):
 
 - **Sleep when quiet.** A setting for each tab or workspace, off by default: a tab that was quiet for a chosen time goes to sleep, with all the conditions of #241 (no draft, no question, nothing in the background).
-- **A shorter list.** The tab list groups by Needs you, Working, Quiet and Not started, and folds the last two. This is useful without any other step.
+- **A shorter list.** The tabs in use stay visible, and the quiet ones are folded into one line. This is useful without any other step, and it is built first: [quiet-tabs.md](quiet-tabs.md).
 
 Limits that stay:
 
@@ -190,7 +190,7 @@ Each one is useful alone and can be the last one.
 | **1** | `rusterm tab open --resume <id>`, also in MCP: shows the tab that has it, else waits for a run, asks the guard and opens it | Any conversation can be opened by id without a second writer | Text of the tab while it waits: artboard |
 | **2** | `rusterm conversation run <id> -- <program> …`: takes the lock, asks the guard, runs, and refuses with its own exit codes for "taken", "at work" and "cannot tell". Works with the window closed | Ends the silent loss of section 4 | Step 1 shares the lock |
 | **3** | `rusterm conversation report <id> …` and the page with Take over and Give back | The user sees the 3 of 50 that need them | Artboards |
-| **4** | The tab list groups and folds quiet tabs | Helps everyone with many tabs, also without A | Artboards |
+| **4, built first** | Quiet tabs are folded ([quiet-tabs.md](quiet-tabs.md), [#279](https://github.com/chrischeng-c4/rusterm/issues/279)) | Helps everyone with many tabs, also without A | Artboards |
 | **5** | Background sessions of Claude Code in the same page | Way D without a report | Step 0 says that it is worth it |
 | **B** | Sleep when quiet, and a limit for tabs that texts start | Way B | #241, step 2 |
 
@@ -222,9 +222,7 @@ With a stand-in for `claude` and made-up folders; no test reads the real `~/.cla
 - [ ] A state that is older than a day is shown as old.
 - [ ] The window reads the file on a worker thread.
 
-**Step 4**
-- [ ] Of 50 tabs with 3 that need the user, these 3 are visible without scrolling, and the others are reached by opening a group or by search.
-- [ ] A folded tab that starts to need the user leaves the fold.
+**Step 4:** in [quiet-tabs.md](quiet-tabs.md) and #279.
 
 **Way B**
 - [ ] A tab goes to sleep only after the chosen time and only when #241 allows it. The setting is off by default.
@@ -232,14 +230,14 @@ With a stand-in for `claude` and made-up folders; no test reads the real `~/.cla
 
 ## 13. Decisions of the user
 
-| # | Decision | Recommendation |
+| # | Decision | Result |
 |---|---|---|
-| 1 | A, B or D | A, after a short trial of A and D (step 0) |
-| 2 | Messages that arrive while the user has the conversation | They wait until it is given back |
-| 3 | Giving back | Only by the user, with a visible "since when". Not by time |
-| 4 | A permission question without the user | Refused and reported. The user takes over if it matters |
-| 5 | The list shows names and reasons, no text | Yes |
-| 6 | Which step is built first | Step 1, then step 2, which ends the silent loss. Step 4 first if the tabs stay for now, because it helps without the others |
+| 1 | A, B or D | **Try A and D by hand first, then decide between them** (step 0). 2026-12-24 |
+| 2 | Messages that arrive while the user has the conversation | **They wait until it is given back.** 2026-12-24 |
+| 3 | Giving back | **Only by the user. Not by time.** 2026-12-24 |
+| 4 | A permission question without the user | **Refused, the run goes on, and the user is told ("Needs you").** 2026-12-24 |
+| 5 | The list shows names and reasons, no text | Open. Recommendation: yes |
+| 6 | Which step is built first | **Step 4**, the shorter tab list: [#279](https://github.com/chrischeng-c4/rusterm/issues/279), [quiet-tabs.md](quiet-tabs.md). 2026-12-24 |
 | 7 | Version, and place in an epic | Open |
 
 ## 14. Open points
