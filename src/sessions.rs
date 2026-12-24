@@ -3,6 +3,7 @@
 use crate::names::{CLI, DAEMON};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -530,10 +531,13 @@ impl Sessions {
         let looking = Arc::<OnceLock<Weak<ScanLoop>>>::default();
         let looked = Arc::clone(&looking);
         let daemon = daemon_client.and_then(|client| {
-            let daemon_pid = client
-                .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
-                .ok()
-                .map(|h| h.daemon_pid);
+            let daemon_pid = match client.hello(crate::daemon::DAEMON_PROTOCOL_VERSION) {
+                Ok(info) => Some(info.daemon_pid),
+                // Nothing listens there any more: it ended after it was greeted
+                // first. The window goes on as if none had been there.
+                Err(_) if UnixStream::connect(client.socket_path()).is_err() => return None,
+                Err(_) => None,
+            };
             let read_woken = woken.clone();
             let look = move || {
                 if let Some(scan) = looked.get().and_then(Weak::upgrade) {
@@ -2080,10 +2084,11 @@ mod tests {
                 sessions.sync_auto_nudge(true, vec![(id, true)]);
 
                 // Trigger DaemonPush::AutoNudgeFired from daemon -> arrives in Sessions notice map.
-                state_in.notify_auto_nudge_fired(id, "test_reason".into(), 500);
+                // Again and again: it is lost until the window has subscribed.
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let mut got_notice = None;
                 while Instant::now() < deadline {
+                    state_in.notify_auto_nudge_fired(id, "test_reason".into(), 500);
                     let _ = wake_rx.recv_timeout(Duration::from_millis(20));
                     if let Some(n) = sessions.take_auto_nudge_notice(id) {
                         got_notice = Some(n);

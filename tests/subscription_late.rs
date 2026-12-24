@@ -4,10 +4,13 @@
 
 mod support;
 
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusterm::daemon::SpawnSessionRequest;
+use rusterm::daemon::{SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
 use rusterm::daemon_client::DaemonClient;
 use rusterm::Launch;
 use support::slow_app::{empty_home, grid, wait, ECHO};
@@ -20,8 +23,8 @@ use weave_desktop::testing::Harness;
 /// end, so that the test has one too.
 const LATE: Duration = Duration::from_secs(8);
 
-fn open(daemon: &SlowDaemon) -> Harness {
-    let (path, control) = (daemon.socket.clone(), daemon.socket.with_extension("ctl"));
+fn open(socket: &Path) -> Harness {
+    let (path, control) = (socket.to_owned(), socket.with_extension("ctl"));
     Harness::open(1000., 600., move |wake| {
         rusterm::live_app_with_daemon_and_control(
             move || wake.wake(),
@@ -58,7 +61,7 @@ fn the_window_shows_its_tab_before_the_subscription_is_answered() {
     until(&direct, "ready");
     daemon.hold(&["subscribe"], LATE);
 
-    let mut harness = open(&daemon);
+    let mut harness = open(&daemon.socket);
     wait(&mut harness, "the tab", |h| grid(h, 0).contains("ready"));
     wait(&mut harness, "the question", |_| {
         daemon.asked("subscribe", None) > 0
@@ -78,5 +81,31 @@ fn the_window_shows_its_tab_before_the_subscription_is_answered() {
     direct.write_user(0, b"heard\r").unwrap();
     wait(&mut harness, "what came after it", |h| {
         grid(h, 0).contains("got-heard")
+    });
+}
+
+/// Then no `rustermd` has the tabs, and the window runs its own shells.
+#[test]
+fn a_rustermd_that_ends_right_after_the_first_greeting_leaves_a_window_with_a_shell() {
+    empty_home();
+    let socket = PathBuf::from(format!("/tmp/rt-sub-gone-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let path = socket.clone();
+    let standin = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let hello = serde_json::json!({"kind": "hello", "daemon_pid": 1, "uptime_secs": 1,
+            "protocol_version": DAEMON_PROTOCOL_VERSION, "session_count": 0});
+        writeln!(stream, "{hello}").unwrap();
+    });
+    let mut harness = open(&socket);
+    standin.join().unwrap();
+    wait(&mut harness, "its own shell", |h| {
+        grid(h, 0).contains("ready")
     });
 }

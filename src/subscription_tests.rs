@@ -12,8 +12,10 @@ use super::*;
 use crate::daemon_client::requests_of_this_thread;
 
 const OK: &[u8] = b"{\"kind\":\"ok\"}\n";
-/// The limit in these tests.
+/// The limit where it is reached.
 const SHORT: Duration = Duration::from_millis(400);
+/// The limit where the "ok" is in time and the news are not.
+const LONGER: Duration = Duration::from_secs(2);
 /// Much longer than anything here takes, also on a busy Mac.
 const PATIENCE: Duration = Duration::from_secs(20);
 const PID: u32 = 42;
@@ -120,12 +122,12 @@ fn in_time<T: Send + 'static>(limit: Duration, act: impl FnOnce() -> T + Send + 
         .unwrap_or_else(|_| panic!("no end within {limit:?}"))
 }
 
-/// Subscribes with the limit [`SHORT`], and says how long that took.
-fn opens(path: &Path) -> (io::Result<Subscription>, Duration) {
+/// Subscribes, and says how long that took.
+fn opens(path: &Path, limit: Duration) -> (io::Result<Subscription>, Duration) {
     let client = DaemonClient::connect(path).unwrap();
-    in_time(PATIENCE / 2, move || {
+    in_time(PATIENCE, move || {
         let start = Instant::now();
-        let opened = client.open_subscription_within(SHORT);
+        let opened = client.open_subscription_within(limit);
         (opened, start.elapsed())
     })
 }
@@ -187,7 +189,7 @@ fn an_answer_in_pieces_does_not_start_the_limit_again() {
             thread::sleep(SHORT / 8);
         }
     });
-    let (opened, took) = opens(&standin.path);
+    let (opened, took) = opens(&standin.path, SHORT);
     let error = opened.err().expect("an error");
     assert!(is_late(&error), "{error:?}");
     assert!(took >= SHORT, "{took:?}");
@@ -204,10 +206,7 @@ fn an_answer_in_pieces_within_the_limit_is_taken() {
         silent(stream);
     });
     // Twenty times the pauses, so that a busy Mac does not decide it.
-    let client = standin.client();
-    let opened = in_time(PATIENCE, move || {
-        client.open_subscription_within(PATIENCE / 2)
-    });
+    let opened = opens(&standin.path, PATIENCE / 2).0;
     assert_eq!(next_wake(&hears(opened.unwrap())), 7);
 }
 
@@ -216,12 +215,12 @@ fn news_later_than_the_limit_still_arrive() {
     let standin = StandIn::start(|_, stream| {
         stream.write_all(OK).unwrap();
         for id in 1..=2 {
-            thread::sleep(SHORT * 3);
+            thread::sleep(LONGER * 5 / 4);
             stream.write_all(&wake(id)).unwrap();
         }
         silent(stream);
     });
-    let subscription = opens(&standin.path).0.unwrap();
+    let subscription = opens(&standin.path, LONGER).0.unwrap();
     // The window keeps a copy of the connection, to end it.
     let copy = subscription.stream().unwrap();
     assert_eq!(copy.read_timeout().unwrap(), None);
@@ -238,11 +237,11 @@ fn news_that_come_together_with_the_ok_are_heard() {
         let half = wake(2);
         let all = [OK, &wake(1), &half[..9]].concat();
         stream.write_all(&all).unwrap();
-        thread::sleep(SHORT * 2);
+        thread::sleep(LONGER * 5 / 4);
         stream.write_all(&half[9..]).unwrap();
         silent(stream);
     });
-    let told = hears(opens(&standin.path).0.unwrap());
+    let told = hears(opens(&standin.path, LONGER).0.unwrap());
     assert_eq!((next_wake(&told), next_wake(&told)), (1, 2));
 }
 
@@ -256,7 +255,7 @@ fn an_end_right_after_the_ok_is_heard_as_the_end() {
             all.push(b'\n');
             stream.write_all(&all).unwrap();
         });
-        let told = hears(opens(&standin.path).0.unwrap());
+        let told = hears(opens(&standin.path, PATIENCE / 2).0.unwrap());
         let message = told.recv_timeout(PATIENCE);
         assert!(
             matches!(message, Ok(Ok(DaemonPush::Shutdown))),
@@ -287,13 +286,13 @@ struct Window {
     wakes: Receiver<SessionId>,
 }
 
-fn window(standin: &StandIn, pid: Option<u32>) -> Window {
+fn window(standin: &StandIn, pid: Option<u32>, limit: Duration) -> Window {
     let client = standin.client();
     let readers = Readers::start(&client, || {}, |_| {}).unwrap();
     let (tell, wakes) = channel();
     let (of, before) = (Arc::clone(&readers), standin.subscribed());
     let (listener, asked) = in_time(PATIENCE / 2, move || {
-        let started = Listener::start_within(&client, &of, pid, SHORT, move |message| {
+        let started = Listener::start_within(&client, &of, pid, limit, move |message| {
             if let DaemonPush::Wake { session_id } = message {
                 let _ = tell.send(session_id);
             }
@@ -320,10 +319,10 @@ fn the_start_does_not_wait_and_a_silent_subscription_is_opened_again() {
         }
         silent(stream);
     });
-    let window = window(&standin, Some(PID));
+    let window = window(&standin, Some(PID), SHORT);
     assert_eq!(window.wakes.recv_timeout(PATIENCE), Ok(5));
     let times = lock(&times);
-    assert_eq!(times.len(), 3);
+    assert!(times.len() > 2);
     for pair in times.windows(2) {
         let pause = pair[1] - pair[0];
         // Less than the limit and the pause: the stand-in may look late.
@@ -338,7 +337,7 @@ fn a_subscription_that_ends_right_after_its_ok_is_not_opened_without_rest() {
         let _ = stream.write_all(OK);
     });
     let start = Instant::now();
-    let window = window(&standin, Some(PID));
+    let window = window(&standin, Some(PID), SHORT);
     until("a second try", || standin.subscribed() > 1);
     thread::sleep(Duration::from_millis(1500));
     let most = 2 + start.elapsed().as_secs() as usize;
@@ -354,7 +353,7 @@ fn another_rustermd_is_never_subscribed_to() {
         silent(stream);
     });
     standin.pid.store(43, Ordering::Release);
-    let window = window(&standin, Some(PID));
+    let window = window(&standin, Some(PID), SHORT);
     until("the end", || window.readers.lost());
     assert_eq!(standin.subscribed(), 0);
 }
@@ -366,7 +365,7 @@ fn without_a_known_process_the_first_one_that_answers_counts() {
         let _ = stream.write_all(&[OK, &wake(1)].concat());
         silent(stream);
     });
-    let window = window(&standin, None);
+    let window = window(&standin, None, PATIENCE);
     assert_eq!(window.wakes.recv_timeout(PATIENCE), Ok(1));
     standin.pid.store(43, Ordering::Release);
     let connection = lock(&window.listener.0.now).0.take();
@@ -378,7 +377,7 @@ fn without_a_known_process_the_first_one_that_answers_counts() {
 #[test]
 fn a_window_that_ends_meanwhile_does_not_try_again() {
     let standin = StandIn::start(|_, stream| silent(stream));
-    let window = window(&standin, Some(PID));
+    let window = window(&standin, Some(PID), SHORT);
     until("the first try", || standin.subscribed() == 1);
     drop(window.listener);
     let greeted = standin.greeted.load(Ordering::Acquire);

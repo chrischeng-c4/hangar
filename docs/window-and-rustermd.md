@@ -65,9 +65,9 @@ The subscription can break while `rustermd` runs: it drops a subscriber that doe
 
 **The window does not wait for it at the start.** A limit alone would still be 10 s without a picture. So `Listener::start` returns at once, and the thread `rustermd-sub` subscribes, in the same way as after a break: greet, compare the process with the one that the window greeted first, subscribe, mark all tabs. The marks are needed because tabs may have changed before the subscription was there.
 
-Until then the tabs are there and take input. Each one shows the screen that was read when it was attached; new output shows when the subscription is there. This is what a subscription that broke looks like too, and nothing new is shown to the user.
+Until then the tabs are there and take input. Each one shows the screen that was read when it was attached. New output by itself shows when the subscription is there; a resize or a scroll reads the screen before that too. This is what a subscription that broke looks like too, and nothing new is shown to the user.
 
-When the subscription fails, the window tries again after 1 s, for as long as it is open. Before this change an error at the start made the window go on without `rustermd`, with shells of its own. That is only right when no `rustermd` runs. Here one runs and has the tabs, and a second shell for each of them would resume its Claude conversation a second time.
+When the subscription fails, the window tries again after 1 s, for as long as it is open. Before this change an error at the start made the window go on without `rustermd`, with shells of its own. That is only right when no `rustermd` runs, and is still done when nothing listens at its socket any more in the moment the window is set up. Here one runs and has the tabs, and a second shell for each of them would resume its Claude conversation a second time.
 
 **A subscription that ends right after its "ok"** is not opened again at once: from one "ok" to the next try it takes at least 1 s. Without this pause a `rustermd` that ends each subscription would keep the thread busy without rest.
 
