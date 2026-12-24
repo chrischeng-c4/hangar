@@ -49,6 +49,7 @@ use quick_tabs::{
 mod inspector;
 #[cfg(test)]
 mod inspector_tests;
+mod link_files;
 pub(crate) mod links;
 mod live;
 mod look;
@@ -1391,6 +1392,13 @@ impl Rusterm {
             || self.tab_menu.is_some()
             || self.workspace_menu.is_some()
             || self.workspace_sort_menu
+    }
+
+    /// Whether something is in the place of the terminal of the shown tab, or
+    /// over it. A login is a terminal of its own.
+    fn terminal_is_covered(&self) -> bool {
+        self.arrived.is_some()
+            || self.panel.login.is_none() && (self.telemetry_open || self.has_modal_open())
     }
 
     /// Whether a dialog is open that a key must not leave behind. A menu is
@@ -3868,17 +3876,22 @@ fn view_of(
     let shortcut_focus = Rc::clone(&focus_queue);
     cx.shortcuts(move || shortcuts(state, set_state, &shortcut_ui, &shortcut_focus));
     move || {
-        state.with(|rusterm| match &rusterm.arrived {
-            Some(arrived) => move_view::arrived_view(
-                &names::CURRENT,
-                arrived,
-                rusterm.window,
-                show_tabs(set_state, &ui),
-                dialog::quit_dialog(rusterm, (state, set_state), &ui)
-                    .into_iter()
-                    .chain(dialog::restart_ask(rusterm, (state, set_state), &ui)),
-            ),
-            None => view::window(rusterm, (state, set_state), &ui),
+        state.with(|rusterm| {
+            if let Some(sessions) = ui.as_ref().filter(|_| rusterm.terminal_is_covered()) {
+                sessions.forget_held(rusterm.shown_live());
+            }
+            match &rusterm.arrived {
+                Some(arrived) => move_view::arrived_view(
+                    &names::CURRENT,
+                    arrived,
+                    rusterm.window,
+                    show_tabs(set_state, &ui),
+                    dialog::quit_dialog(rusterm, (state, set_state), &ui)
+                        .into_iter()
+                        .chain(dialog::restart_ask(rusterm, (state, set_state), &ui)),
+                ),
+                None => view::window(rusterm, (state, set_state), &ui),
+            }
         })
     }
 }

@@ -70,6 +70,7 @@ The subscription can break while `rustermd` runs: it drops a subscriber that doe
 | Cursor and key modes | From the newest screen in the window. In a tab without a current screen the writer reads the modes before it sends the key. A program that has just changed a mode gets a key in the old form until its screen arrives, as today between two wakes. |
 | `! <cmd>` buttons, `⌘+Click` on a command | The writer reads the screen right before it types, and types nothing when the command is gone from it or when there is no answer. A ⌘+Click compares with the screen of the release. A command that left the screen between the press and the release is typed as it was seen at the press, without its Enter ([terminal input](terminal-input-and-rendering.md)). |
 | `⌘+Click` on a link or a file | Does nothing while the old screen of a tab that was just shown is in view. |
+| Underline under ⌘ (#117) | Read from the shown screen. None while the old screen of a tab that was just shown is in view. Whether a file exists is asked on a thread of its own. |
 | Search | The answer already comes from another thread. The jump to a match becomes a request with a later answer, and an answer for an older query is dropped. |
 
 ## Keys (part 2, first pull request)

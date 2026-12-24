@@ -16,8 +16,8 @@ use surface::{
 };
 use surface_app::{
     AccessibilityPress, CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput, Modifiers,
-    PointDrag, PointDragSession, PointerButton, PointerInput, PointerPhase, Queue, ScrollInput,
-    View,
+    PointDrag, PointDragSession, PointerButton, PointerInput, PointerModifiers, PointerPhase,
+    Queue, ScrollInput, View,
 };
 use surface_material::MaterialSymbol;
 use surface_platform::Clipboard;
@@ -28,6 +28,7 @@ use crate::claude_session::ClaudeSessionInfo;
 use crate::control::Call;
 use crate::copies::{Copied, Copies};
 use crate::deliver::steps;
+use crate::link_files::FileCheck;
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
@@ -88,6 +89,9 @@ enum SelectionMode {
 enum PointerGesture {
     /// Primary `⌘+Click` on a detected link; activates on `Up` unless dragged away.
     CmdClick { origin: (f32, f32) },
+    /// The button is still down, but its release does nothing any more: a
+    /// `⌘+Click` was dragged away, or the lines moved under the press.
+    Over,
     /// Deferred primary press in Claude Code or click-only mouse mode:
     /// dragging promotes to local text selection, while releasing without
     /// dragging sends SGR/X10 Press + Release to the PTY.
@@ -190,6 +194,21 @@ fn shorten(text: &str, max: usize) -> String {
 const OPEN_FAILED_TAKEN: f32 = 230.;
 const OPEN_FAILED_CHARACTER: f32 = 7.;
 
+/// ⌘ is down over the terminal.
+struct Held {
+    /// The pointer, from the top left of the grid, in pixels.
+    at: (f32, f32),
+    /// The screen that was last looked at here.
+    seen: Option<Arc<Snapshot>>,
+}
+
+/// What finds the link under the pointer, beside the drawn screen.
+struct LinkLook {
+    transport: Arc<dyn SessionTransport>,
+    folder: Arc<Mutex<PathBuf>>,
+    files: FileCheck,
+}
+
 /// Draws the window again, from any thread.
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -226,16 +245,28 @@ struct Shown {
     /// The pointer of a selection past the edge. The view scrolls later in a
     /// tab of `rustermd`, and the selection then goes on to this place.
     past_edge: Option<PointerInput>,
+    /// Set while ⌘ is held and the pointer is over the terminal.
+    held: Option<Held>,
+    /// The cells that are underlined for it. Empty when a click there opens
+    /// no address and no file.
+    link: Vec<links::LinkCells>,
+    look: LinkLook,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
 }
 
 impl Shown {
-    fn new(snapshot: Arc<Snapshot>) -> Self {
+    fn new(snapshot: Arc<Snapshot>, look: LinkLook) -> Self {
         let font_size = look::FONT_SIZE;
         let bang_blocks = links::visible_bang_blocks(&snapshot);
         Self {
-            grid: cells::grid_with_options(&snapshot, None, SearchHighlight::default(), font_size),
+            grid: cells::grid_with_options(
+                &snapshot,
+                None,
+                SearchHighlight::default(),
+                &[],
+                font_size,
+            ),
             snapshot,
             selection: None,
             gesture: None,
@@ -255,18 +286,106 @@ impl Shown {
             bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
             bang_blocks,
             past_edge: None,
+            held: None,
+            link: Vec::new(),
+            look,
             redraws: 0,
         }
     }
 
+    /// The row and column under a point from the top left of the grid.
+    fn cell_under(&self, (x, y): (f32, f32)) -> (u16, u16) {
+        cells::cell_at(&self.snapshot, self.cell, x, y)
+    }
+
+    /// The press that is on its way does nothing any more.
+    fn end_gesture(&mut self) {
+        self.gesture = self.gesture.map(|_| PointerGesture::Over);
+        self.pressed_link = None;
+    }
+
+    /// ⌘ is down with the pointer at `at`, or it is not.
+    fn hold(&mut self, at: Option<(f32, f32)>) {
+        match (at, &mut self.held) {
+            (Some(at), Some(held)) => held.at = at,
+            (Some(at), None) => self.held = Some(Held { at, seen: None }),
+            (None, _) => {
+                self.held = None;
+                self.look.files.forget();
+            }
+        }
+        self.look_again();
+    }
+
+    /// Draws again when another link is under the pointer, or none.
+    fn look_again(&mut self) {
+        if self.find_link() {
+            self.redraw();
+        }
+    }
+
+    /// Reads the link under the pointer from the shown screen. True when other
+    /// cells are to be underlined.
+    fn find_link(&mut self) -> bool {
+        let link = self.link_cells().unwrap_or_default();
+        let changed = link != self.link;
+        self.link = link;
+        changed
+    }
+
+    fn link_cells(&mut self) -> Option<Vec<links::LinkCells>> {
+        let held = self.held.as_mut()?;
+        let new = !held
+            .seen
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, &self.snapshot));
+        held.seen = Some(Arc::clone(&self.snapshot));
+        let at = held.at;
+        // A press for a selection or for the program is no click on a link, and
+        // a click on an old screen opens nothing.
+        let opens = matches!(self.gesture, None | Some(PointerGesture::CmdClick { .. }))
+            && self.look.transport.is_current();
+        let link = opens
+            .then(|| {
+                let (row, column) = self.cell_under(at);
+                let folder = self
+                    .look
+                    .folder
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                links::link_at(&self.snapshot, &folder, row, column)
+            })
+            .flatten();
+        let mut files = match link {
+            Some(links::Link::Files(files)) => files,
+            other => {
+                self.look.files.forget();
+                return match other {
+                    Some(links::Link::Url { cells, .. }) => Some(cells),
+                    _ => None,
+                };
+            }
+        };
+        let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+        let found = self.look.files.first(&paths, new)?;
+        Some(files.swap_remove(found).cells)
+    }
+
     fn redraw(&mut self) {
+        self.find_link();
         let search = SearchHighlight {
             matches: &self.search_matches,
             current: self.search_current,
             query: &self.search_query,
         };
-        self.grid =
-            cells::grid_with_options(&self.snapshot, self.selection, search, self.font_size);
+        self.grid = cells::grid_with_options(
+            &self.snapshot,
+            self.selection,
+            search,
+            &self.link,
+            self.font_size,
+        );
         let blocks = links::visible_bang_blocks(&self.snapshot);
         self.bang_actions.resize_with(blocks.len(), OnceCell::new);
         for (index, block) in blocks.iter().enumerate() {
@@ -545,7 +664,12 @@ impl Live {
         transport: Arc<dyn SessionTransport>,
         clipboard: Clipboard,
     ) -> Rc<Self> {
-        let shown = RefCell::new(Shown::new(transport.snapshot()));
+        let look = LinkLook {
+            transport: Arc::clone(&transport),
+            folder: Arc::clone(&folder),
+            files: FileCheck::new(),
+        };
+        let shown = RefCell::new(Shown::new(transport.snapshot(), look));
         Rc::new(Self {
             session_id: session,
             ids: NodeIds::new(session),
@@ -576,7 +700,10 @@ impl Live {
     /// Sets what draws the window again when something changes off the UI
     /// thread, other than the screen.
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
-        *self.waker.borrow_mut() = Some(Arc::new(wake));
+        let wake: Waker = Arc::new(wake);
+        let files = Arc::clone(&wake);
+        self.shown.borrow().look.files.set_waker(move || files());
+        *self.waker.borrow_mut() = Some(wake);
     }
 
     /// The copies of the window, which this tab shares.
@@ -639,6 +766,19 @@ impl Live {
         }
         if !self.visible.swap(visible, Ordering::SeqCst) && visible {
             self.refresh();
+        }
+        // ⌘ can go up over another tab, and nothing says so here.
+        if !visible {
+            self.forget_held();
+        }
+    }
+
+    /// Surface will not say here that ⌘ goes up: the terminal left the view,
+    /// something covers it, or the window has another size.
+    pub(crate) fn forget_held(&self) {
+        let mut shown = self.shown.borrow_mut();
+        if shown.held.is_some() {
+            shown.hold(None);
         }
     }
 
@@ -857,8 +997,14 @@ impl Live {
         self.take_answer();
         let changed = self.take_snapshot();
         self.search_again();
-        if !self.take_answer() && changed {
-            self.shown.borrow_mut().redraw();
+        if !self.take_answer() {
+            let mut shown = self.shown.borrow_mut();
+            if changed {
+                shown.redraw();
+            } else {
+                // The disk may have answered, or the screen be current now.
+                shown.look_again();
+            }
         }
         let past_edge = self.shown.borrow_mut().past_edge.take();
         if let Some(input) = past_edge.filter(|_| changed) {
@@ -885,7 +1031,7 @@ impl Live {
         if snapshot.size != shown.snapshot.size {
             // Its lines are wrapped at other places now.
             shown.selection = None;
-            shown.gesture = None;
+            shown.end_gesture();
         }
         shown.snapshot = snapshot;
         if !shown.search_query.is_empty() {
@@ -1158,7 +1304,7 @@ impl Live {
     /// The lines are about to be at other places, and the screen that says
     /// where can be late.
     fn drop_selection(&self) {
-        self.shown.borrow_mut().gesture = None;
+        self.shown.borrow_mut().end_gesture();
         self.clear_selection();
     }
 
@@ -1172,8 +1318,7 @@ impl Live {
             let mut shown = self.shown.borrow_mut();
             shown.snapshot = snapshot;
             shown.selection = None;
-            shown.gesture = None;
-            shown.pressed_link = None;
+            shown.end_gesture();
             shown.search_matches.clear();
             shown.search_current = None;
             shown.search_jump = true;
@@ -1493,6 +1638,27 @@ impl Live {
         }
     }
 
+    /// The pointer from the top left of the grid, while ⌘ is down over it.
+    fn held_at(
+        keys: Modifiers,
+        position: Option<(f32, f32)>,
+        bounds: surface::Rect,
+    ) -> Option<(f32, f32)> {
+        position
+            .filter(|&(x, y)| keys.meta && bounds.contains(x, y))
+            .map(|(x, y)| (x - bounds.x, y - bounds.y))
+    }
+
+    /// Whether [`Shown::hold`] has anything to do: ⌘ went down or up, or the
+    /// pointer is over another cell with it. Without ⌘ a move does nothing.
+    fn holds_anew(shown: &Shown, at: Option<(f32, f32)>) -> bool {
+        match (&shown.held, at) {
+            (None, None) => false,
+            (Some(held), Some(at)) => shown.cell_under(held.at) != shown.cell_under(at),
+            _ => true,
+        }
+    }
+
     /// Whether the terminal screen should accept `input` through raw pointer
     /// capture instead of letting it fall back to ordinary pointer routing.
     fn accepts_pointer_input(&self, input: PointerInput) -> bool {
@@ -1507,7 +1673,8 @@ impl Live {
                 _ => false,
             },
             PointerPhase::Move => {
-                if shown.gesture.is_some() {
+                let held = Self::held_at(input.modifiers, Some(input.position), input.bounds);
+                if shown.gesture.is_some() || Self::holds_anew(&shown, held) {
                     true
                 } else if shown.snapshot.mouse_mode == MouseMode::Motion && !bypass {
                     let (row, col) = cells::cell_at(
@@ -1536,6 +1703,8 @@ impl Live {
             PointerPhase::Up => self.pointer_up(input),
             PointerPhase::Cancel => self.pointer_cancel(input),
         }
+        let held = Self::held_at(input.modifiers, Some(input.position), input.bounds);
+        self.shown.borrow_mut().hold(held);
     }
 
     fn pointer_down(&self, input: PointerInput) {
@@ -1701,7 +1870,7 @@ impl Live {
         match gesture {
             Some(PointerGesture::CmdClick { origin, .. }) => {
                 if (input.position.0 - origin.0).hypot(input.position.1 - origin.1) > 6.0 {
-                    self.shown.borrow_mut().gesture = None;
+                    self.shown.borrow_mut().end_gesture();
                 }
             }
             Some(PointerGesture::MouseReport { button, last_cell }) => {
@@ -1766,7 +1935,7 @@ impl Live {
             }) => {
                 self.update_selection_move(input, mode, anchor_span, dragged);
             }
-            None => {
+            Some(PointerGesture::Over) | None => {
                 // Hover motion in DEC ?1003h (`MouseMode::Motion`) with no button pressed.
                 let bypass = input.modifiers.alt || input.modifiers.shift;
                 // The program that wanted it may have ended.
@@ -1985,7 +2154,7 @@ impl Live {
                 }
                 self.focus();
             }
-            None => {}
+            Some(PointerGesture::Over) | None => {}
         }
     }
 
@@ -2146,6 +2315,7 @@ impl Live {
         let wheel = Rc::clone(self);
         let pinch = Rc::clone(self);
         let screen_keys = Rc::clone(self);
+        let held_keys = Rc::clone(self);
         let screen = Node::new(Role::Group, "Terminal screen")
             .id(&self.ids.screen)
             // Only a focusable node takes a press from the input under it.
@@ -2154,7 +2324,19 @@ impl Live {
             .styled(Style::default().absolute(fill));
         children.push(
             View::new(screen)
-                .cursor(CursorStyle::Text)
+                .cursor(if shown.link.is_empty() {
+                    CursorStyle::Text
+                } else {
+                    CursorStyle::Pointer
+                })
+                .on_modifiers_change(move |keys: PointerModifiers| {
+                    let held = Live::held_at(keys.modifiers, keys.position, keys.bounds);
+                    if !Live::holds_anew(&held_keys.shown.borrow(), held) {
+                        return None;
+                    }
+                    let live = Rc::clone(&held_keys);
+                    Some(action(move || live.shown.borrow_mut().hold(held)))
+                })
                 .translate_command_keys()
                 .on_key(move |press: &KeyPress| {
                     if let Some(act) = screen_keys.key(press) {
