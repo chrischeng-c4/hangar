@@ -100,7 +100,8 @@ impl Awaits {
         }
     }
 
-    fn is_idle(&self) -> bool {
+    /// No text waits, and none is being typed.
+    pub(crate) fn is_idle(&self) -> bool {
         self.typing.is_none() && self.texts.is_empty()
     }
 

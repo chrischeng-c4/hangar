@@ -32,6 +32,7 @@ A build with debug assertions counts the requests that this thread makes, and th
 | Tab writer (`tab-input`) | 1 for each tab with work, ends 2 s after its queue is empty | Sends the queue of one tab in order |
 | Layout, Auto-Ask switches | 1 each while there is something to send | Sends the newest value; values in between are skipped |
 | Control worker | 1 for each command that has to wait | `tab read`, `tab send`, `tab open` and so on |
+| `awake` | 1 | Tells macOS while there is work, so that a hidden window is not held back ([app-nap](app-nap.md)) |
 
 Two screen readers, so that the tab the user switches to is fetched also while the answer for the tab before is late. A tab has at most one fetch on its way.
 
@@ -74,6 +75,18 @@ The subscription can break while `rustermd` runs: it drops a subscriber that doe
 | `⌘+Click` on a link or a file | Does nothing while the old screen of a tab that was just shown is in view. |
 | Underline under ⌘ (#117) | Read from the shown screen. None while the old screen of a tab that was just shown is in view. Whether a file exists is asked on a thread of its own. |
 | Search | The answer already comes from another thread. The jump to a match becomes a request with a later answer, and an answer for an older query is dropped. |
+
+### How the answer with a screen is read (#314)
+
+An answer of `rustermd` is one line of JSON, an object whose `kind` says what it is. Serde reads such an enum in two steps: first the whole object into a buffer of its own, then the type out of the buffer. For most answers that costs nothing. A screen has one object for each cell, and the buffer made 12,025 allocations for a plain screen of 200x60 where 16 are enough, and took about half of the time of reading.
+
+So the answer to the question for a screen, and only that one, is read straight into its type first. If that does not succeed for whatever reason (an error answer, another kind, a line that is broken or cut), the same line is read as every other answer is, and that result counts. An answer that is not a screen therefore means what it always meant, with the same error text.
+
+- What is sent does not change. A `rustermd` that already runs, such as one of 0.8.1, needs nothing new.
+- Both ways to ask do this: the readers of the window, and the queue of a tab that looks before it types.
+- Fields that this version does not know are skipped, as before. One difference: what is inside such a field is not looked at any more. Before, a number like `1e999`, half of a surrogate pair or a very deep nesting (128 levels, counted from the start of the line) in there made the whole answer an error. `rustermd` never writes these.
+
+`src/daemon_answer_tests.rs` counts the allocations, compares every kind of answer and thousands of broken lines with the reading in two steps, and has the measurement (`measure_the_answer_with_a_screen`, not part of the suite).
 
 ## Keys (part 2, first pull request)
 

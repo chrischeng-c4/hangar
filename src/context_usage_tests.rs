@@ -1033,6 +1033,90 @@ fn totals_start_again_for_a_shorter_file() {
     assert_eq!(read_all(&mut reader, &file), None);
 }
 
+/// A line that is no answer, of about this many bytes.
+fn filler(bytes: usize) -> String {
+    format!("{{\"type\":\"user\",\"x\":\"{}\"}}\n", "y".repeat(bytes))
+}
+
+#[test]
+fn totals_keep_no_read_buffer() {
+    let file = scratch("sum-buffer").join("c.jsonl");
+    let whole = answer("a", (1, 10, 0, 5), false) + &filler(1 << 20).repeat(3);
+    let half = &answer("b", (1, 1, 0, 1), false)[..40];
+    write(&file, &(whole.clone() + half));
+    let mut reader = TotalsReader::default();
+    assert_eq!(read_all(&mut reader, &file), totals(11, 5));
+    // Only the line that is not whole yet stays, not the room of what was read.
+    assert_eq!(reader.unfinished(), half.as_bytes());
+    assert!(
+        reader.unfinished().capacity() < 1024,
+        "{}",
+        reader.unfinished().capacity()
+    );
+    // Also after more was added.
+    append(&file, &answer("b", (1, 1, 0, 1), false)[40..]);
+    append(&file, &whole);
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+    assert!(
+        reader.unfinished().capacity() < 1024,
+        "{}",
+        reader.unfinished().capacity()
+    );
+}
+
+#[test]
+fn totals_read_only_what_was_added() {
+    use std::io::{Seek, SeekFrom, Write};
+    let file = scratch("sum-added").join("c.jsonl");
+    let first = answer("a", (1, 10, 0, 5), false);
+    write(&file, &first);
+    let mut reader = TotalsReader::default();
+    assert_eq!(read_all(&mut reader, &file), totals(11, 5));
+    // What was read already is not looked at again: it could not be read now.
+    let mut old = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    old.seek(SeekFrom::Start(0)).unwrap();
+    old.write_all(&b"\"assistant\"".repeat(20)[..first.len() - 1])
+        .unwrap();
+    append(&file, &answer("b", (1, 1, 0, 1), false));
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+}
+
+#[test]
+fn totals_count_an_answer_across_two_steps() {
+    let file = scratch("sum-across").join("c.jsonl");
+    let cut = answer("b", (1, 1, 0, 1), false);
+    let mut text = answer("a", (1, 10, 0, 5), false);
+    // The step ends 40 bytes into the second answer.
+    text.push_str(&filler(1 << 20).repeat(31));
+    let room = TOTALS_STEP as usize - 40 - text.len() - filler(0).len();
+    text.push_str(&filler(room));
+    text.push_str(&cut);
+    write(&file, &text);
+    let mut reader = TotalsReader::default();
+    assert!(reader.step(&file), "more is left");
+    assert_eq!(reader.unfinished(), &cut.as_bytes()[..40]);
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+}
+
+#[test]
+fn totals_start_again_for_a_file_cut_in_an_unfinished_line() {
+    let file = scratch("sum-cut").join("c.jsonl");
+    let (first, next) = (
+        answer("a", (1, 10, 0, 5), false),
+        answer("b", (1, 1, 0, 1), false),
+    );
+    write(&file, &(first.clone() + &next[..60]));
+    let mut reader = TotalsReader::default();
+    assert_eq!(read_all(&mut reader, &file), totals(11, 5));
+    // The same file, shorter: what was kept of the line is not put before it.
+    let open = fs::OpenOptions::new().write(true).open(&file).unwrap();
+    open.set_len((first.len() + 20) as u64).unwrap();
+    assert_eq!(read_all(&mut reader, &file), totals(11, 5));
+    assert_eq!(reader.unfinished(), &next.as_bytes()[..20]);
+    append(&file, &next[20..]);
+    assert_eq!(read_all(&mut reader, &file), totals(13, 6));
+}
+
 #[test]
 fn totals_of_a_file_without_answers_are_none() {
     let file = scratch("sum-none").join("c.jsonl");

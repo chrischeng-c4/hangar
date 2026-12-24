@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 # Part 1 is the unit tests, the doc tests and these files. Part 2 is every other
 # file in tests/, so a new file needs no change here. When the parts need
 # clearly different times on CI, move a file.
-part_1="bundle_script daemon_reopen hive move_in rush_pair start_on_show window_redraws"
+part_1="bundle_rush bundle_script control_starts daemon_reopen hive move_in rush_pair start_on_show window_redraws"
 
 list=""
 if [[ "${1:-}" == "--list" ]]; then
@@ -41,6 +41,14 @@ if [[ -n "$list" ]]; then
     exit 0
 fi
 
-cargo test --workspace --locked "${targets[@]}"
-# Cargo does not run doc tests together with chosen targets.
-[[ "$part" != 1 ]] || cargo test --workspace --locked --doc
+# A failure does not stop what is behind it, so one run shows every failure
+# (#290). The part still fails, with the status of the first step that failed.
+status=0
+cargo test --workspace --locked --no-fail-fast "${targets[@]}" || status=$?
+if [[ "$part" == 1 ]]; then
+    # Cargo does not run doc tests together with chosen targets.
+    doc_status=0
+    cargo test --workspace --locked --no-fail-fast --doc || doc_status=$?
+    [[ "$status" != 0 ]] || status=$doc_status
+fi
+exit "$status"

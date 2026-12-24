@@ -97,12 +97,13 @@ fn dependency_versions_match_the_resolved_packages() {
     }
 }
 
-/// The versions of issue 233. From here on the thread of the window does not
-/// wait for a late GPU or display.
+/// The versions of issue 325. From here on an application can read the text that
+/// an input method composes. Since those of issue 233 (v0.20.0) the thread of the
+/// window does not wait for a late GPU or display.
 #[test]
-fn weave_and_surface_are_at_least_the_versions_of_rusterm_0_8_1() {
+fn weave_and_surface_are_at_least_the_versions_of_rusterm_0_9_0() {
     let info: Value = serde_json::from_str(&run(&["version", "--json"])).unwrap();
-    for (key, at_least) in [("weave", (0, 20, 0)), ("surface", (0, 20, 0))] {
+    for (key, at_least) in [("weave", (0, 21, 0)), ("surface", (0, 21, 0))] {
         let version = info[key]["version"].as_str().unwrap();
         let mut parts = version.split('.').map(|part| part.parse::<u64>().unwrap());
         let mut next = || parts.next().unwrap();
@@ -242,4 +243,39 @@ fn reports_expected_rush_revision() {
     let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(info.get("expected_rush_sha").is_some());
     assert!(info.get("expected_rush_tag").is_some());
+}
+
+/// The version, the rush build and the names belong together. From 0.7.0 the
+/// pair tag is `v` plus the version of the app, and the version is 0.7.1 or
+/// later: rush 0.7.1 is the first one that reads the new variables. The commit
+/// is checked for its form only, because it changes at each release.
+#[test]
+fn the_version_the_rush_build_and_the_names_changed_together() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    assert_eq!(rusterm::names::CURRENT, rusterm::names::NEW);
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap_or_else(|_| panic!("{version}")))
+        .collect();
+    assert_eq!(numbers.len(), 3, "{version}");
+    assert!(
+        (numbers[0], numbers[1], numbers[2]) >= (0, 7, 1),
+        "{version}"
+    );
+    let pair = read("rush.pair");
+    assert!(pair.contains(&format!("\ntag=v{version}\n")), "{pair}");
+    let commit = pair
+        .lines()
+        .find_map(|line| line.strip_prefix("commit="))
+        .unwrap_or("");
+    assert!(
+        commit.len() == 40
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{pair}"
+    );
+    assert!(read("scripts/names.sh").contains("NAMES_BUILT_PROGRAM=\"rusterm\""));
 }
