@@ -116,7 +116,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// The window closes. In-process programs (both active and soft-closed/parked)
 /// are told to end before any is waited for, so that ones that ignore SIGHUP
 /// cost half a second together, not each. When backed by `rustermd`, dropping
-/// detaches cleanly without sending SIGHUP.
+/// detaches cleanly without sending SIGHUP; only closed tabs end.
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.flush();
@@ -793,16 +793,55 @@ impl Sessions {
             .count()
     }
 
-    /// The window is about to end: waits once until `rustermd` has what was
-    /// typed, the tabs that were closed and the last layout, for
-    /// [`LAST_WORDS`] at the most.
+    /// Ends the terminals of tabs that the window before this one had closed,
+    /// one after the other up to the first error, and returns those that ended
+    /// within [`LAST_WORDS`]. The first frame waits for this.
+    pub(crate) fn end_closed(&self, ids: Vec<SessionId>) -> Vec<SessionId> {
+        let Some(daemon) = &self.daemon else {
+            return Vec::new();
+        };
+        let client = Arc::clone(&daemon.client);
+        let end = Instant::now() + LAST_WORDS;
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for id in ids {
+                // One that is not ended in time is shown, so it must run on.
+                if Instant::now() >= end
+                    || client.close_session(id).is_err()
+                    || tell.send(id).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let mut ended = Vec::new();
+        while let Ok(id) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            ended.push(id);
+        }
+        ended
+    }
+
+    /// Records which tab has the terminal `id`. `rustermd` knows only the tab
+    /// id that it was started with.
+    pub(crate) fn name_terminal(&self, id: SessionId, tab_id: &str) {
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
+    }
+
+    /// The window is about to end: ends the closed tabs, which nobody can
+    /// reopen after it, and waits once until `rustermd` has that, what was
+    /// typed and the last layout, for [`LAST_WORDS`] at the most.
     pub(crate) fn flush(&self) {
         let Some(daemon) = &self.daemon else { return };
         if self.flushed.replace(true) {
             return;
         }
         let end = Instant::now() + LAST_WORDS;
-        for live in self.all_live().iter().chain(&self.all_parked_live()) {
+        for (tab, _) in std::mem::take(&mut *self.parked.borrow_mut()).into_values() {
+            if let Tab::Running { live, .. } = tab {
+                self.end(live);
+            }
+        }
+        for live in self.all_live() {
             live.transport().flush(end);
         }
         for live in self.closing.take() {
