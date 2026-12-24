@@ -111,10 +111,10 @@ impl Rusterm {
     /// Whether the profile has a tab that runs, or one that would lose its
     /// conversation with the profile.
     pub(crate) fn has_tabs_in_use(&self) -> bool {
-        self.workspaces
-            .iter()
-            .flat_map(|w| &w.sessions)
-            .any(|t| (t.live.is_some() && t.exit.is_none()) || t.is_still_to_resume())
+        self.workspaces.iter().flat_map(|w| &w.sessions).any(|t| {
+            t.exit.is_none() && (t.live.is_some() || t.is_starting_shell())
+                || t.is_still_to_resume()
+        })
     }
 
     /// The conversation `id` runs in the tab of `owner`: no other tab shows it.
