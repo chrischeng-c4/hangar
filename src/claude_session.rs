@@ -1138,7 +1138,11 @@ fn pairs(answer: &[u8], asker: &Asker) -> Option<Vec<(u32, u32)>> {
 
 /// Lists `(pid, ppid)` for the living processes of this user.
 pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
-    process_table().unwrap_or_else(one_by_one)
+    list_from(process_table())
+}
+
+fn list_from(table: Option<Vec<(u32, u32)>>) -> Vec<(u32, u32)> {
+    table.unwrap_or_else(one_by_one)
 }
 
 /// The process table with one question for each process (`libproc`).

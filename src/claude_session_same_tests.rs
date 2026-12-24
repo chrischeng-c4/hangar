@@ -3,6 +3,7 @@
 //! session file read each time.
 
 use super::*;
+use std::os::fd::FromRawFd;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -326,12 +327,66 @@ fn one_call_gives_the_processes_that_single_questions_give() {
     for pair in &stayed {
         assert!(all.contains(pair), "{pair:?} is missing");
     }
-    // What only the call has came and went, or was a child of a process that
-    // ended just then.
-    let known: HashSet<_> = first.iter().chain(&last).map(|(pid, _)| *pid).collect();
-    for (pid, _) in table.iter().filter(|(pid, _)| !known.contains(pid)) {
-        assert!(process_start(*pid).is_none(), "{pid} is too much");
+    // And nothing more: in a moment in which no process comes or goes, both
+    // ways say the same.
+    let set = |pairs: Vec<(u32, u32)>| pairs.into_iter().collect::<HashSet<_>>();
+    let same = (0..200).any(|_| {
+        let before = set(one_by_one());
+        let table = set(process_table().unwrap());
+        before == table && before == set(one_by_one())
+    });
+    assert!(same, "they never say the same");
+}
+
+/// A process that has begun to exit does not answer a question any more. Its
+/// id can be that of an old session file.
+#[test]
+fn a_process_that_is_exiting_is_not_in_the_table() {
+    let (mut master, mut slave) = (0, 0);
+    let none = std::ptr::null_mut::<libc::c_void>();
+    // SAFETY: the pointers are to two locals, and null asks for no name.
+    let made = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            none.cast(),
+            none.cast(),
+            none.cast(),
+        )
+    };
+    assert_eq!(made, 0);
+    // SAFETY: both were just opened and have no other owner.
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    // Its exit waits until somebody reads what it wrote, and nobody does.
+    let mut command = Command::new("/bin/echo");
+    command.arg("x".repeat(500)).stdin(Stdio::null());
+    let mut child = Ended(command.stdout(slave).spawn().unwrap());
+    // The last one that has the terminal open must be the child.
+    drop(command);
+    let (pid, me) = (child.0.id(), std::process::id());
+    let mut tried = false;
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        let answers = process_start(pid).is_some();
+        let table = process_table().unwrap();
+        if child.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        if !answers {
+            tried = true;
+            assert!(!table.contains(&(pid, me)), "it is exiting");
+        }
     }
+    assert!(tried, "its exit was too quick");
+    drop(master);
+}
+
+#[test]
+fn without_the_table_the_processes_are_asked_one_by_one() {
+    let me = std::process::id();
+    let is_me = |(pid, _): &(u32, u32)| *pid == me;
+    assert!(list_from(None).iter().any(is_me));
+    assert_eq!(list_from(Some(vec![(7, 1)])), [(7, 1)]);
 }
 
 /// An answer of the kernel with these processes: id, parent, user, state.
@@ -373,6 +428,13 @@ fn an_answer_that_does_not_look_right_is_not_used() {
     let root = Asker { uid: 0, ..me };
     let all = pairs(&answer(&[(60, 1, 501, RUNS), (70, 60, 0, RUNS)]), &root);
     assert_eq!(all, Some(vec![(60, 1), (70, 60)]), "root sees all users");
+
+    // The other flag says that it has a terminal.
+    let mut exits = answer(&[(61, 60, 501, RUNS), own]);
+    exits[32..36].copy_from_slice(&0x2004_u32.to_ne_bytes());
+    assert_eq!(pairs(&exits, &me), only_own, "it has begun to exit");
+    exits[32..36].copy_from_slice(&0x0004_u32.to_ne_bytes());
+    assert_eq!(pairs(&exits, &me), Some(vec![(61, 60), (70, 60)]));
 
     assert_eq!(pairs(&[], &me), None);
     assert_eq!(pairs(&good[..good.len() - 4], &me), None, "another size");
