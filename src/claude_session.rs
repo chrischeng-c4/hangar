@@ -1084,7 +1084,9 @@ fn process_table() -> Option<Vec<(u32, u32)>> {
             )
         };
         if read == 0 {
-            return pairs(answer.get(..size)?, &asker);
+            return pairs(answer.get(..size)?, &asker, |pid| {
+                process_start(pid).is_some()
+            });
         }
         if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
             return None;
@@ -1116,7 +1118,7 @@ const EXITS: u32 = 0x2000;
 /// have begun to exit, which can take a while.
 /// `None` when the answer has not the expected form, or the asker is not in it
 /// as expected: then the places of the fields may be others.
-fn pairs(answer: &[u8], asker: &Asker) -> Option<Vec<(u32, u32)>> {
+fn pairs(answer: &[u8], asker: &Asker, _answers: impl Fn(u32) -> bool) -> Option<Vec<(u32, u32)>> {
     let (processes, rest) = answer.as_chunks::<KINFO>();
     if processes.is_empty() || !rest.is_empty() {
         return None;

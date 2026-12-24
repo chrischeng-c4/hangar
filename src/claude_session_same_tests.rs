@@ -327,21 +327,20 @@ fn one_call_gives_the_processes_that_single_questions_give() {
     for pair in &stayed {
         assert!(all.contains(pair), "{pair:?} is missing");
     }
-    // And nothing more: in a moment in which no process comes or goes, both
-    // ways say the same.
-    let set = |pairs: Vec<(u32, u32)>| pairs.into_iter().collect::<HashSet<_>>();
-    let same = (0..200).any(|_| {
-        let before = set(one_by_one());
-        let table = set(process_table().unwrap());
-        before == table && before == set(one_by_one())
+    // And nothing more: what only the call has came or went meanwhile. One that
+    // did both in so short a time is in neither list, so there are some tries.
+    let same = (0..50).any(|_| {
+        let mut asked: HashSet<_> = one_by_one().into_iter().collect();
+        let table = process_table().unwrap();
+        asked.extend(one_by_one());
+        table.iter().all(|pair| asked.contains(pair))
     });
-    assert!(same, "they never say the same");
+    assert!(same, "the call always gives more");
 }
 
-/// A process that has begun to exit does not answer a question any more. Its
-/// id can be that of an old session file.
-#[test]
-fn a_process_that_is_exiting_is_not_in_the_table() {
+/// A child whose exit waits until somebody reads what it wrote, and the
+/// terminal that nobody reads.
+fn exits_slowly() -> (Ended, File) {
     let (mut master, mut slave) = (0, 0);
     let none = std::ptr::null_mut::<libc::c_void>();
     // SAFETY: the pointers are to two locals, and null asks for no name.
@@ -355,30 +354,46 @@ fn a_process_that_is_exiting_is_not_in_the_table() {
         )
     };
     assert_eq!(made, 0);
+    // The child must be the only one that has the terminal, also when another
+    // test starts a program now.
+    for end in [master, slave] {
+        // SAFETY: the descriptor was just opened.
+        assert_eq!(
+            unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
     // SAFETY: both were just opened and have no other owner.
     let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-    // Its exit waits until somebody reads what it wrote, and nobody does.
     let mut command = Command::new("/bin/echo");
     command.arg("x".repeat(500)).stdin(Stdio::null());
-    let mut child = Ended(command.stdout(slave).spawn().unwrap());
-    // The last one that has the terminal open must be the child.
-    drop(command);
-    let (pid, me) = (child.0.id(), std::process::id());
-    let mut tried = false;
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    while std::time::Instant::now() < end {
-        let answers = process_start(pid).is_some();
-        let table = process_table().unwrap();
-        if child.0.try_wait().unwrap().is_some() {
-            break;
+    let child = Ended(command.stdout(slave).spawn().unwrap());
+    (child, master)
+}
+
+/// A process that has begun to exit does not answer a question any more. Its
+/// id can be that of an old session file.
+#[test]
+fn a_process_that_is_exiting_is_not_in_the_table() {
+    let me = std::process::id();
+    // A program that another test starts can get the terminal all the same.
+    let tried = (0..20).any(|_| {
+        let (mut child, _unread) = exits_slowly();
+        let pid = child.0.id();
+        let mut tried = false;
+        loop {
+            let answers = process_start(pid).is_some();
+            let table = process_table().unwrap();
+            if child.0.try_wait().unwrap().is_some() {
+                return tried;
+            }
+            if !answers {
+                tried = true;
+                assert!(!table.contains(&(pid, me)), "it is exiting");
+            }
         }
-        if !answers {
-            tried = true;
-            assert!(!table.contains(&(pid, me)), "it is exiting");
-        }
-    }
-    assert!(tried, "its exit was too quick");
-    drop(master);
+    });
+    assert!(tried, "its exit was always too quick");
 }
 
 #[test]
@@ -403,6 +418,7 @@ fn answer(of: &[(i32, i32, u32, u8)]) -> Vec<u8> {
 
 #[test]
 fn an_answer_that_does_not_look_right_is_not_used() {
+    let not_asked = |pid: u32| -> bool { panic!("{pid} has no mark") };
     const RUNS: u8 = 2;
     const ENDED: u8 = 5;
     let me = Asker {
@@ -412,7 +428,7 @@ fn an_answer_that_does_not_look_right_is_not_used() {
     };
     let own = (70, 60, 501, RUNS);
     let good = answer(&[(0, 0, 0, RUNS), (60, 1, 501, RUNS), own]);
-    assert_eq!(pairs(&good, &me), Some(vec![(60, 1), (70, 60)]));
+    assert_eq!(pairs(&good, &me, not_asked), Some(vec![(60, 1), (70, 60)]));
     let some = [
         (60, 1, 0, RUNS),
         (61, 60, 501, ENDED),
@@ -421,30 +437,53 @@ fn an_answer_that_does_not_look_right_is_not_used() {
     ];
     let only_own = Some(vec![(70, 60)]);
     assert_eq!(
-        pairs(&answer(&some), &me),
+        pairs(&answer(&some), &me, not_asked),
         only_own,
         "others and ended ones"
     );
     let root = Asker { uid: 0, ..me };
-    let all = pairs(&answer(&[(60, 1, 501, RUNS), (70, 60, 0, RUNS)]), &root);
+    let all = pairs(
+        &answer(&[(60, 1, 501, RUNS), (70, 60, 0, RUNS)]),
+        &root,
+        not_asked,
+    );
     assert_eq!(all, Some(vec![(60, 1), (70, 60)]), "root sees all users");
 
     // The other flag says that it has a terminal.
     let mut exits = answer(&[(61, 60, 501, RUNS), own]);
     exits[32..36].copy_from_slice(&0x2004_u32.to_ne_bytes());
-    assert_eq!(pairs(&exits, &me), only_own, "it has begun to exit");
-    exits[32..36].copy_from_slice(&0x0004_u32.to_ne_bytes());
-    assert_eq!(pairs(&exits, &me), Some(vec![(61, 60), (70, 60)]));
-
-    assert_eq!(pairs(&[], &me), None);
-    assert_eq!(pairs(&good[..good.len() - 4], &me), None, "another size");
+    assert_eq!(pairs(&exits, &me, |_| false), only_own, "it is exiting");
+    // The mark comes a little before a question finds it no more.
+    let both = Some(vec![(61, 60), (70, 60)]);
     assert_eq!(
-        pairs(&answer(&[(60, 1, 501, RUNS)]), &me),
+        pairs(&exits, &me, |pid| pid == 61),
+        both,
+        "it still answers"
+    );
+    exits[32..36].copy_from_slice(&0x0004_u32.to_ne_bytes());
+    assert_eq!(pairs(&exits, &me, not_asked), both, "it only runs");
+
+    assert_eq!(pairs(&[], &me, not_asked), None);
+    assert_eq!(
+        pairs(&good[..good.len() - 4], &me, not_asked),
+        None,
+        "another size"
+    );
+    assert_eq!(
+        pairs(&answer(&[(60, 1, 501, RUNS)]), &me, not_asked),
         None,
         "without me"
     );
-    assert_eq!(pairs(&answer(&[(70, 61, 501, RUNS)]), &me), None, "parent");
-    assert_eq!(pairs(&answer(&[(70, 60, 502, RUNS)]), &me), None, "user");
+    assert_eq!(
+        pairs(&answer(&[(70, 61, 501, RUNS)]), &me, not_asked),
+        None,
+        "parent"
+    );
+    assert_eq!(
+        pairs(&answer(&[(70, 60, 502, RUNS)]), &me, not_asked),
+        None,
+        "user"
+    );
 }
 
 /// Run it by name, with `--ignored --nocapture`. With the processes of this Mac
