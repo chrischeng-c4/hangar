@@ -53,11 +53,12 @@ When the window closes, the thread ends the activity. macOS ends it too when the
 ## Limits
 
 - A program that does not report its state ([Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status)), such as a build in a plain shell, looks like an idle one and does not hold the activity. Its `rusterm` commands do.
-- The first command after a long quiet time finds a window that is held back. It waits until macOS has lifted the priority, about a second on a busy Mac.
+- The first command after a long quiet time finds a window that is held back. Taking the connection, reading the request and telling macOS all still run at the low priority. The whole of it was not measured, only the last step, once: 1.3 s. On a busy Mac the first command can take several seconds. One that timed out can still be carried out later, so look before you repeat it.
 - The same holds for a program that begins to work by itself after a long quiet time, for example after an automatic nudge: the window hears of it late, and is quick from then on.
 - An interactive command (`tty.run`) and the tab of a sign-in hold the activity only while they start. They have the status Running for as long as they are there, and can wait for the user for hours.
 - A program that dies while it says that it works keeps its status when its shell does not mark its prompts (OSC 133). Until the tab gets another report or is closed, it holds the activity.
-- `tab send` to a program that takes no input is in work until the text is written, also after its caller has given up.
+- A text for a program that takes no input is in work until it is written, also after its caller has given up: `tab send`, `msg send`, and a text that waited for a Claude and is being typed. There is no time limit. Closing the tab always ends it. A text that waits for its turn is dropped at once. One that is already on its way to `rustermd` is given up when the tab cannot be reopened any more, about 60 s after it was closed.
+- When `rustermd` has ended and another one has taken its place, programs do not hold the activity in this window any more, because its tabs belong to the old one. Commands still do. A new window is as usual.
 - `--sample`, `--smoke`, the window of a move and the one that says that a restart failed do not hold it.
 
 ## How to look at it
