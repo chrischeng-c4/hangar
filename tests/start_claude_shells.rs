@@ -161,16 +161,28 @@ fn the_installed_rush_is_ready_only_at_an_empty_prompt() {
     becomes(&terminal, Prompt::Busy);
     becomes(&terminal, Prompt::Ready);
     send(b"echo 'open\r");
+    // `Busy` holds from the write on: wait for the prompt of the next line.
+    wait(&terminal, "the continuation prompt", |t| {
+        has_line(t, ">") && t.bracketed_paste_enabled()
+    });
     thread::sleep(Duration::from_millis(600));
     assert_ne!(terminal.prompt(), Prompt::Ready);
     send(b"\x03");
     becomes(&terminal, Prompt::Ready);
 
     // Typed while a program ran.
-    send(b"/bin/sleep 3\r");
-    becomes(&terminal, Prompt::Busy);
+    // It runs until `go` is there, so the text is typed while it runs.
+    send(b"/bin/sh -c ': >started; while [ ! -e go ]; do /bin/sleep 0.01; done; echo done'\r");
+    wait(&terminal, "the program", |_| dir.join("started").exists());
+    assert_eq!(terminal.prompt(), Prompt::Busy);
     send(b"ec");
-    thread::sleep(Duration::from_millis(2000));
+    wait(&terminal, "the echo", |t| has_line(t, "ec"));
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait(&terminal, "the next prompt", |t| {
+        t.tail_lines(20).iter().any(|line| line.ends_with("done")) && t.bracketed_paste_enabled()
+    });
+    // Longer than a prompt must stand to count.
+    thread::sleep(Duration::from_millis(400));
     assert_eq!(terminal.prompt(), Prompt::Typed);
     send(b"\x03");
     becomes(&terminal, Prompt::Ready);
@@ -196,6 +208,12 @@ fn zsh_and_bash_without_shell_integration_are_never_ready() {
     ] {
         let dir = stub("nomarks");
         let terminal = interactive(Path::new(shell), args, &dir);
+        // `NoMark` holds before any output too: wait for the shell's prompt.
+        wait(&terminal, "a prompt", |t| {
+            t.tail_lines(20)
+                .iter()
+                .any(|line| line.len() > 1 && line.ends_with(['%', '$']))
+        });
         becomes(&terminal, Prompt::NoMark);
         thread::sleep(Duration::from_millis(800));
         assert_eq!(terminal.prompt(), Prompt::NoMark, "{shell}");
