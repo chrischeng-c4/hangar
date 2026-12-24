@@ -16,7 +16,7 @@ use rusterm::transport::SessionTransport;
 
 const SCRIPT: &str = "stty raw -echo
 printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'
-exec cat";
+sleep 2; exec cat -u -v";
 
 fn socket(tag: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/hg-sc-{tag}-{}.sock", std::process::id()))
@@ -47,8 +47,18 @@ fn the_daemon_checks_the_prompt_and_types_once() {
     assert_eq!(typed.expect("an answer"), Prompt::Ready);
     let again = transport.type_at_prompt("hello-once");
     assert_eq!(again.expect("an answer"), Prompt::Busy);
-    thread::sleep(Duration::from_millis(400));
-    let screen = transport.tail_lines(10).join("\n");
+    // `cat` starts late and shows an Enter as `^M`. Input keeps its order, so
+    // all that was typed is on the screen once `END` is there.
+    transport.write_user(b"END").expect("input is taken");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let screen = loop {
+        let screen = transport.tail_lines(10).join("\n");
+        if screen.contains("END") {
+            break screen;
+        }
+        assert!(Instant::now() < deadline, "no END:\n{screen}");
+        thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(screen.matches("hello-once").count(), 1, "{screen}");
     server.shutdown();
     server.join();

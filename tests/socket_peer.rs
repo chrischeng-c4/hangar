@@ -16,6 +16,9 @@ use support::sh;
 use surface_app::Application;
 use weave_desktop::testing::Harness;
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 fn temporary(tag: &str) -> PathBuf {
     let path = PathBuf::from(format!("/tmp/hg-pr-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -238,7 +241,7 @@ fn the_daemon_commands_say_why_they_do_not_connect() {
     let server = DaemonServer::start(&socket).unwrap();
     symlink(&socket, &link).unwrap();
     for command in ["status", "stop"] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        let output = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", command, "--socket"])
             .arg(&link)
             .env("RUSTERM_PTY_SOCKET", &link)

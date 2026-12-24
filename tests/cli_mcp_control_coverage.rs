@@ -11,6 +11,9 @@ use rusterm::control::{client_socket_path, ControlResponse, ControlServer};
 use rusterm::mcp;
 use serde_json::{json, Value};
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn iso_sock(tag: &str) -> PathBuf {
@@ -1055,12 +1058,12 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
 
     // Run the `rusterm` binary directly with `--version` and `--help` to cover `main.rs` CLI dispatch.
     let bin = env!("CARGO_BIN_EXE_rusterm");
-    let ver = std::process::Command::new(bin)
+    let ver = rusterm_bin::command(bin)
         .arg("--version")
         .output()
         .expect("run rusterm --version");
     assert!(ver.status.success());
-    let help = std::process::Command::new(bin)
+    let help = rusterm_bin::command(bin)
         .arg("--help")
         .output()
         .expect("run rusterm --help");
@@ -1102,9 +1105,14 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let extra = UnixStream::connect(&cap_sock).unwrap();
-    extra
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    // The server says no and closes at once, before this side goes on.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // macOS refuses the option when the other side has closed. The answer is
+    // there to be read, and a read does not wait then.
+    match extra.set_read_timeout(Some(std::time::Duration::from_secs(20))) {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+        set => set.unwrap(),
+    }
     let mut extra_reader = BufReader::new(extra);
     let mut cap_line = String::new();
     extra_reader.read_line(&mut cap_line).unwrap();
