@@ -1114,11 +1114,12 @@ const KINFO_PPID: usize = 560;
 const EXITS: u32 = 0x2000;
 
 /// The pairs in the answer of the kernel, without what single questions do not
-/// give: processes of other users, unless root asks, and those that ended or
-/// have begun to exit, which can take a while.
+/// give: processes of other users, unless root asks, and those that ended.
+/// One that has begun to exit is there for a while longer, and at some point it
+/// answers no question any more: `answers` is asked about these.
 /// `None` when the answer has not the expected form, or the asker is not in it
 /// as expected: then the places of the fields may be others.
-fn pairs(answer: &[u8], asker: &Asker, _answers: impl Fn(u32) -> bool) -> Option<Vec<(u32, u32)>> {
+fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<Vec<(u32, u32)>> {
     let (processes, rest) = answer.as_chunks::<KINFO>();
     if processes.is_empty() || !rest.is_empty() {
         return None;
@@ -1134,9 +1135,10 @@ fn pairs(answer: &[u8], asker: &Asker, _answers: impl Fn(u32) -> bool) -> Option
         if pid == asker.pid {
             asks = ppid == asker.ppid && uid == asker.uid;
         }
+        let ended = u32::from(one[KINFO_STATE]) == libc::SZOMB;
         let exits = number(KINFO_FLAGS)? & EXITS != 0;
-        let ended = exits || u32::from(one[KINFO_STATE]) == libc::SZOMB;
-        if pid > 0 && !ended && (uid == asker.uid || asker.uid == 0) {
+        let ours = uid == asker.uid || asker.uid == 0;
+        if pid > 0 && !ended && ours && (!exits || answers(pid)) {
             found.push((pid, ppid));
         }
     }
