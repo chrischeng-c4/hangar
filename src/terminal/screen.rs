@@ -266,6 +266,26 @@ struct View {
     top: Row<TermCell>,
 }
 
+impl View {
+    /// Whether `row` at `address` is the row at the top of the view.
+    ///
+    /// One thing in a row of the history can still change: the sign in its last
+    /// cell that a wide character did not fit there goes away when that
+    /// character, in the row below, is overwritten.
+    fn is_topped_by(&self, (address, row): (usize, &Row<TermCell>)) -> bool {
+        let last = Column(self.top.len() - 1);
+        let end = |row: &Row<TermCell>| {
+            let mut cell = row[last].clone();
+            cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            cell
+        };
+        address == self.address
+            && row.len() == self.top.len()
+            && row[..last] == self.top[..last]
+            && end(row) == end(&self.top)
+    }
+}
+
 impl Screen {
     pub(super) fn new(size: Size, scrollback: usize, colors: Option<DefaultColors>) -> Self {
         let events = Events::default();
@@ -330,7 +350,7 @@ impl Screen {
             // Lines only go up, and never further than the terminal says.
             Some(view) if now > view.offset => (view.offset..=now.min(history))
                 .rev()
-                .find(|&offset| self.top_of(offset) == (view.address, &view.top))
+                .find(|&offset| view.is_topped_by(self.top_of(offset)))
                 // It left the history, so the oldest lines are the nearest.
                 .unwrap_or(history),
             _ => now.min(history),
