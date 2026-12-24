@@ -630,6 +630,12 @@ impl TotalsReader {
         self.whole.filter(|sum| *sum != Totals::default())
     }
 
+    /// What is kept of a line whose end was not read yet, with its room.
+    #[cfg(test)]
+    pub(crate) fn unfinished(&self) -> &Vec<u8> {
+        &self.rest
+    }
+
     /// The last answer of the conversation. `tail` is what [`last_answer`]
     /// found just before the last step.
     fn answer(&mut self, tail: Option<Answer>) -> Option<Answer> {
