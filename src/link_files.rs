@@ -3,9 +3,62 @@
 //! rules are in `docs/terminal-input-and-rendering.md`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-#[allow(dead_code)]
-pub(crate) struct FileCheck;
+type Exists = Box<dyn Fn(&Path) -> bool + Send + Sync>;
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct State {
+    /// The question of the window. An answer to another one is dropped.
+    wanted: Option<Vec<PathBuf>>,
+    /// What the thread takes next. A newer question replaces an older one.
+    next: Option<Vec<PathBuf>>,
+    /// The answer to `wanted`, the last one when it was put again.
+    found: Option<usize>,
+    /// The thread is there, and looks at `next` before it ends.
+    running: bool,
+    wake: Option<Wake>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    exists: Exists,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run(&self) {
+        loop {
+            let paths = {
+                let mut state = self.state();
+                let Some(paths) = state.next.take() else {
+                    state.running = false;
+                    return;
+                };
+                paths
+            };
+            let found = paths.iter().position(|path| (self.exists)(path));
+            let wake = {
+                let mut state = self.state();
+                if state.wanted.as_ref() != Some(&paths) || state.found == found {
+                    continue;
+                }
+                state.found = found;
+                state.wake.clone()
+            };
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
+}
+
+/// Answers one question at a time, for one tab.
+pub(crate) struct FileCheck(Arc<Shared>);
 
 impl FileCheck {
     pub fn new() -> Self {
@@ -13,22 +66,49 @@ impl FileCheck {
     }
 
     /// `exists` stands in for the disk.
-    pub fn asking(_exists: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
-        Self
+    pub fn asking(exists: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Shared {
+            state: Mutex::default(),
+            exists: Box::new(exists),
+        }))
     }
 
     /// Sets what draws the window again when an answer has come.
-    pub fn set_waker(&self, _wake: impl Fn() + Send + Sync + 'static) {}
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.0.state().wake = Some(Arc::new(wake));
+    }
 
     /// The first of `paths` that exists, as far as is known now. A question
     /// that is new, or put `again`, is answered later, and the window is woken
     /// when the answer is another one.
-    pub fn first(&self, _paths: &[PathBuf], _again: bool) -> Option<usize> {
-        None
+    pub fn first(&self, paths: &[PathBuf], again: bool) -> Option<usize> {
+        let mut state = self.0.state();
+        let new = state.wanted.as_deref() != Some(paths);
+        if new {
+            state.wanted = Some(paths.to_vec());
+            state.found = None;
+        }
+        if new || again {
+            state.next = Some(paths.to_vec());
+            if !state.running {
+                let shared = Arc::clone(&self.0);
+                // Without a thread nothing is underlined.
+                state.running = std::thread::Builder::new()
+                    .name("rusterm-link-file".to_owned())
+                    .spawn(move || shared.run())
+                    .is_ok();
+            }
+        }
+        state.found
     }
 
     /// No file is under the pointer. The next question is a new one.
-    pub fn forget(&self) {}
+    pub fn forget(&self) {
+        let mut state = self.0.state();
+        state.wanted = None;
+        state.next = None;
+        state.found = None;
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! URL and file path link detection on terminal lines, and non-blocking open.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -46,17 +47,16 @@ pub(crate) fn detect_shown_at(
     if row >= shown.size.rows {
         return None;
     }
-    // A link of the program's own goes where it says, not where its text
-    // does: it is decided here, with no fall back to the text.
-    if let Some(index) = shown
-        .links
-        .iter()
-        .position(|run| run.row == row && (run.start..=run.end).contains(&pos.column))
-    {
-        return linked_url(shown, index).map(LinkTarget::Url);
-    }
-    if let Some(target) = address_at(shown, cwd, row, pos.column) {
-        return Some(target);
+    match link_at(shown, cwd, row, pos.column) {
+        Some(Link::Url { url, .. }) => return Some(LinkTarget::Url(url)),
+        Some(Link::Files(files)) => {
+            if let Some(target) = files.into_iter().find_map(FileLink::target) {
+                return Some(target);
+            }
+        }
+        // Not opened, and nothing else is looked for in its text.
+        None if program_link(shown, row, pos.column).is_some() => return None,
+        None => {}
     }
     let block = visible_bang_blocks(shown)
         .into_iter()
@@ -96,10 +96,52 @@ pub(crate) enum Link {
     Files(Vec<FileLink>),
 }
 
+impl FileLink {
+    /// The file, when it exists. This asks the disk.
+    fn target(self) -> Option<LinkTarget> {
+        self.path.exists().then(|| LinkTarget::File {
+            path: std::fs::canonicalize(&self.path).unwrap_or(self.path),
+            line: self.line,
+            column: self.column,
+        })
+    }
+}
+
+/// The run of a link of the program's own at a cell of the view.
+fn program_link(shown: &Snapshot, row: u16, column: u16) -> Option<usize> {
+    shown
+        .links
+        .iter()
+        .position(|run| run.row == row && (run.start..=run.end).contains(&column))
+}
+
 /// The link under a cell of the view. It reads `shown` and nothing else: not
 /// the terminal, and not the disk.
-pub(crate) fn link_at(_shown: &Snapshot, _cwd: &Path, _row: u16, _column: u16) -> Option<Link> {
-    None
+pub(crate) fn link_at(shown: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<Link> {
+    // A link of the program's own goes where it says, not where its text
+    // does: it is decided here, with no fall back to the text.
+    match program_link(shown, row, column) {
+        Some(index) => linked_url(shown, index),
+        None => address_at(shown, cwd, row, column),
+    }
+}
+
+/// The cells in view of a part of a line.
+fn cells_of(glyphs: &[Glyph]) -> Vec<LinkCells> {
+    let mut cells: Vec<LinkCells> = Vec::new();
+    for glyph in glyphs {
+        let Some(row) = glyph.row else { continue };
+        let end = glyph.column + u16::from(glyph.wide);
+        match cells.last_mut().filter(|last| last.row == row) {
+            Some(last) => last.end = end,
+            None => cells.push(LinkCells {
+                row,
+                start: glyph.column,
+                end,
+            }),
+        }
+    }
+    cells
 }
 
 /// Whether the terminal, as `now` has it, still shows `block` where `drawn` had
@@ -228,7 +270,7 @@ fn drawn_lines(snapshot: &Snapshot) -> Vec<DrawnLine<'_>> {
 
 /// The URL or file path under a cell of the view, when the frame shows all of
 /// it as it is.
-fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<LinkTarget> {
+fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<Link> {
     let lines = drawn_lines(snapshot);
     let (at, index) = lines.iter().enumerate().find_map(|(at, line)| {
         let index = line.glyphs.iter().position(|glyph| {
@@ -241,7 +283,12 @@ fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<
     if line.broken {
         return None;
     }
-    let target = detect_in_line(&line.text, index, cwd)?;
+    let found = find_in_line(&line.text, index, cwd)?;
+    let cells = |part: &Range<usize>| {
+        let from = line.text[..part.start].chars().count();
+        let count = line.text[part.clone()].chars().count();
+        cells_of(&line.glyphs[from..from + count])
+    };
 
     // The word under the pointer, which holds the whole target.
     let characters: Vec<char> = line.text.chars().collect();
@@ -261,16 +308,21 @@ fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<
     {
         return None;
     }
-    match &target {
-        LinkTarget::Url(url) => {
+    match found {
+        InLine::Url(part) => {
+            let url = &line.text[part.clone()];
             if !host_in_view(line, url, index)
                 || url.chars().any(|c| c.is_control() || is_invisible(c))
                 || cut_by_program(snapshot, line, lines.get(at + 1), url, index)
             {
                 return None;
             }
+            Some(Link::Url {
+                url: url.to_owned(),
+                cells: cells(&part),
+            })
         }
-        _ => {
+        InLine::Files(files) => {
             if line.glyphs[start..end]
                 .iter()
                 .any(|glyph| glyph.row.is_none())
@@ -278,15 +330,21 @@ fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<
             {
                 return None;
             }
+            let link = |file: NamedFile| FileLink {
+                cells: cells(&file.part),
+                path: file.path,
+                line: file.line,
+                column: file.column,
+            };
+            Some(Link::Files(files.into_iter().map(link).collect()))
         }
     }
-    Some(target)
 }
 
-/// The address of the OSC 8 link whose run is `index`, when the window may
-/// open it: the text of the link is the address itself. The destination is
-/// not shown yet, so a link with any other text is not opened.
-fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
+/// The OSC 8 link whose run is `index`, when the window may open it: the text
+/// of the link is the address itself. The destination is not shown yet, so a
+/// link with any other text is not opened.
+fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
     let runs = &snapshot.links;
     let uri = runs[index].uri.as_str();
     if !(uri.starts_with("https://") || uri.starts_with("http://"))
@@ -358,8 +416,25 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<String> {
     };
     // One link over several rows, or the same address on lines of its own.
     let parts: Vec<String> = runs[from..=to].iter().map(text).collect::<Option<_>>()?;
-    let whole = parts.concat() == uri || (!wrapped && parts.iter().all(|part| part == uri));
-    (whole && stands_alone(snapshot, &runs[from], &runs[to], uri)).then(|| uri.to_owned())
+    let one = parts.concat() == uri;
+    let whole = one || (!wrapped && parts.iter().all(|part| part == uri));
+    if !whole || !stands_alone(snapshot, &runs[from], &runs[to], uri) {
+        return None;
+    }
+    let own = if one {
+        &runs[from..=to]
+    } else {
+        &runs[index..=index]
+    };
+    let cells = own.iter().map(|run| LinkCells {
+        row: run.row,
+        start: run.start,
+        end: run.end,
+    });
+    Some(Link::Url {
+        url: uri.to_owned(),
+        cells: cells.collect(),
+    })
 }
 
 /// Whether `next` goes on from `first` over a broken line: the terminal
@@ -443,7 +518,8 @@ fn stands_alone(snapshot: &Snapshot, first: &LinkRun, last: &LinkRun, uri: &str)
     if before.is_empty() && after.is_empty() {
         return true;
     }
-    find_url_at(&format!("{before}{uri}{after}"), before.len()).as_deref() == Some(uri)
+    let line = format!("{before}{uri}{after}");
+    find_url_at(&line, before.len()).is_some_and(|part| &line[part] == uri)
 }
 
 /// Whether `row` is indented and starts like the rest of an address.
@@ -512,16 +588,52 @@ fn host_in_view(line: &DrawnLine, url: &str, index: usize) -> bool {
         .all(|glyph| glyph.row.is_some())
 }
 
-/// Detects a URL or existing file path at `char_index` within a logical line.
-pub(crate) fn detect_in_line(line: &str, char_index: usize, cwd: &Path) -> Option<LinkTarget> {
+/// A file that a part of a line can mean.
+struct NamedFile {
+    path: PathBuf,
+    line: Option<u32>,
+    column: Option<u32>,
+    /// The bytes of the line that name it.
+    part: Range<usize>,
+}
+
+/// What a place in a line may open.
+enum InLine {
+    /// The bytes of the address.
+    Url(Range<usize>),
+    /// At least one. The first one that exists is meant.
+    Files(Vec<NamedFile>),
+}
+
+/// Finds a URL, or the files that may be meant, at `char_index` within a
+/// logical line. The disk is not asked.
+fn find_in_line(line: &str, char_index: usize, cwd: &Path) -> Option<InLine> {
     let (target_byte, ch) = line.char_indices().nth(char_index)?;
     if ch.is_whitespace() {
         return None;
     }
     if let Some(url) = find_url_at(line, target_byte) {
-        return Some(LinkTarget::Url(url));
+        return Some(InLine::Url(url));
     }
-    find_file_at(line, target_byte, cwd)
+    let files = files_at(line, target_byte, cwd);
+    (!files.is_empty()).then_some(InLine::Files(files))
+}
+
+/// Detects a URL or existing file path at `char_index` within a logical line.
+#[cfg(test)]
+pub(crate) fn detect_in_line(line: &str, char_index: usize, cwd: &Path) -> Option<LinkTarget> {
+    match find_in_line(line, char_index, cwd)? {
+        InLine::Url(part) => Some(LinkTarget::Url(line[part].to_owned())),
+        InLine::Files(files) => files.into_iter().find_map(|file| {
+            let link = FileLink {
+                path: file.path,
+                line: file.line,
+                column: file.column,
+                cells: Vec::new(),
+            };
+            link.target()
+        }),
+    }
 }
 
 /// Opens `target` without blocking the UI thread, and says nothing when that
@@ -582,7 +694,8 @@ pub(crate) fn open_with(
         });
 }
 
-fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
+/// The bytes of the address that holds `target_byte`.
+fn find_url_at(line: &str, target_byte: usize) -> Option<Range<usize>> {
     // One pass over the line: an address starting after the click cannot hold
     // it, so the search stops there. Each address is read once.
     let mut resume = 0;
@@ -616,7 +729,7 @@ fn find_url_at(line: &str, target_byte: usize) -> Option<String> {
             && !candidate[scheme_len..].starts_with('/')
             && target_byte < end
         {
-            return Some(candidate.to_owned());
+            return Some(start..end);
         }
         resume = raw_end.max(start + scheme_len);
     }
@@ -850,7 +963,8 @@ fn trim_url_trailing(mut url: &str) -> &str {
     url
 }
 
-fn find_file_at(line: &str, target_byte: usize, cwd: &Path) -> Option<LinkTarget> {
+/// The files that the word at `target_byte` can mean, the likeliest first.
+fn files_at(line: &str, target_byte: usize, cwd: &Path) -> Vec<NamedFile> {
     let tok_start = line[..target_byte]
         .rfind(char::is_whitespace)
         .map_or(0, |idx| {
@@ -862,28 +976,25 @@ fn find_file_at(line: &str, target_byte: usize, cwd: &Path) -> Option<LinkTarget
         .map_or(line.len(), |idx| target_byte + idx);
 
     let (start, end) = trim_token_wrappers(line, tok_start, tok_end);
+    let mut files = Vec::new();
     if target_byte < start || target_byte >= end {
-        return None;
+        return files;
     }
     let token = &line[start..end];
-    if let Some(target) = parse_file_candidate(token, cwd) {
-        return Some(target);
-    }
+    name_files(token, cwd, start..end, &mut files);
     if let Some(stripped) = token.strip_prefix("file://") {
-        if let Some(target) = parse_file_candidate(stripped, cwd) {
-            return Some(target);
-        }
+        name_files(stripped, cwd, start..end, &mut files);
     }
     if let Some(eq) = token.find('=') {
         let rhs_start = start + eq + 1;
         if target_byte >= rhs_start && rhs_start < end {
             let (s, e) = trim_token_wrappers(line, rhs_start, end);
             if target_byte >= s && target_byte < e {
-                return parse_file_candidate(&line[s..e], cwd);
+                name_files(&line[s..e], cwd, s..e, &mut files);
             }
         }
     }
-    None
+    files
 }
 
 fn trim_token_wrappers(line: &str, mut start: usize, mut end: usize) -> (usize, usize) {
@@ -909,58 +1020,45 @@ fn trim_token_wrappers(line: &str, mut start: usize, mut end: usize) -> (usize, 
     (start, end)
 }
 
-fn parse_file_candidate(raw: &str, cwd: &Path) -> Option<LinkTarget> {
-    if raw.is_empty() {
-        return None;
-    }
-    // Try `path:line:col` first, then `path:line`, then plain `path`.
+/// Adds what `raw`, the text of `part`, can mean: `path:line:col` first, then
+/// `path:line`, then plain `path`.
+fn name_files(raw: &str, cwd: &Path, part: Range<usize>, files: &mut Vec<NamedFile>) {
+    let mut add = |path: &str, line, column| {
+        files.extend(resolve_path(path, cwd).map(|path| NamedFile {
+            path,
+            line,
+            column,
+            part: part.clone(),
+        }));
+    };
     if let Some((prefix, last)) = raw.rsplit_once(':') {
-        if let Ok(num1) = last.parse::<u32>() {
-            if let Some((path_part, line_str)) = prefix.rsplit_once(':') {
-                if let Ok(line_num) = line_str.parse::<u32>() {
-                    if let Some(path) = resolve_existing_path(path_part, cwd) {
-                        return Some(LinkTarget::File {
-                            path,
-                            line: Some(line_num),
-                            column: Some(num1),
-                        });
-                    }
+        if let Ok(last) = last.parse::<u32>() {
+            if let Some((path, line)) = prefix.rsplit_once(':') {
+                if let Ok(line) = line.parse::<u32>() {
+                    add(path, Some(line), Some(last));
                 }
             }
-            if let Some(path) = resolve_existing_path(prefix, cwd) {
-                return Some(LinkTarget::File {
-                    path,
-                    line: Some(num1),
-                    column: None,
-                });
-            }
+            add(prefix, Some(last), None);
         }
     }
-    resolve_existing_path(raw, cwd).map(|path| LinkTarget::File {
-        path,
-        line: None,
-        column: None,
-    })
+    add(raw, None, None);
 }
 
-fn resolve_existing_path(candidate: &str, cwd: &Path) -> Option<PathBuf> {
+/// The path that `candidate` names, when it looks like one.
+fn resolve_path(candidate: &str, cwd: &Path) -> Option<PathBuf> {
     if candidate.is_empty() || candidate == "." || candidate == ".." {
         return None;
     }
-    let resolved = if candidate.starts_with('/') {
-        PathBuf::from(candidate)
+    if candidate.starts_with('/') {
+        Some(PathBuf::from(candidate))
     } else if let Some(rest) = candidate.strip_prefix("~/") {
         let home = std::env::var_os("HOME")?;
-        PathBuf::from(home).join(rest)
+        Some(PathBuf::from(home).join(rest))
     } else if candidate.contains('/') || has_extension_shape(candidate) {
-        cwd.join(candidate)
+        Some(cwd.join(candidate))
     } else {
-        return None;
-    };
-    if !resolved.exists() {
-        return None;
+        None
     }
-    Some(std::fs::canonicalize(&resolved).unwrap_or(resolved))
 }
 
 fn has_extension_shape(candidate: &str) -> bool {
@@ -2314,7 +2412,7 @@ mod tests {
             ),
             // On three rows of 40.
             (
-                "a https://a.example/0123456789012345678901234567890123456789012345678901234567 b",
+                "a https://a.example/01234567890123456789012345678901234567890123456789012345678901234567 b",
                 vec![
                     "https://a.example/01234567890123456789|\
                      0123456789012345678901234567890123456789|01234567",
@@ -2340,10 +2438,6 @@ mod tests {
             (osc(a, "the page"), vec![]),
             (osc("https://evil.example/", a), vec![]),
             (osc("file:///etc/hosts", "file:///etc/hosts"), vec![]),
-            (
-                format!("{}.evil", osc("https://a.example", "https://a.example")),
-                vec![],
-            ),
         ] {
             assert_eq!(underlines(40, 8, root, &bytes), wanted, "{bytes:?}");
         }
@@ -2352,6 +2446,26 @@ mod tests {
             underlines(40, 8, root, &osc(long, long)),
             ["https://a.example/0123456789012345678901|234567890123456789"]
         );
+    }
+
+    /// Text right against a link of the program: the link opens nothing. A
+    /// click on the text opens the address that is read there as a whole, and
+    /// that is what is underlined, over the link too.
+    #[test]
+    fn text_right_against_a_link_is_underlined_with_all_that_it_opens() {
+        let link = osc("https://a.example", "https://a.example");
+        let tab = still(40, 6, &format!("{link}.evil"));
+        let shown = tab.snapshot();
+        let root = Path::new("/");
+        assert_eq!(click(&tab, 0, 3), None);
+        assert_eq!(held(&shown, root, 0, 3), None);
+        assert_eq!(click(&tab, 0, 19), url("https://a.example.evil"));
+        let whole = LinkCells {
+            row: 0,
+            start: 0,
+            end: 21,
+        };
+        assert_eq!(held(&shown, root, 0, 19), Some(vec![whole]));
     }
 
     #[test]
@@ -2762,7 +2876,13 @@ mod tests {
         let url = "https://x中";
         let vt = format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\\r\n");
         let snap = crate::terminal::snapshot_from_vt(10, 4, vt.as_bytes());
-        assert_eq!(linked_url(&snap, 0).as_deref(), Some(url));
+        let row = |row, end| LinkCells { row, start: 0, end };
+        let link = Link::Url {
+            url: url.to_owned(),
+            // The run of the program goes to the edge, and a click opens there.
+            cells: vec![row(0, 9), row(1, 1)],
+        };
+        assert_eq!(linked_url(&snap, 0), Some(link));
     }
 
     #[test]

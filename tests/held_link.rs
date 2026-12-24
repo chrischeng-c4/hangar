@@ -95,9 +95,10 @@ fn event(
         .expect("the pointer is taken");
 }
 
-/// Moves the pointer to a cell of the first tab.
+/// Moves the pointer to a cell of the first tab. As in the app, a change of
+/// the keys is told before the move that carries them.
 fn over(window: &mut Window, column: u32, row: u32, modifiers: Modifiers) {
-    window.draw();
+    keys(window, modifiers);
     let at = place(window.runtime(), 0, column, row);
     event(window.runtime_mut(), PointerPhase::Move, at, modifiers);
     window.draw();
@@ -198,10 +199,15 @@ fn it_goes_away_when_the_pointer_leaves_and_when_the_window_loses_the_focus() {
     over(&mut window, 3, 0, NONE);
     keys(&mut window, COMMAND);
     assert_eq!(lines(&window), shown);
-    window.runtime_mut().dispatch(Event::Blur).unwrap();
+    // What the macOS host calls.
+    window.runtime_mut().window_deactivated().unwrap();
     window.draw();
     assert_eq!(lines(&window), NOTHING);
     assert_eq!(cursor(&window, 3, 0), CursorStyle::Text);
+    // Back in the window with the key still down.
+    window.runtime_mut().window_activated().unwrap();
+    over(&mut window, 4, 0, COMMAND);
+    assert_eq!(lines(&window), shown);
 }
 
 #[test]
@@ -384,14 +390,14 @@ fn a_program_that_reads_the_mouse_keeps_its_reports_and_its_links() {
     over(&mut window, 4, 0, COMMAND);
     assert_eq!(lines(&window), ["https://example.com/agent"]);
     assert_eq!(cursor(&window, 4, 0), CursorStyle::Pointer);
-    window.see("[<43;5;1M");
+    window.see("[<35;5;1M");
     // The same cell is reported once, also when the keys change over it.
     keys(&mut window, NONE);
     assert_eq!(lines(&window), NOTHING);
     keys(&mut window, COMMAND);
     over(&mut window, 4, 0, COMMAND);
     over(&mut window, 7, 0, COMMAND);
-    window.see("[<43;8;1M");
+    window.see("[<35;8;1M");
     let text = window.grid().text();
     assert_eq!(text.matches("[<").count(), 2, "{text}");
 }
@@ -472,7 +478,7 @@ fn a_tab_without_a_terminal_takes_the_keys_and_shows_nothing() {
 // Tabs of rustermd.
 
 fn app_over(app: &mut App, tab: u64, column: u32, row: u32, modifiers: Modifiers) {
-    app.harness.draw();
+    app_keys(app, modifiers);
     let at = place(app.harness.runtime(), tab, column, row);
     event(app.harness.runtime_mut(), PointerPhase::Move, at, modifiers);
     app.harness.draw();
