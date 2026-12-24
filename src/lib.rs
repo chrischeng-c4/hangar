@@ -74,6 +74,8 @@ pub mod profiles;
 pub(crate) mod quick_tabs;
 pub mod quiet;
 #[cfg(test)]
+mod quiet_list_tests;
+#[cfg(test)]
 mod quiet_tests;
 pub mod redraws;
 mod restart;
@@ -722,6 +724,8 @@ pub struct Session {
     pub(crate) folded: bool,
     /// The shell `live` could not start. `status` does not say it.
     pub(crate) start_failed: bool,
+    /// It has finished since the user last showed it. Not saved.
+    pub(crate) new_result: bool,
     /// Active or restored Claude Code session ID for this tab, if any.
     pub claude_session_id: Option<String>,
     /// A conversation that was not resumed because it may still run. It is
@@ -782,6 +786,7 @@ impl Session {
             last_used: Some(quiet::now()),
             folded: false,
             start_failed: false,
+            new_result: false,
             claude_session_id: None,
             waiting_claude_session_id: None,
             session_name: None,

@@ -7,18 +7,18 @@ use surface::Rect;
 use surface_app::{Event, KeyPress, PointerButton, PointerInput, PointerPhase};
 use weave_desktop::testing::Harness;
 
-const NOW: u64 = 1_800_000_000;
-const LONG_AGO: u64 = NOW - 2 * QUIET_AFTER;
+pub(super) const NOW: u64 = 1_800_000_000;
+pub(super) const LONG_AGO: u64 = NOW - 2 * QUIET_AFTER;
 
 /// A tab that the user has not used for an hour.
-fn tab(name: &str, status: Status) -> Session {
+pub(super) fn tab(name: &str, status: Status) -> Session {
     let mut tab = Session::new(&format!("~/dev/{name}"), None, Program::Claude, status);
     tab.last_used = Some(LONG_AGO);
     tab
 }
 
 /// A tab that has a conversation and no shell yet.
-fn not_started(name: &str) -> Session {
+pub(super) fn not_started(name: &str) -> Session {
     let mut tab = tab(name, Status::Idle);
     tab.claude_session_id = Some("11111111-2222-4333-8444-555555555555".to_owned());
     assert!(tab.not_started());
@@ -26,7 +26,7 @@ fn not_started(name: &str) -> Session {
 }
 
 /// A workspace that shows `shown` and has `quiet` quiet tabs after it.
-fn workspace(quiet: usize) -> Workspace {
+pub(super) fn workspace(quiet: usize) -> Workspace {
     let mut tabs = vec![tab("shown", Status::Idle)];
     tabs.extend((0..quiet).map(|n| tab(&format!("quiet-{n}"), Status::Done)));
     Workspace::new("shop", tabs)
@@ -36,7 +36,7 @@ fn names(workspace: &Workspace) -> Vec<&str> {
     workspace.sessions.iter().map(Session::name).collect()
 }
 
-fn folded(workspace: &Workspace) -> Vec<&str> {
+pub(super) fn folded(workspace: &Workspace) -> Vec<&str> {
     let folded = workspace.sessions.iter().filter(|tab| tab.folded);
     folded.map(Session::name).collect()
 }
@@ -343,7 +343,7 @@ fn what_a_program_does_is_no_use_by_the_user() {
 }
 
 /// A window that shows `rusterm` without shells, and its state.
-fn window(rusterm: Rusterm) -> (Harness, Shared) {
+pub(super) fn window(rusterm: Rusterm) -> (Harness, Shared) {
     let (window, state, _) = show_window(1280., |_| (rusterm, None));
     (window, state)
 }
@@ -415,7 +415,7 @@ fn a_command_for_a_tab_of_another_profile_is_no_use_by_the_user() {
 
 // The strip and the keys.
 
-fn click(window: &mut Harness, id: &str) {
+pub(super) fn click(window: &mut Harness, id: &str) {
     let (x, y) = middle(window, id);
     move_to(window, x, y);
     for phase in [PointerPhase::Down, PointerPhase::Up] {
@@ -439,40 +439,44 @@ fn pointer(window: &mut Harness, phase: PointerPhase, x: f32, y: f32) {
 }
 
 /// A change that does not come from the window, as a report of a program.
-fn change(window: &mut Harness, set_state: WriteSignal<Rusterm>, apply: impl FnOnce(&mut Rusterm)) {
+pub(super) fn change(
+    window: &mut Harness,
+    set_state: WriteSignal<Rusterm>,
+    apply: impl FnOnce(&mut Rusterm),
+) {
     set_state.update(apply);
     window.runtime_mut().wake().expect("a wake");
     window.draw();
 }
 
-fn move_to(window: &mut Harness, x: f32, y: f32) {
+pub(super) fn move_to(window: &mut Harness, x: f32, y: f32) {
     pointer(window, PointerPhase::Move, x, y);
     window.draw();
 }
 
-fn bounds(window: &Harness, id: &str) -> Rect {
+pub(super) fn bounds(window: &Harness, id: &str) -> Rect {
     let runtime = window.runtime();
     let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
     runtime.computed().expect("a layout").nodes[node.index()].bounds
 }
 
-fn middle(window: &Harness, id: &str) -> (f32, f32) {
+pub(super) fn middle(window: &Harness, id: &str) -> (f32, f32) {
     let bounds = bounds(window, id);
     (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
 }
 
-fn has(window: &Harness, id: &str) -> bool {
+pub(super) fn has(window: &Harness, id: &str) -> bool {
     window.runtime().dom().by_id(id).is_some()
 }
 
-fn said(window: &Harness, id: &str) -> String {
+pub(super) fn said(window: &Harness, id: &str) -> String {
     let dom = window.runtime().dom();
     let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
     dom.get(node).unwrap().name().to_owned()
 }
 
 /// The names of the tabs in the strip, from left to right.
-fn strip(window: &Harness, state: ReadSignal<Rusterm>) -> Vec<String> {
+pub(super) fn strip(window: &Harness, state: ReadSignal<Rusterm>) -> Vec<String> {
     let names = state.with(|h| {
         let tabs = h.current().expect("a workspace").sessions.iter();
         tabs.map(|tab| tab.name().to_owned()).collect::<Vec<_>>()
@@ -487,7 +491,7 @@ fn strip(window: &Harness, state: ReadSignal<Rusterm>) -> Vec<String> {
     shown.into_iter().map(|(_, name)| name).collect()
 }
 
-fn command(window: &mut Harness, key: Key, shift: bool) {
+pub(super) fn command(window: &mut Harness, key: Key, shift: bool) {
     let modifiers = Modifiers {
         meta: true,
         shift,
@@ -502,7 +506,7 @@ fn command(window: &mut Harness, key: Key, shift: bool) {
 }
 
 /// `left`, three quiet tabs, `shown`, three quiet tabs, `right`.
-fn between() -> Workspace {
+pub(super) fn between() -> Workspace {
     let mut tabs = vec![tab("left", Status::Waiting)];
     tabs.extend((0..3).map(|n| tab(&format!("quiet-{n}"), Status::Done)));
     tabs.push(tab("shown", Status::Idle));
@@ -513,7 +517,7 @@ fn between() -> Workspace {
     shop
 }
 
-fn shown(state: ReadSignal<Rusterm>) -> String {
+pub(super) fn shown(state: ReadSignal<Rusterm>) -> String {
     state.with(|h| h.current().unwrap().current().unwrap().name().to_owned())
 }
 
