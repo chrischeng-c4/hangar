@@ -450,6 +450,17 @@ fn turn_ends() {
     });
 }
 
+/// Has the frames of a window written down that Surface finds late.
+pub fn with_late_frames<M>(
+    config: surface_platform::HostConfig<M>,
+) -> surface_platform::HostConfig<M> {
+    config
+}
+
+/// A frame was handed over late, or is `None` so far.
+#[doc(hidden)]
+pub fn frame(_wanted: Instant, _presented: Option<Instant>, _gpu: Duration, _drawable: Duration) {}
+
 /// Measures the turns of this thread from now on.
 pub(crate) fn watch(record: &Record) {
     let turn = Turn {

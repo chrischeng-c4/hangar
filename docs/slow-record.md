@@ -15,6 +15,8 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 {"at":"2026-12-24T16:20:58.004+08:00","stage":"key to rustermd","ms":420,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417}
 {"at":"2026-12-24T16:20:58.301+08:00","stage":"key to picture","ms":717,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417,"program":20,"reader":260,"window":17}
 {"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
+{"at":"2026-12-24T16:22:03.400+08:00","stage":"frame waits","ms":1000,"load":71.3,"gpu":12,"drawable":981,"rest":7}
+{"at":"2026-12-24T16:22:03.912+08:00","stage":"frame","ms":1512,"load":71.3,"gpu":12,"drawable":1493,"rest":7}
 ```
 
 `at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
@@ -39,11 +41,21 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 **`tab to picture`**: from the change to a tab until the view was built with its current screen.
 
-A stage for the frame itself, with `gpu` and `drawable`, follows with the hook of chrischeng-c4/surface#614.
+**`frame`**: from the start of the first redraw that the picture on the screen did not have yet until the new frame was handed to macOS. Surface measures it (`HostConfig::with_late_frames`, chrischeng-c4/surface#614), Rusterm only writes it down.
+
+**`frame waits`**: a frame that is still not handed over 1 s after it was wanted. The line comes at once. When the frame comes in the end, a `frame` line follows with the whole time. When the window is hidden, covered or closed before, no second line comes.
+
+| Name | What it is |
+| --- | --- |
+| `gpu` | The frame was held because the GPU had not finished the ones before it. Surface looks every 4 ms, but not while the window's thread is busy, so that time can be in it. |
+| `drawable` | macOS gave no buffer to draw into. The display, the GPU or the system can hold them, or the thread that asks did not get the processor. |
+| `rest` | Neither: layout, drawing, and a window's thread that was busy between two redraws. |
+
+A high `load` beside a large `gpu` or `drawable` leaves open whether they were slow or the processor was missing. A `turn` line at the same time says more. A turn that is late before the redraw starts is not in the frame, and only the `turn` line has it.
 
 ## What it cannot say
 
-- Whether the picture reached the screen. Both `picture` stages end when the view is built. What Surface does after that, and a GPU or a display that is late, needs a hook there (chrischeng-c4/surface#614). A window that stands still without any line here points to that.
+- When the picture was visible. Both `picture` stages end when the view is built, and `frame` ends when the frame is handed to macOS. The time from there to the light on the screen is not known.
 - What an action outside the terminal does, such as a click on a tab or a shortcut, has no name of its own yet. It is in `rest`, apart from the parts inside it.
 - For a key, the picture is the first new screen after it. A program that prints all the time gives one at once, whether or not it is the echo.
 - A key after which the program prints nothing for 2 s has no `key to picture` line. That is a password, or a program that ignores the key. Output that does not change the screen does not count. When the tab is scrolled or gets another size before the program has printed, the key is dropped, because the next screen says nothing about it.
@@ -63,6 +75,7 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 - **Parts** are guards on the stack (`part("view")`). On a thread without a turn they do nothing. The lock of the readers is tried first, so a free one costs nothing more.
 - **Keys and tabs** have one small record in the mirror of each tab. The window, the queue and the reader each write their time into it. A key is found again by counting: the queue carries out its changes in order, so the key is done when as many changes are done as were put in up to it.
 - **Writing** is on a thread of its own behind a queue of 64 lines. When it is full, lines are dropped and counted. So a disk that does not answer costs lines and never time of the window.
+- **Frames** come from Surface on the window's thread, after a redraw or before the loop waits. The values go into the same queue as the other lines. The record of the thread is looked up then, so the host can be set up before the window has a file, and a window without a file writes nothing. Surface leaves out frames of a window that was hidden or covered and those over a sleep of the Mac.
 - **Hidden** is read at the end of each turn (`NSApplication.occlusionState`). A change of it wakes the loop, so the value is current.
 - **Locked** is asked by the thread that writes (`CGSessionCopyCurrentDictionary`, `CGDisplayIsAsleep`), because the answer can take some milliseconds. It asks for each line. It also asks once a second while the window's thread has turns, so that a moment that began behind a locked screen and ended after it is known. A line that began up to 2 s after the last moment in which the screen was found locked is dropped. Without turns nothing is asked and the thread sleeps.
 
@@ -70,4 +83,4 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 
 `tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a command that takes long. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, answers and screens that come in another order, the size of the files, and a disk that does not answer (a named pipe that nobody reads). `the_cost_of_a_frame` is ignored by default. It compares a window with the record and one without: in a debug build at a load of 30 to 40, both took 1.1 to 1.4 ms for a frame (median of 2000, four rounds each), and neither was faster in all of them.
 
-The tests put the answer about the lock in from outside, so they also pass on a locked Mac. No test opens a real window or locks the screen, so the order behind the observer of winit is read from its source (0.30.13), and what macOS says of a hidden window and a locked screen is not tested.
+The tests put the answer about the lock in from outside, so they also pass on a locked Mac. The `frame` stages are tested with times that a test makes up, because only a real window has frames, and Surface has its own tests. No test opens a real window or locks the screen, so the order behind the observer of winit is read from its source (0.30.13), and what macOS says of a hidden window and a locked screen is not tested.
