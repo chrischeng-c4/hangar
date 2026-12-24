@@ -100,7 +100,7 @@ fn the_workflow_runs_both_parts_and_the_gate_waits_for_them() {
         "        part: [1, 2]\n",
         "      fail-fast: false\n",
         "      - run: ./scripts/test-part.sh ${{ matrix.part }}\n",
-        "    needs: [lint, test-workspace]\n",
+        "    needs: [linux, files, lint, test-workspace]\n",
     ] {
         assert!(workflow.contains(line), "{line}");
     }
