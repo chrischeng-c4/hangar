@@ -3,13 +3,14 @@
 //! whose shell is still starting. The rules are in
 //! `docs/window-and-rustermd.md`.
 
+use std::io;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 use serde_json::Value;
 
-use crate::control::{Call, ControlResponse};
+use crate::control::{is_thread_refused, Call, ControlResponse};
 use crate::sessions::Sessions;
 use crate::{Rusterm, Shared};
 
@@ -60,6 +61,15 @@ fn response(id: Value, result: Result<Value, String>) -> ControlResponse {
     }
 }
 
+/// Runs `work` on a thread of its own. Without one it is dropped.
+fn on_a_thread(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    if is_thread_refused() {
+        return Err(io::Error::other("refused"));
+    }
+    let thread = std::thread::Builder::new().name("control".into());
+    thread.spawn(work).map(drop)
+}
+
 /// Answers `pending`, now or when what it waits for is there.
 pub(crate) fn answer(
     shared: Shared,
@@ -73,11 +83,9 @@ pub(crate) fn answer(
         Ok(Reply::Later(work)) => {
             let (reply, id) = (pending.reply.clone(), pending.id.clone());
             let gone = Arc::clone(&pending.call.gone);
-            let started = std::thread::Builder::new()
-                .name("control".into())
-                .spawn(move || {
-                    let _ = reply.send(response(id, work(&gone)));
-                });
+            let started = on_a_thread(move || {
+                let _ = reply.send(response(id, work(&gone)));
+            });
             if let Err(error) = started {
                 // A text in the queue is not typed after this error.
                 pending.call.gone.store(true, Ordering::SeqCst);
@@ -122,14 +130,12 @@ pub(crate) fn off_window<T: Send + 'static>(
         then(shared, sessions, made);
         return;
     };
-    let started = std::thread::Builder::new()
-        .name("control".into())
-        .spawn(move || {
-            let made = work();
-            back.send(Box::new(move |shared, sessions| {
-                then(shared, sessions, made);
-            }));
-        });
+    let started = on_a_thread(move || {
+        let made = work();
+        back.send(Box::new(move |shared, sessions| {
+            then(shared, sessions, made);
+        }));
+    });
     if let Err(error) = started {
         eprintln!("{}: cannot start a thread: {error}", crate::names::CLI);
     }
