@@ -109,7 +109,7 @@ Limits:
 Three points that are easy to miss:
 
 - **`-p` skips the question whether the folder is trusted.** Only trusted folders may be used.
-- **A takeover does not keep the limits of the run.** `--tools`, `--allowedTools` and `--disallowedTools` have to be passed again. In the trial, a terminal after a run in `dontAsk` started in `auto`. So limits belong into the settings of the folder, not into flags. This matters most when strangers have written in the conversation.
+- **A takeover does not keep the limits of the run.** `--tools`, `--allowedTools` and `--disallowedTools` have to be passed again. In the trial, a terminal after a run in `dontAsk` started in `auto`. So limits belong into the settings of the folder, not into flags. This matters most when strangers have written in the conversation. **It holds today, before any step of this plan exists:** whoever resumes such a conversation in a terminal by hand should first put the limits of its runs into the settings of the folder, because the terminal may start in `auto`.
 - **Without a person there is no `AskUserQuestion`** with `--permission-prompts none`. Questions come as plain text, and the program has to recognize them or ask for a structured result (`--json-schema`).
 
 ## 6. Way B: tabs that sleep
@@ -239,7 +239,7 @@ With a stand-in for `claude` and made-up folders; no test reads the real `~/.cla
 | 3 | Giving back | Only by the user, with a visible "since when". Not by time |
 | 4 | A permission question without the user | Refused and reported. The user takes over if it matters |
 | 5 | The list shows names and reasons, no text | Yes |
-| 6 | Whether step 4 comes earlier, because it helps without the others | Yes, if the tabs stay for now |
+| 6 | Which step is built first | Step 1, then step 2, which ends the silent loss. Step 4 first if the tabs stay for now, because it helps without the others |
 | 7 | Version, and place in an epic | Open |
 
 ## 14. Open points
