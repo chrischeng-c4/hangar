@@ -2379,6 +2379,44 @@ fn a_new_workspace_takes_its_name_and_layout_from_a_folder_named_main() {
     }
 }
 
+/// The window keeps a folder as it was typed, so a workspace can be on a link.
+#[test]
+fn a_link_gives_the_name_of_the_folder_that_it_leads_to() {
+    let tmp = TempDir::new("link-main");
+    let (main, _) = shop(tmp.path());
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&main, &link).unwrap();
+    let file = tmp.path().join("workspaces.json");
+    let saved = json!({
+        "version": 1,
+        "selected": 0,
+        "workspaces": [{
+            "name": "kept", "folder": link, "selected": 0, "tabs": [{ "folder": link }],
+        }],
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+    let mut win = ControlWindow::open("link-main", Some(file));
+
+    let made = win.rpc_ok(
+        "workspace.create",
+        json!({ "folder": link, "select": false }),
+    );
+    assert_eq!(made["name"], "shop");
+    assert_eq!(made["worktree_layout"], "alongside");
+
+    let before = rusterm::discover::looks_of_this_thread();
+    let cleared = win.rpc_ok(
+        "workspace.update",
+        json!({ "workspace": "kept", "name": " ", "auto_nudge": "off" }),
+    );
+    assert_eq!(cleared["name"], "shop");
+    assert_eq!(cleared["index"], 0);
+    assert_eq!(cleared["auto_nudge"], "off");
+    assert_eq!(cleared["folder"], link.to_str().unwrap());
+    // The window does not wait for the disk.
+    assert_eq!(rusterm::discover::looks_of_this_thread(), before);
+}
+
 #[test]
 fn a_given_name_or_layout_wins_over_a_folder_named_main() {
     let tmp = TempDir::new("given");
