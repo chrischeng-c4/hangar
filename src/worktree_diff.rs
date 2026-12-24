@@ -49,6 +49,8 @@ pub struct WorktreeDiff {
 /// How long [`inspect`] may take, all its `git` calls together.
 pub const TIME_LIMIT: Duration = Duration::from_secs(10);
 
+pub(crate) const GIT: &str = "/usr/bin/git";
+
 /// The most output of one `git` call that is read.
 const MOST_OUTPUT: u64 = 8 * 1024 * 1024;
 
@@ -57,6 +59,8 @@ const MOST_FILE: u64 = 1024 * 1024;
 
 /// A folder to read without any program that its own configuration names.
 struct Repo<'a> {
+    /// The program to run, so that a test can have its own.
+    git: &'a Path,
     dir: &'a Path,
     deadline: Instant,
     /// Configuration that switches the filters of the repository off.
@@ -64,8 +68,9 @@ struct Repo<'a> {
 }
 
 impl<'a> Repo<'a> {
-    fn open(dir: &'a Path, limit: Duration) -> Result<Self, String> {
+    fn open(git: &'a Path, dir: &'a Path, limit: Duration) -> Result<Self, String> {
         let mut repo = Self {
+            git,
             dir,
             deadline: Instant::now() + limit,
             overrides: Vec::new(),
@@ -117,7 +122,7 @@ impl<'a> Repo<'a> {
     /// `git` with no lock, no pager, no prompt, no hook, no monitor, no
     /// transport and no input.
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new("/usr/bin/git");
+        let mut cmd = Command::new(self.git);
         cmd.arg("-C")
             .arg(self.dir)
             .args(["--no-pager", "--no-optional-locks"])
@@ -204,6 +209,22 @@ impl<'a> Repo<'a> {
         }
         std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
     }
+
+    /// The untracked files that `ls-files` listed.
+    fn new_files(&self, listed: &str) -> Result<Vec<ChangedFile>, String> {
+        listed
+            .lines()
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                Ok(ChangedFile {
+                    path: path.to_owned(),
+                    status: FileStatus::Untracked,
+                    additions: self.lines_of(path),
+                    deletions: 0,
+                })
+            })
+            .collect()
+    }
 }
 
 fn resolve_base(repo: &Repo, base: DiffBase) -> String {
@@ -231,7 +252,17 @@ pub fn inspect(dir: &Path, base: DiffBase) -> Result<WorktreeDiff, String> {
 
 /// [`inspect`] that gives up after `limit`.
 pub fn inspect_within(dir: &Path, base: DiffBase, limit: Duration) -> Result<WorktreeDiff, String> {
-    let repo = Repo::open(dir, limit)?;
+    inspect_by(Path::new(GIT), dir, base, limit)
+}
+
+/// [`inspect_within`] with another program for `git`.
+pub(crate) fn inspect_by(
+    git: &Path,
+    dir: &Path,
+    base: DiffBase,
+    limit: Duration,
+) -> Result<WorktreeDiff, String> {
+    let repo = Repo::open(git, dir, limit)?;
     let inside = repo.run(&["rev-parse", "--is-inside-work-tree"])?;
     if inside.trim() != "true" {
         return Err("not a git worktree".to_owned());
@@ -295,16 +326,8 @@ pub fn inspect_within(dir: &Path, base: DiffBase, limit: Duration) -> Result<Wor
 
     // 3. Untracked files (lock-free `ls-files --others --exclude-standard`).
     if let Ok(untracked) = repo.run(&["ls-files", "--others", "--exclude-standard"]) {
-        for path in untracked.lines().filter(|l| !l.is_empty()) {
-            let line_count = repo.lines_of(path);
-            file_map
-                .entry(path.to_owned())
-                .or_insert_with(|| ChangedFile {
-                    path: path.to_owned(),
-                    status: FileStatus::Untracked,
-                    additions: line_count,
-                    deletions: 0,
-                });
+        for file in repo.new_files(&untracked)? {
+            file_map.entry(file.path.clone()).or_insert(file);
         }
     }
 
@@ -321,8 +344,177 @@ pub fn inspect_within(dir: &Path, base: DiffBase, limit: Duration) -> Result<Wor
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// Long enough for a busy Mac.
+    pub(crate) const PLENTY: Duration = Duration::from_secs(60);
+
+    /// The three steps that a count is made of, by a word of their arguments.
+    const STEPS: [&str; 3] = ["--name-status", "--numstat", "ls-files"];
+
+    /// A folder of one test, with programs that stand in for `git`. None of
+    /// them reads the configuration of the user.
+    pub(crate) struct Scratch(pub PathBuf);
+
+    impl Scratch {
+        pub(crate) fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("rusterm-count-{tag}-{}-{next}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(dir.join("home")).unwrap();
+            Self(std::fs::canonicalize(dir).unwrap())
+        }
+
+        /// The real `git`, but `action` runs in the shell first.
+        fn program(&self, name: &str, action: &str) -> PathBuf {
+            let file = self.0.join(name);
+            let home = self.0.join("home");
+            let script = format!(
+                "#!/bin/sh\nunset XDG_CONFIG_HOME\nexport HOME='{}' \
+                 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n{action}\n\
+                 exec /usr/bin/git \"$@\"\n",
+                home.display()
+            );
+            std::fs::write(&file, script).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        }
+
+        pub(crate) fn git(&self) -> PathBuf {
+            self.program("git", "")
+        }
+
+        /// A `git` that does `action` in the step that `word` names, and the
+        /// file that is there once it was asked for that step.
+        fn git_with(&self, word: &str, action: &str) -> (PathBuf, PathBuf) {
+            let asked = self.0.join(format!("asked{word}"));
+            let action = format!(
+                "case \"$*\" in *{word}*) : > '{}'; {action};; esac",
+                asked.display()
+            );
+            (self.program(&format!("git{word}"), &action), asked)
+        }
+
+        pub(crate) fn run(&self, repo: &Path, args: &[&str]) {
+            let done = Command::new(self.git())
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "git {args:?}: {done:?}");
+        }
+
+        /// A repository without a commit, on the branch `main`.
+        pub(crate) fn empty_repo(&self, name: &str) -> PathBuf {
+            let repo = self.0.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            self.run(&repo, &["init", "-q", "-b", "main"]);
+            repo
+        }
+
+        /// A repository whose count is 2 files, +3 -1.
+        pub(crate) fn changed_repo(&self, name: &str) -> PathBuf {
+            let repo = self.empty_repo(name);
+            std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+            self.run(&repo, &["add", "."]);
+            self.run(&repo, &["commit", "-qm", "first"]);
+            std::fs::write(repo.join("a.txt"), "one\nthree\nfour\n").unwrap();
+            std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+            repo
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_step_that_fails_is_an_error_and_not_a_count() {
+        let scratch = Scratch::new("fails");
+        let repo = scratch.changed_repo("repo");
+        let good = inspect_by(&scratch.git(), &repo, DiffBase::Head, PLENTY).unwrap();
+        assert_eq!(good.files.len(), 2);
+        assert_eq!((good.total_additions, good.total_deletions), (3, 1));
+
+        for step in STEPS {
+            let (git, asked) = scratch.git_with(step, "exit 1");
+            let count = inspect_by(&git, &repo, DiffBase::Head, PLENTY);
+            assert!(asked.exists(), "{step} was not asked for");
+            assert!(count.is_err(), "{step} failed, and yet: {count:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_that_is_too_slow_is_an_error_and_not_a_count() {
+        let scratch = Scratch::new("slow");
+        let repo = scratch.changed_repo("repo");
+        for step in STEPS {
+            let (git, asked) = scratch.git_with(step, "exec sleep 300");
+            // On a busy Mac the steps before this one can use up the time, so
+            // there is more of it until the slow step is reached.
+            for seconds in [1, 4, 16, 64] {
+                let limit = Duration::from_secs(seconds);
+                let count = inspect_by(&git, &repo, DiffBase::Head, limit);
+                assert!(count.is_err(), "{step} is too slow, and yet: {count:?}");
+                if asked.exists() {
+                    break;
+                }
+            }
+            assert!(asked.exists(), "{step} was not asked for");
+        }
+    }
+
+    #[test]
+    fn new_files_are_not_counted_after_the_time_limit() {
+        let scratch = Scratch::new("late");
+        std::fs::write(scratch.0.join("new.txt"), "one\ntwo\n").unwrap();
+        let git = scratch.git();
+        let mut repo = Repo {
+            git: &git,
+            dir: &scratch.0,
+            deadline: Instant::now() + PLENTY,
+            overrides: Vec::new(),
+        };
+        let files = repo.new_files("new.txt\n").expect("there is time");
+        assert_eq!(files[0].additions, 2);
+
+        repo.deadline = Instant::now();
+        let files = repo.new_files("new.txt\n");
+        assert!(files.is_err(), "the time is over, and yet: {files:?}");
+    }
+
+    #[test]
+    fn a_repository_without_a_commit_counts_its_new_files() {
+        let scratch = Scratch::new("no-commit");
+        let repo = scratch.empty_repo("repo");
+        std::fs::write(repo.join("new.txt"), "one\ntwo\n").unwrap();
+
+        let count = inspect_by(&scratch.git(), &repo, DiffBase::Head, PLENTY).unwrap();
+
+        assert_eq!(count.files.len(), 1);
+        assert_eq!((count.total_additions, count.total_deletions), (2, 0));
+    }
+
+    #[test]
+    fn a_branch_that_cannot_be_read_is_not_a_repository_without_a_commit() {
+        let scratch = Scratch::new("bad-branch");
+        let repo = scratch.changed_repo("repo");
+        std::fs::write(repo.join(".git/refs/heads/main"), "").unwrap();
+
+        let count = inspect_by(&scratch.git(), &repo, DiffBase::Head, PLENTY);
+
+        assert!(count.is_err(), "{count:?}");
+    }
 
     #[test]
     fn a_time_limit_that_is_over_ends_the_count() {

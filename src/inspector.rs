@@ -3,7 +3,7 @@
 //! changed files.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use crate::view::{
     agent_look, group, icon, icon_button, inline, medium, mono, spacer, status_look, symbol,
     tab_of, text, V,
 };
-use crate::worktree_diff::{inspect, DiffBase};
+use crate::worktree_diff::{inspect_by, DiffBase, GIT, TIME_LIMIT};
 use crate::{
     close_inspector, open_tab_settings, toggle_inspector, AutoNudgeSource, Program, Rusterm,
     Session, Shared, Status, Ui,
@@ -240,8 +240,9 @@ pub(crate) struct Changes {
 /// How old the count of the shown folder may get.
 const REFRESH: Duration = Duration::from_secs(10);
 
-fn count(folder: &std::path::Path) -> Option<Changes> {
-    let diff = inspect(folder, DiffBase::Head).ok()?;
+/// Counts the changes of `folder` with the program `git`.
+pub(crate) fn count_by(git: &Path, folder: &Path, limit: Duration) -> Option<Changes> {
+    let diff = inspect_by(git, folder, DiffBase::Head, limit).ok()?;
     (!diff.files.is_empty()).then_some(Changes {
         files: diff.files.len(),
         additions: diff.total_additions,
@@ -258,6 +259,16 @@ pub(crate) struct ChangesWorker {
 impl ChangesWorker {
     /// `found` is called when the count of a folder is another than before.
     pub(crate) fn start(found: impl Fn(PathBuf, Option<Changes>) + Send + 'static) -> Self {
+        let count = |folder: &Path| count_by(Path::new(GIT), folder, TIME_LIMIT);
+        Self::start_with(REFRESH, count, found)
+    }
+
+    /// [`Self::start`] with another way to count and another age of a count.
+    pub(crate) fn start_with(
+        refresh: Duration,
+        count: impl Fn(&Path) -> Option<Changes> + Send + 'static,
+        found: impl Fn(PathBuf, Option<Changes>) + Send + 'static,
+    ) -> Self {
         let (ask, asked) = mpsc::channel::<Option<PathBuf>>();
         let _ = thread::Builder::new()
             .name("inspector changes".to_owned())
@@ -273,7 +284,7 @@ impl ChangesWorker {
                         continue;
                     };
                     let left = counted.get(folder).map_or(Duration::ZERO, |(at, _)| {
-                        REFRESH.saturating_sub(at.elapsed())
+                        refresh.saturating_sub(at.elapsed())
                     });
                     match asked.recv_timeout(left) {
                         Ok(next) => wanted = next,
