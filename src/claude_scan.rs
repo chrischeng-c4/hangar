@@ -26,7 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::claude_session::{self, ClaudeSessionInfo, Detection, Folder, Transcripts};
+use crate::claude_session::{
+    self, Children, ClaudeSessionInfo, Detection, Files, Folder, Transcripts,
+};
 use crate::daemon::{DaemonStatus, SessionInfo};
 use crate::daemon_client::DaemonClient;
 use crate::live::SessionId;
@@ -72,6 +74,7 @@ struct State {
     /// The stamp of the last pass, if it could answer for every tab.
     complete: Option<Stamp>,
     walked: Option<Instant>,
+    files: Files,
     transcripts: Transcripts,
 }
 
@@ -291,7 +294,8 @@ impl Scanner {
             }
         }
         // One process table for the whole pass, read only if a folder needs it.
-        let mut edges = None;
+        let mut children = None;
+        let without = Children::default();
         let mut found_all = Vec::new();
         let mut all = true;
         let mut asked = true;
@@ -300,19 +304,19 @@ impl Scanner {
                 .iter()
                 .map(|(session, ..)| shells.get(session).copied().unwrap_or(0))
                 .collect();
-            let (walks, table) = (&self.walks, &self.table);
-            let table = || {
-                edges
-                    .get_or_insert_with(|| {
-                        walks.fetch_add(1, Ordering::SeqCst);
-                        table()
-                    })
-                    .clone()
+            let folder = Folder::load_with(&dir, &mut state.files);
+            let children = if folder.is_empty() {
+                &without
+            } else {
+                children.get_or_insert_with(|| {
+                    self.walks.fetch_add(1, Ordering::SeqCst);
+                    Children::of(&(self.table)())
+                })
             };
-            let found = claude_session::detect_trees_in(
+            let found = claude_session::detect_trees(
                 &pids,
-                &Folder::load(&dir),
-                table,
+                &folder,
+                children,
                 claude_session::process_args,
                 &mut state.transcripts,
             );
@@ -577,8 +581,8 @@ pub(crate) fn save_ids_at(
         .chain(saved["inactive"].as_array().into_iter().flatten())
         .collect();
     let places = at(&desks);
-    let edges = table();
-    if edges.is_empty() {
+    let children = Children::of(&table());
+    if !children.is_read() {
         return Err("cannot list the processes".into());
     }
     let mut missing = Vec::new();
@@ -594,14 +598,10 @@ pub(crate) fn save_ids_at(
         let folder = folders
             .entry(dir)
             .or_insert_with_key(|dir| Folder::load(dir));
-        let Some(detection) = claude_session::detect_trees_in(
-            &[pid],
-            folder,
-            || edges.clone(),
-            args,
-            &mut transcripts,
-        )
-        .and_then(|mut found| found.pop()) else {
+        let Some(detection) =
+            claude_session::detect_trees(&[pid], folder, &children, args, &mut transcripts)
+                .and_then(|mut found| found.pop())
+        else {
             continue;
         };
         let place = places.get(&info.id);

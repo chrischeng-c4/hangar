@@ -337,7 +337,7 @@ fn one_call_gives_the_processes_that_single_questions_give() {
 /// An answer of the kernel with these processes: id, parent, user, state.
 fn answer(of: &[(i32, i32, u32, u8)]) -> Vec<u8> {
     let mut bytes = vec![0; of.len() * 648];
-    for (one, (pid, ppid, uid, state)) in bytes.chunks_exact_mut(648).zip(of) {
+    for (one, (pid, ppid, uid, state)) in bytes.as_chunks_mut::<648>().0.iter_mut().zip(of) {
         one[36] = *state;
         one[40..44].copy_from_slice(&pid.to_ne_bytes());
         one[420..424].copy_from_slice(&uid.to_ne_bytes());
@@ -383,4 +383,59 @@ fn an_answer_that_does_not_look_right_is_not_used() {
     );
     assert_eq!(pairs(&answer(&[(70, 61, 501, RUNS)]), &me), None, "parent");
     assert_eq!(pairs(&answer(&[(70, 60, 502, RUNS)]), &me), None, "user");
+}
+
+/// Run it by name, with `--ignored --nocapture`. With the processes of this Mac
+/// and 130 of them as the shells of tabs, each with a session file.
+#[test]
+#[ignore = "prints numbers, checks nothing"]
+fn the_cost_of_a_look() {
+    let root = scratch("cost");
+    let dir = root.join("sessions");
+    let shells: Vec<u32> = one_by_one().iter().map(|(pid, _)| *pid).take(130).collect();
+    let then = SystemTime::now() - Duration::from_secs(60);
+    for pid in &shells {
+        let path = dir.join(format!("{pid}.json"));
+        fs::write(&path, some_file(&mut Dice(u64::from(*pid)), *pid)).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(then).unwrap();
+    }
+    let no_args = |_: u32| Vec::new();
+    let mut files = Files::default();
+    let (mut transcripts, mut old_transcripts) = (Transcripts::default(), Transcripts::default());
+    let mut before = || {
+        let folder = Folder::load(&dir);
+        let edges = one_by_one();
+        old_transcripts.start_pass();
+        for shell in &shells {
+            detect(
+                &folder,
+                &descendants_bfs(*shell, &edges),
+                &no_args,
+                &mut old_transcripts,
+            );
+        }
+    };
+    let mut now = || {
+        let folder = Folder::load_with(&dir, &mut files);
+        let children = Children::of(&list_pid_ppid());
+        transcripts.start_pass();
+        detect_trees(&shells, &folder, &children, no_args, &mut transcripts);
+    };
+    let took = |look: &mut dyn FnMut()| {
+        let start = std::time::Instant::now();
+        look();
+        start.elapsed()
+    };
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        old.push(took(&mut before));
+        new.push(took(&mut now));
+    }
+    for (name, times) in [("before", &mut old), ("now", &mut new)] {
+        times.sort_unstable();
+        println!("{name}: median {:?}, most {:?}", times[20], times[39]);
+    }
+    println!("{} processes", list_pid_ppid().len());
+    fs::remove_dir_all(&root).unwrap();
 }
