@@ -41,7 +41,7 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now(&self) -> Duration {
         let gated_open = match self.gate.lock().unwrap().as_ref() {
-            Some(file) => file.exists(),
+            Some(file) => read_pid(file).is_some(),
             None => true,
         };
         let step = if gated_open {
@@ -824,8 +824,8 @@ fn a_program_that_runs_too_long_is_killed_with_what_it_started() {
     // Every read of the clock moves it 1 second on, so a 2.5 second limit is
     // reached after a few polls without waiting for real time.
     clock.step.store(1_000, Ordering::SeqCst);
-    // The clock starts to move only when the stub has started its child, so
-    // the timeout cannot end the test before the stub exists.
+    // The clock starts to move only when the stub has written the id of its
+    // child, so the timeout cannot end the stub before that.
     *clock.gate.lock().unwrap() = Some(gh.dir.join("child"));
     settings.timeout = Duration::from_millis(2_500);
     gh.respond(GH_FOUND, "", 0);
@@ -1148,7 +1148,7 @@ fn dropping_lookups_joins_its_workers_and_drops_the_waiting_request() {
     assert_eq!(lookups.request(&folder_one), Status::Pending);
     assert_eq!(lookups.request(&folder_two), Status::Pending);
     // The first program must have started before it is released and the lookup dropped.
-    wait_for_file(&gh.dir.join("pid"));
+    wait_for_pid(&gh.dir.join("pid"));
     gh.release();
     drop(lookups);
     assert_eq!(gh.calls(), 1, "the waiting request never started");
@@ -1317,16 +1317,17 @@ fn glab_unauthenticated_output_is_signed_out() {
 
 // ---- Round 3: cancel on drop, search folders, private output files ---------
 
-/// Waits, in real time, until `path` exists. Used only to know that a stub
-/// has started; the clock of the lookup is not involved.
-fn wait_for_file(path: &Path) {
+/// Waits, in real time, until a stub has written its process id to `path`. Used
+/// only to know that it has started; the clock of the lookup is not involved.
+/// The file alone is no sign: a shell makes it before it writes the number.
+fn wait_for_pid(path: &Path) -> u32 {
     for _ in 0..500 {
-        if path.exists() {
-            return;
+        if let Some(pid) = read_pid(path) {
+            return pid;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("{} never appeared", path.display());
+    panic!("no process id in {}", path.display());
 }
 
 #[test]
@@ -1343,7 +1344,7 @@ fn drop_cancels_a_running_program_and_returns_at_once() {
 
     let lookups = Lookups::new(settings(&gh, &glab, &clock), on_ready);
     assert_eq!(lookups.request(&folder), Status::Pending);
-    wait_for_file(&gh.dir.join("pid"));
+    let pid = wait_for_pid(&gh.dir.join("pid"));
 
     // The fake clock never moves, so only a cancelled run can end here. The
     // stub holds for 20 seconds; drop must not wait for that.
@@ -1356,7 +1357,6 @@ fn drop_cancels_a_running_program_and_returns_at_once() {
         .recv_timeout(Duration::from_secs(5))
         .expect("drop waited for the running program");
 
-    let pid = gh.pid().expect("the stub started");
     let mut waited = 0;
     while alive(pid) && waited < 100 {
         std::thread::sleep(Duration::from_millis(20));
@@ -1425,7 +1425,7 @@ fn output_files_are_readable_only_by_the_user() {
     gh.hold();
     let checkout = github("x");
     let running = std::thread::spawn(move || lookup(&checkout, &settings));
-    wait_for_file(&gh.dir.join("pid"));
+    wait_for_pid(&gh.dir.join("pid"));
 
     // While the program runs, its output files exist in the temporary folder.
     let prefix = format!("rusterm-pr-{}-", std::process::id());
