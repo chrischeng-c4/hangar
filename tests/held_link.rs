@@ -16,7 +16,8 @@ use support::slow_app::{self, command, empty_home, App};
 use support::{sh, Scratch, Window, PATIENCE};
 use surface::{CellFlags, CellGrid, Rect};
 use surface_app::{
-    CursorStyle, Event, Modifiers, PointerButton, PointerInput, PointerPhase, Runtime, ScrollInput,
+    CursorStyle, Event, Key, Modifiers, PointerButton, PointerInput, PointerPhase, Runtime,
+    ScrollInput,
 };
 use weave_desktop::WeaveApp;
 
@@ -415,6 +416,79 @@ fn a_drag_that_selects_text_shows_none() {
     event(window.runtime_mut(), PointerPhase::Up, to, COMMAND);
     window.draw();
     assert_eq!(lines(&window), ["https://example.com/drag"]);
+}
+
+/// The release of the drag opens nothing, so nothing on the way is underlined.
+#[test]
+fn a_press_on_a_link_that_is_dragged_away_shows_none_until_the_button_is_up() {
+    let mut window = window(
+        "echo 'https://example.com/pressed'; echo 'https://example.com/passed'; \
+         echo READY; read x",
+    );
+    over(&mut window, 4, 0, COMMAND);
+    let from = place(window.runtime(), 0, 4, 0);
+    event(window.runtime_mut(), PointerPhase::Down, from, COMMAND);
+    window.draw();
+    assert_eq!(lines(&window), ["https://example.com/pressed"]);
+    for column in [6, 9, 12] {
+        let to = place(window.runtime(), 0, column, 1);
+        event(window.runtime_mut(), PointerPhase::Move, to, COMMAND);
+        window.draw();
+        assert_eq!(lines(&window), NOTHING, "column {column}");
+        assert_eq!(cursor(&window, column, 1), CursorStyle::Text);
+    }
+    let to = place(window.runtime(), 0, 12, 1);
+    event(window.runtime_mut(), PointerPhase::Up, to, COMMAND);
+    window.draw();
+    assert_eq!(lines(&window), ["https://example.com/passed"]);
+    window.settle(A_WHILE);
+    assert!(!was_opened("/pressed") && !was_opened("/passed"));
+}
+
+/// ⌘ goes up while something else is there, and Surface says nothing for a
+/// node that is gone.
+#[test]
+fn a_terminal_that_was_away_comes_back_without_it() {
+    let mut window = window("echo 'https://example.com/away'; echo READY; read x");
+    let shift = Modifiers {
+        shift: true,
+        ..COMMAND
+    };
+    for (what, letter, held) in [
+        ("the telemetry panel", "m", shift),
+        ("a dialog", "p", COMMAND),
+        ("the search", "f", COMMAND),
+    ] {
+        over(&mut window, 4, 0, COMMAND);
+        assert_eq!(lines(&window), ["https://example.com/away"], "{what}");
+        keys(&mut window, held);
+        window.key(Key::Character(letter.into()), held);
+        window.draw();
+        assert_eq!(window.has("terminal-grid-0"), letter != "m", "{what}");
+        keys(&mut window, NONE);
+        window.key(Key::Escape, NONE);
+        window.draw();
+        assert_eq!(lines(&window), NOTHING, "{what}");
+        assert_eq!(cursor(&window, 4, 0), CursorStyle::Text, "{what}");
+    }
+}
+
+/// After a new size Surface does not know where the pointer is, and says
+/// nothing of the keys until it moves.
+#[test]
+fn a_new_size_of_the_window_takes_it_away() {
+    let mut window = window("echo 'https://example.com/size'; echo READY; read x");
+    // The last one is too small a change for another number of cells.
+    for (width, height) in [(1200., 700.), (900., 500.), (901., 500.)] {
+        over(&mut window, 4, 0, COMMAND);
+        assert_eq!(lines(&window), ["https://example.com/size"]);
+        window.resize(width, height);
+        window.settle(Duration::from_millis(200));
+        window.draw();
+        keys(&mut window, NONE);
+        assert_eq!(lines(&window), NOTHING, "{width} x {height}");
+        assert_eq!(cursor(&window, 4, 0), CursorStyle::Text);
+    }
 }
 
 #[test]

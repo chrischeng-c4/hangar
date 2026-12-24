@@ -2014,6 +2014,26 @@ mod tests {
     }
 
     #[test]
+    fn many_closing_brackets_after_an_address_are_trimmed_in_one_pass() {
+        // Each one counted the whole address again. It runs for each cell that
+        // the pointer passes with the key held.
+        for brackets in [")", "]"] {
+            let line = format!("https://a.example/{}", brackets.repeat(40_000));
+            let started = std::time::Instant::now();
+            assert_eq!(
+                detect_in_line(&line, 3, Path::new("/")),
+                url("https://a.example/")
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+        let kept = "https://a.example/(a)[b]";
+        for tail in ["", ")", "])", ").)]"] {
+            let line = format!("{kept}{tail}");
+            assert_eq!(detect_in_line(&line, 3, Path::new("/")), url(kept));
+        }
+    }
+
+    #[test]
     fn a_line_of_many_closing_brackets_before_cjk_text_is_read_in_one_pass() {
         // Each closing bracket counted the whole address again, so the time grew
         // with the square of its length. A click on the last character must take
