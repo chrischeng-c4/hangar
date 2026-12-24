@@ -773,3 +773,157 @@ fn a_strip_that_is_scrolled_stays_where_it_is_under_the_pointer() {
     assert_eq!(bounds(&window, "session-18").x, before);
     assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 6);
 }
+
+/// Eight tabs that were all used, and then nobody was here for an hour.
+fn after_a_break() -> Workspace {
+    let mut shop = workspace(7);
+    for tab in &mut shop.sessions {
+        tab.last_used = Some(NOW);
+    }
+    shop
+}
+
+#[test]
+fn a_step_with_the_arrows_folds_nothing_and_the_next_other_change_does() {
+    quiet::set_now(Some(NOW));
+    let shops = vec![after_a_break(), workspace(0)];
+    let (mut window, (state, set_state)) = window(Rusterm::new(shops));
+    quiet::set_now(Some(NOW + 2 * QUIET_AFTER));
+    for next in ["quiet-0", "quiet-1", "quiet-2"] {
+        command(&mut window, Key::ArrowRight, false);
+        assert_eq!(shown(state), next);
+        assert_eq!(strip(&window, state).len(), 8, "at {next}");
+    }
+    command(&mut window, Key::ArrowLeft, false);
+    assert_eq!(shown(state), "quiet-1");
+    assert_eq!(strip(&window, state).len(), 8);
+
+    // The way through the strip is over: four tabs were used on it.
+    change(&mut window, set_state, |h| {
+        let more = tab("more", Status::Idle);
+        h.workspaces[0].sessions.push(more);
+    });
+    assert_eq!(strip(&window, state).len(), 9, "no change of the tab");
+    change(&mut window, set_state, |h| h.select_session(1));
+    assert_eq!(
+        strip(&window, state),
+        ["shown", "quiet-0", "quiet-1", "quiet-2"]
+    );
+}
+
+#[test]
+fn a_step_that_goes_nowhere_does_not_keep_the_next_change_from_folding() {
+    let mut rusterm = Rusterm::new(vec![workspace(0), workspace(6)]);
+    rusterm.note_use(NOW);
+    rusterm.next_tab();
+    assert!(!rusterm.shows_another_tab(), "there is only one tab");
+    rusterm.select_workspace(1);
+    rusterm.note_use(NOW + 1);
+    assert_eq!(folded(&rusterm.workspaces[1]).len(), 6);
+}
+
+#[test]
+fn a_step_after_a_click_in_the_strip_takes_the_folding_back() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, _)) = window(Rusterm::new(vec![after_a_break()]));
+    quiet::set_now(Some(NOW + 2 * QUIET_AFTER));
+    click(&mut window, "session-1");
+    command(&mut window, Key::ArrowRight, false);
+    move_to(&mut window, 700., 500.);
+    assert_eq!(shown(state), "quiet-1");
+    assert_eq!(strip(&window, state).len(), 8);
+}
+
+#[test]
+fn the_next_waiting_tab_is_no_step_through_the_strip() {
+    let mut rusterm = Rusterm::new(vec![workspace(7)]);
+    rusterm.workspaces[0].keep_quiet_tabs = true;
+    rusterm.note_use(NOW);
+    rusterm.workspaces[0].keep_quiet_tabs = false;
+    rusterm.workspaces[0].sessions[3].status = Status::Waiting;
+    rusterm.select_next_waiting();
+    rusterm.note_use(NOW + 1);
+    assert_eq!(folded(&rusterm.workspaces[0]).len(), 6);
+}
+
+#[test]
+fn the_report_of_the_move_ends_the_hold_of_the_strip() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
+    let over = middle(&window, "session-4");
+    move_to(&mut window, over.0, over.1);
+    assert!(state.with(Rusterm::pointer_on_strip));
+    change(&mut window, set_state, |h| {
+        h.show_report(Some(move_view::Arrived::default()));
+        h.workspaces[0].sessions[2].status = Status::Waiting;
+    });
+    assert!(!has(&window, "tabs"), "the report is instead of the window");
+    assert!(!state.with(Rusterm::pointer_on_strip));
+
+    // Also when the pointer was noted while the report was coming or going.
+    set_state.update(|h| h.strip_hold.pointer = true);
+    change(&mut window, set_state, |h| h.show_report(None));
+    assert!(!state.with(Rusterm::pointer_on_strip));
+    assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
+}
+
+/// Shows the last of 12 tabs that work, after one tab and `quiet` quiet ones.
+fn long_strip(quiet: usize) -> Rusterm {
+    let mut shop = workspace(quiet);
+    let busy = (0..12).map(|n| tab(&format!("busy-{n}"), Status::Running));
+    shop.sessions.extend(busy);
+    shop.selected = shop.sessions.len() - 1;
+    Rusterm::new(vec![shop])
+}
+
+fn is_in_view(window: &Harness, id: &str) -> bool {
+    let (tab, tabs) = (bounds(window, id), bounds(window, "tabs"));
+    tab.x >= tabs.x - 0.5 && tab.x + tab.width <= tabs.x + tabs.width + 0.5
+}
+
+/// The window gets narrower by a key, with the pointer over the strip.
+fn narrower(window: &mut Harness) {
+    let (x, y) = middle(window, "tabs");
+    move_to(window, x, y);
+    window.resize(1000., 800.);
+    window.draw();
+    window.draw();
+}
+
+#[test]
+fn without_folded_tabs_the_shown_tab_stays_in_view_when_the_window_gets_narrower() {
+    quiet::set_now(Some(NOW));
+    let (mut window, _) = window(long_strip(0));
+    assert!(is_in_view(&window, "session-12"));
+    narrower(&mut window);
+    assert!(is_in_view(&window, "session-12"));
+}
+
+#[test]
+fn with_folded_tabs_the_shown_tab_comes_into_view_when_the_pointer_leaves() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, _)) = window(long_strip(6));
+    assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 7);
+    assert!(is_in_view(&window, "session-18"));
+    narrower(&mut window);
+    assert!(!is_in_view(&window, "session-18"), "the strip is held");
+    move_to(&mut window, 700., 500.);
+    window.draw();
+    assert!(is_in_view(&window, "session-18"));
+}
+
+#[test]
+fn a_closed_tab_comes_back_into_the_strip() {
+    let mut rusterm = Rusterm::new(vec![workspace(6)]);
+    rusterm.note_use(NOW);
+    assert!(rusterm.workspaces[0].sessions[2].folded);
+    let session = rusterm.workspaces[0].sessions.remove(2);
+    rusterm.push_closed_tab(ClosedTab {
+        workspace_name: "shop".to_owned(),
+        workspace_folder: None,
+        tab_index: 2,
+        session,
+        closed_at: Instant::now(),
+    });
+    assert!(!rusterm.closed_tabs[0].session.folded);
+}

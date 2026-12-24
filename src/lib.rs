@@ -3403,7 +3403,7 @@ fn window(
         let report_sessions = Rc::clone(&sessions);
         effect(move || {
             if let Some(report) = state.with(|h| h.newer_report(&report_sessions)) {
-                set_state.update(|h| h.arrived = Some(report));
+                set_state.update(|h| h.show_report(Some(report)));
             }
         });
         cx.receive(noticed, move |told| set_state.update(|h| h.told(told)));
@@ -3935,7 +3935,7 @@ fn show_tabs(set_state: WriteSignal<Rusterm>, ui: &Ui) -> Action {
     action(move || {
         let mut shown = None;
         set_state.update(|rusterm| {
-            rusterm.arrived = None;
+            rusterm.show_report(None);
             shown = rusterm.shown_live();
         });
         move_view::report_was_seen();

@@ -40,7 +40,7 @@ pub(crate) fn now() -> u64 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Hold {
     /// The pointer is over the strip.
-    pointer: bool,
+    pub(crate) pointer: bool,
     /// The user has changed the tab, and the quiet ones are to be folded.
     due: bool,
     /// The workspace of the last change, by the number of its key.
