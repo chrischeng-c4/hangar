@@ -105,6 +105,14 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// How far the tab at `index` moves to pass the next tab of the strip.
+    /// `None` when there is no such tab in its part, pinned or not.
+    pub(crate) fn move_in_strip(&self, _index: usize, _right: bool) -> Option<isize> {
+        None
+    }
+}
+
 impl Rusterm {
     fn shown_tab(&self) -> Option<&str> {
         let tab = self.current().and_then(Workspace::current)?;

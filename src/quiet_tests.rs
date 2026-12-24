@@ -3,6 +3,8 @@
 use super::*;
 use crate::profile_keys_tests::{shells, show_window};
 use crate::quiet::{FEWEST, QUIET_AFTER};
+use surface::Rect;
+use surface_app::{Event, KeyPress, PointerButton, PointerInput, PointerPhase};
 use weave_desktop::testing::Harness;
 
 const NOW: u64 = 1_800_000_000;
@@ -409,4 +411,305 @@ fn a_command_for_a_tab_of_another_profile_is_no_use_by_the_user() {
     window.draw();
     assert_eq!(state.with(seen), before, "in_owner");
     quiet::set_now(None);
+}
+
+// The strip and the keys.
+
+fn click(window: &mut Harness, id: &str) {
+    let (x, y) = middle(window, id);
+    move_to(window, x, y);
+    for phase in [PointerPhase::Down, PointerPhase::Up] {
+        pointer(window, phase, x, y);
+    }
+    window.draw();
+}
+
+fn pointer(window: &mut Harness, phase: PointerPhase, x: f32, y: f32) {
+    let button = (phase != PointerPhase::Move).then_some(PointerButton::Primary);
+    let input = PointerInput {
+        phase,
+        button,
+        position: (x, y),
+        bounds: Rect::default(),
+        modifiers: Modifiers::default(),
+        click_count: u8::from(phase == PointerPhase::Down),
+    };
+    let runtime = window.runtime_mut();
+    runtime.dispatch_pointer_input(input).expect("the pointer");
+}
+
+fn move_to(window: &mut Harness, x: f32, y: f32) {
+    pointer(window, PointerPhase::Move, x, y);
+    window.draw();
+}
+
+fn bounds(window: &Harness, id: &str) -> Rect {
+    let runtime = window.runtime();
+    let node = runtime.dom().by_id(id).unwrap_or_else(|| panic!("no {id}"));
+    runtime.computed().expect("a layout").nodes[node.index()].bounds
+}
+
+fn middle(window: &Harness, id: &str) -> (f32, f32) {
+    let bounds = bounds(window, id);
+    (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
+}
+
+fn has(window: &Harness, id: &str) -> bool {
+    window.runtime().dom().by_id(id).is_some()
+}
+
+fn said(window: &Harness, id: &str) -> String {
+    let dom = window.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+    dom.get(node).unwrap().name().to_owned()
+}
+
+/// The names of the tabs in the strip, from left to right.
+fn strip(window: &Harness, state: ReadSignal<Rusterm>) -> Vec<String> {
+    let names = state.with(|h| {
+        let tabs = h.current().expect("a workspace").sessions.iter();
+        tabs.map(|tab| tab.name().to_owned()).collect::<Vec<_>>()
+    });
+    let mut shown: Vec<_> = names
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| has(window, &format!("session-{index}")))
+        .map(|(index, name)| (bounds(window, &format!("session-{index}")).x, name))
+        .collect();
+    shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+    shown.into_iter().map(|(_, name)| name).collect()
+}
+
+fn command(window: &mut Harness, key: Key, shift: bool) {
+    let modifiers = Modifiers {
+        meta: true,
+        shift,
+        ..Modifiers::default()
+    };
+    let press = KeyPress::new(key, modifiers);
+    let runtime = window.runtime_mut();
+    if !runtime.key(&press).unwrap() {
+        runtime.shortcut(&press).unwrap();
+    }
+    window.draw();
+}
+
+/// `left`, three quiet tabs, `shown`, three quiet tabs, `right`.
+fn between() -> Workspace {
+    let mut tabs = vec![tab("left", Status::Waiting)];
+    tabs.extend((0..3).map(|n| tab(&format!("quiet-{n}"), Status::Done)));
+    tabs.push(tab("shown", Status::Idle));
+    tabs.extend((3..6).map(|n| tab(&format!("quiet-{n}"), Status::Idle)));
+    tabs.push(tab("right", Status::Running));
+    let mut shop = Workspace::new("shop", tabs);
+    shop.selected = 4;
+    shop
+}
+
+fn shown(state: ReadSignal<Rusterm>) -> String {
+    state.with(|h| h.current().unwrap().current().unwrap().name().to_owned())
+}
+
+#[test]
+fn the_strip_has_the_tabs_in_use_and_the_number_of_the_quiet_ones() {
+    quiet::set_now(Some(NOW));
+    let (window, (state, _)) = window(Rusterm::new(vec![between()]));
+    assert_eq!(strip(&window, state), ["left", "shown", "right"]);
+    assert_eq!(said(&window, "quiet-count"), "6 quiet");
+    assert_eq!(said(&window, "tab-count"), "All tabs, 9");
+    let (chip, count) = (bounds(&window, "quiet-count"), bounds(&window, "tab-count"));
+    let last = bounds(&window, "session-8");
+    assert!(last.x + last.width < chip.x && chip.x + chip.width < count.x);
+}
+
+#[test]
+fn with_four_quiet_tabs_the_strip_has_all_tabs_and_no_number() {
+    quiet::set_now(Some(NOW));
+    let (window, (state, _)) = window(Rusterm::new(vec![workspace(4)]));
+    assert_eq!(
+        strip(&window, state),
+        ["shown", "quiet-0", "quiet-1", "quiet-2", "quiet-3"]
+    );
+    assert!(!has(&window, "quiet-count"));
+}
+
+#[test]
+fn the_number_of_the_quiet_tabs_opens_the_list() {
+    quiet::set_now(Some(NOW));
+    let (mut window, _) = window(Rusterm::new(vec![between()]));
+    assert!(!has(&window, "tab-list"));
+    click(&mut window, "quiet-count");
+    assert!(has(&window, "tab-list"));
+}
+
+#[test]
+fn the_arrows_go_through_the_tabs_of_the_strip_around_the_ends() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, _)) = window(Rusterm::new(vec![between()]));
+    for next in ["right", "left", "shown", "right"] {
+        command(&mut window, Key::ArrowRight, false);
+        assert_eq!(shown(state), next);
+    }
+    for next in ["shown", "left", "right"] {
+        command(&mut window, Key::ArrowLeft, false);
+        assert_eq!(shown(state), next);
+    }
+    assert_eq!(state.with(|h| used(h, "quiet-1")), Some(LONG_AGO));
+}
+
+#[test]
+fn shift_and_an_arrow_move_the_tab_past_the_next_one_of_the_strip() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, _)) = window(Rusterm::new(vec![between()]));
+    command(&mut window, Key::ArrowRight, true);
+    assert_eq!(strip(&window, state), ["left", "right", "shown"]);
+    command(&mut window, Key::ArrowRight, true);
+    assert_eq!(strip(&window, state), ["left", "right", "shown"], "the end");
+    command(&mut window, Key::ArrowLeft, true);
+    command(&mut window, Key::ArrowLeft, true);
+    assert_eq!(strip(&window, state), ["shown", "left", "right"]);
+    assert_eq!(shown(state), "shown");
+    let quiet: Vec<_> = (0..6).map(|n| format!("quiet-{n}")).collect();
+    assert_eq!(
+        state.with(|h| folded(&h.workspaces[0]).join(" ")),
+        quiet.join(" ")
+    );
+}
+
+#[test]
+fn a_tab_is_not_moved_when_only_folded_tabs_are_on_that_side() {
+    let mut shop = workspace(FEWEST);
+    shop.fold_quiet(NOW);
+    assert_eq!(shop.move_in_strip(0, true), None);
+    let mut shop = between();
+    shop.fold_quiet(NOW);
+    assert_eq!(shop.move_in_strip(4, true), Some(4));
+    assert_eq!(shop.move_in_strip(4, false), Some(-4));
+    // A pinned tab stays among the pinned ones, and the others behind them.
+    shop.sessions[0].pinned = true;
+    assert_eq!(shop.move_in_strip(0, true), None);
+    assert_eq!(shop.move_in_strip(4, false), None);
+}
+
+#[test]
+fn closing_the_shown_tab_shows_the_nearest_one_of_the_strip() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, _)) = window(Rusterm::new(vec![between()]));
+    let close = |window: &mut Harness| command(window, Key::Character("w".into()), false);
+    close(&mut window);
+    assert_eq!(shown(state), "right");
+    close(&mut window);
+    assert_eq!(shown(state), "left");
+    assert_eq!(state.with(|h| used(h, "quiet-5")), Some(LONG_AGO));
+    // Only folded tabs are left.
+    close(&mut window);
+    assert_eq!(shown(state), "quiet-0");
+    assert!(strip(&window, state).contains(&"quiet-0".to_owned()));
+}
+
+#[test]
+fn nothing_in_the_strip_moves_while_the_pointer_is_over_it() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
+    let (x, y) = middle(&window, "session-4");
+    move_to(&mut window, x, y);
+    let places = |window: &Harness| {
+        [
+            "session-0",
+            "session-4",
+            "session-8",
+            "tab-count",
+            "new-session",
+        ]
+        .map(|id| bounds(window, id))
+    };
+    let before = places(&window);
+    set_state.update(|h| h.workspaces[0].sessions[2].status = Status::Waiting);
+    window.draw();
+    assert_eq!(strip(&window, state), ["left", "shown", "right"]);
+    assert_eq!(places(&window), before);
+    assert_eq!(said(&window, "quiet-count"), "6 quiet, 1 needs you");
+
+    move_to(&mut window, 700., 500.);
+    assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
+    assert_eq!(said(&window, "quiet-count"), "5 quiet");
+}
+
+#[test]
+fn the_pointer_that_leaves_the_window_lets_a_busy_tab_out_too() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
+    let (x, y) = middle(&window, "session-4");
+    move_to(&mut window, x, y);
+    set_state.update(|h| h.workspaces[0].sessions[2].status = Status::Running);
+    window.draw();
+    assert_eq!(strip(&window, state), ["left", "shown", "right"]);
+    window.runtime_mut().dispatch(Event::PointerLeave).unwrap();
+    window.draw();
+    assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
+}
+
+#[test]
+fn a_click_in_the_strip_folds_nothing_until_the_pointer_has_left() {
+    quiet::set_now(Some(NOW));
+    let mut shop = between();
+    for tab in &mut shop.sessions {
+        tab.last_used = Some(NOW);
+    }
+    let (mut window, (state, _)) = window(Rusterm::new(vec![shop]));
+    assert_eq!(strip(&window, state).len(), 9);
+    quiet::set_now(Some(NOW + QUIET_AFTER));
+    click(&mut window, "session-1");
+    assert_eq!(shown(state), "quiet-0");
+    assert_eq!(
+        strip(&window, state).len(),
+        9,
+        "the pointer is over the strip"
+    );
+    move_to(&mut window, 700., 500.);
+    assert_eq!(
+        strip(&window, state),
+        ["left", "quiet-0", "shown", "right"],
+        "shown was left just now"
+    );
+}
+
+#[test]
+fn a_folded_tab_that_the_user_goes_to_is_in_the_strip_at_once() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
+    let (x, y) = middle(&window, "session-4");
+    move_to(&mut window, x, y);
+    set_state.update(|h| h.select_session(2));
+    window.draw();
+    assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
+}
+
+#[test]
+fn another_workspace_is_folded_at_once_also_with_the_pointer_over_the_strip() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![between(), workspace(FEWEST)]));
+    let (x, y) = middle(&window, "session-4");
+    move_to(&mut window, x, y);
+    set_state.update(|h| h.select_workspace(1));
+    window.draw();
+    assert_eq!(strip(&window, state), ["shown"]);
+}
+
+#[test]
+fn an_open_menu_of_a_tab_holds_the_strip() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![between()]));
+    set_state.update(|h| {
+        h.tab_menu = Some(TabContextMenu {
+            index: 4,
+            position: (300., 60.),
+        });
+        h.workspaces[0].sessions[2].status = Status::Waiting;
+    });
+    window.draw();
+    assert_eq!(strip(&window, state), ["left", "shown", "right"]);
+    set_state.update(|h| h.tab_menu = None);
+    window.draw();
+    assert_eq!(strip(&window, state), ["left", "quiet-1", "shown", "right"]);
 }
