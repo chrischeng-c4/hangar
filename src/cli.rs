@@ -2969,7 +2969,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::Restart => concat!(
             "Usage: ", crate::names::cli!(), " restart\n\n",
             "Restarts the ", crate::names::app!(), " window and waits until its tabs are back. ",
-            "Tabs in rustermd keep running. When tabs would end, the window asks first.\n",
+            "Tabs in ", crate::names::daemon!(), " keep running. When tabs would end, the window asks first.\n",
         ),
         HelpTopic::Main => concat!(
             concat!(crate::names::cli!(), " — terminal for running many AI coding agents side by side\n\n"),
