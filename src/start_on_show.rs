@@ -613,6 +613,17 @@ mod tests {
     use super::*;
     use crate::resume_guard::tests::{open, rusterm, tab};
 
+    /// A new tab has no shell for a moment. Its profile is not empty (#174).
+    #[test]
+    fn a_tab_whose_shell_is_on_its_way_is_in_use() {
+        let mut new = tab(None, None);
+        new.starting = Some(Starting {
+            number: 1,
+            checked: false,
+        });
+        assert!(rusterm(vec![new]).has_tabs_in_use());
+    }
+
     #[test]
     fn a_group_that_was_late_while_the_window_ended_goes_on_when_it_stays() {
         let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
