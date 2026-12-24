@@ -57,6 +57,8 @@ const NEW_TAB_SIZE: f32 = 32.;
 const QUICK_TAB_SIZE: f32 = 28.;
 const TAB_LIST_WIDTH: f32 = 280.;
 const TAB_LIST_REOPEN_FOOTER_HEIGHT: f32 = 37.;
+/// What `place_menu` keeps free above a list below its button, and below it.
+const LIST_EDGES: f32 = 4. + 8.;
 const TAB_MENU_WIDTH: f32 = 176.;
 /// "Unpin workspace" with its symbol and its checkmark needs 225. Surface counts
 /// each entry as one line, so an entry of two lines cuts off the last one.
@@ -1658,7 +1660,15 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     }
     let menu_padding = menu_compact_padding();
     let sort_header_height = tab_list_sort_header_height();
-    let desired_height = 2. * menu_padding + sort_header_height + all + footer_height;
+    let around_rows = 2. * menu_padding + sort_header_height + footer_height;
+    let mut desired_height = around_rows + all;
+    if app.fold_switch {
+        // A list that is too long for the room below goes to the side of its
+        // button. This one gets longer while it is open, and must not jump
+        // away from the pointer: its rows scroll.
+        let below = app.window.1 - (trigger_y + NEW_TAB_SIZE) - LIST_EDGES;
+        desired_height = desired_height.min(below.max(around_rows + 3. * TAB_ROW_HEIGHT));
+    }
     let bounds = MenuAnchor::from_rect(trigger, viewport)
         .and_then(|anchor| {
             place_menu(
