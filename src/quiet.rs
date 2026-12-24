@@ -89,12 +89,14 @@ impl Session {
     }
 
     pub(crate) fn needs_the_user(&self) -> bool {
-        self.status.needs_attention() || self.has_failed_start()
+        self.status.needs_attention() || self.has_failed_shell()
     }
 
-    /// The strip shows it as failed, and `status` does not say so.
-    fn has_failed_start(&self) -> bool {
-        self.start_failed && self.live.is_some()
+    /// The strip shows it with a red icon, and `status` does not say so: its
+    /// shell could not start, or ended with an error.
+    fn has_failed_shell(&self) -> bool {
+        let failed_start = self.start_failed && self.live.is_some();
+        failed_start || self.exit.is_some_and(|exit| !exit.success())
     }
 
     /// The part of the rule that does not depend on the time.
@@ -102,7 +104,7 @@ impl Session {
         !shown
             && !self.pinned
             && self.tty_parent.is_none()
-            && !self.has_failed_start()
+            && !self.has_failed_shell()
             && matches!(self.status, Status::Done | Status::Idle)
     }
 }

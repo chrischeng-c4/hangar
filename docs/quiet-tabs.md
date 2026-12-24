@@ -30,7 +30,7 @@ So a list that folds does not help while the strip still has 50 tabs. That is th
 All of these:
 
 - it is not shown and not pinned;
-- it is `Done`, `Idle` or not started. `Waiting`, `Failed` and `Running` are never quiet, and neither is a tab whose shell could not start. A shell that ended with an error can be quiet;
+- it is `Done`, `Idle` or not started. `Waiting`, `Failed` and `Running` are never quiet, and neither is a tab whose shell could not start or ended with an error. What has a red icon is not hidden;
 - it is no private terminal (`rusterm tty`);
 - **the user** has not shown it or typed in it for 30 minutes.
 
@@ -52,11 +52,12 @@ The time of the last use is saved (section 10), so a restart changes nothing. A 
 
 ## 5. The groups of the list
 
-`Pinned` · `Needs you` (`Failed`, `Waiting`) · `Working` · `Just used` · `Quiet`. Only `Quiet` can be closed. `Just used` holds the other tabs that are not quiet; it is not called `Recent`, because a sorting has that name. Empty groups are left out, and without a fold there are no group lines at all.
+`Pinned` · `Needs you` (`Failed`, a failed shell, `Waiting`) · `Working` · `Just used` · `Quiet`. Only `Quiet` can be closed. `Just used` holds the other tabs that are not quiet; it is not called `Recent`, because a sorting has that name. Empty groups are left out, and without a fold there are no group lines at all.
 
 - Folding changes no order. Inside a group the order is the chosen sorting. In the strip a tab stays where the user has put it.
 - A tab that has not started is quiet and keeps its moon icon. It needs no group of its own.
 - **New results:** a tab that finished since the user last showed it has a dot, also in the fold: `44 quiet · 6 new`. The dot does not keep it out of the fold. It is not kept over a restart.
+- `Fold quiet tabs` is in the list when tabs are folded, or when it is off. With it off the list has no groups.
 - Whether the fold is open in the list, and `Fold quiet tabs` on or off, are saved for each workspace. It is on at first. `44 quiet` in the strip opens the list with the fold open, for this time only.
 - The sidebar does not change: it counts tabs in the fold too.
 
@@ -88,7 +89,7 @@ Not chosen, on the page `Archive`:
 
 **Rule**
 - [ ] A tab is quiet only when all hold: not pinned, not shown, `Done`, `Idle` or not started, and the user has not shown it or typed in it for 30 minutes. A text or a message from a program does not count as use.
-- [ ] `Waiting`, `Failed`, `Running` and a tab whose shell could not start are never quiet. The shown tab of each workspace is never folded, whatever its state.
+- [ ] `Waiting`, `Failed`, `Running` and a tab whose shell could not start or ended with an error are never quiet. The shown tab of each workspace is never folded, whatever its state.
 - [ ] Nothing is newly folded while a workspace has fewer than 5 quiet tabs. When a folded tab comes out, only that one does; the others stay until the user changes the tab or the workspace. With 5 tabs in all, the strip and the list look and work as before.
 
 **Strip and list**
