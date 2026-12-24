@@ -118,18 +118,33 @@ pub(crate) struct Row {
     pub git: bool,
 }
 
+/// What a new workspace on a folder starts with (`docs/worktree-layout.md`).
+#[derive(Default)]
+pub(crate) struct Start {
+    pub name: String,
+    pub layout: WorktreeLayout,
+}
+
+impl Start {
+    /// For the folder of a workspace that is made. It reads the disk.
+    pub fn of(folder: &Path) -> Self {
+        Self {
+            name: discover::real_name(folder),
+            layout: discover::default_layout(folder),
+        }
+    }
+}
+
 /// An answer to a question about the text `text` of the Folder field.
 pub(crate) enum Answer {
     Listed {
         text: String,
         rows: Vec<Row>,
-        /// What a new workspace on the folder starts with.
-        layout: WorktreeLayout,
+        start: Start,
     },
     Checked {
         text: String,
-        /// The folder, and what a new workspace on it starts with.
-        folder: Result<(PathBuf, WorktreeLayout), &'static str>,
+        folder: Result<(PathBuf, Start), &'static str>,
     },
     Picked(PathBuf),
     /// The main checkout of the repository that holds the folder of a workspace.
@@ -154,6 +169,8 @@ pub(crate) struct Form {
     pub layout: Option<WorktreeLayout>,
     /// The layout that the last answer about the folder gave.
     pub default_layout: WorktreeLayout,
+    /// The name that the folder of the text `rows_for` gives.
+    default_name: String,
     /// `None` when creating a new workspace, `Some(index)` when editing an
     /// existing workspace's settings.
     pub editing: Option<usize>,
@@ -221,8 +238,9 @@ impl Form {
     }
 
     /// The folders for the text that is in the field arrived.
-    pub fn list_arrived(&mut self, rows: Vec<Row>, layout: WorktreeLayout) {
-        self.default_layout = layout;
+    pub fn list_arrived(&mut self, rows: Vec<Row>, start: Start) {
+        self.default_layout = start.layout;
+        self.default_name = start.name;
         self.rows = rows;
         self.rows_for.clone_from(&self.folder);
         self.chosen = None;
@@ -264,21 +282,22 @@ impl Form {
     }
 
     /// What the Name field shows: the name that the folder gives until the
-    /// user writes one.
+    /// user writes one. Until the folder was looked at, only its path counts.
     pub fn name_shown(&self, home: Option<&Path>) -> String {
         match &self.name {
             Some(name) => name.clone(),
+            None if self.rows_for == self.folder => self.default_name.clone(),
             None => expanded(&self.folder, home).map_or_else(String::new, |path| {
                 discover::default_name(Some(&without_dots(&path)))
             }),
         }
     }
 
-    /// The name of the workspace for `folder`.
-    pub fn name_for(&self, folder: &Path) -> String {
+    /// The name of the workspace. `default` is the one that its folder gives.
+    pub fn name_or(&self, default: &str) -> String {
         match self.name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.replace(char::is_control, "?"),
-            _ => discover::default_name(Some(folder)),
+            _ => default.to_owned(),
         }
     }
 }
@@ -376,21 +395,24 @@ pub(crate) fn matching(text: &str, home: Option<&Path>) -> Vec<Row> {
         .collect()
 }
 
-/// The layout that a new workspace on the folder that `text` names starts
-/// with. A guarded folder is not looked into: the user may still be typing.
-pub(crate) fn layout_for(text: &str, home: Option<&Path>) -> WorktreeLayout {
+/// What a new workspace on the folder that `text` names starts with. A guarded
+/// folder is not looked into: the user may still be typing.
+pub(crate) fn start_for(text: &str, home: Option<&Path>) -> Start {
     let Some(folder) = expanded(text, home) else {
-        return WorktreeLayout::default();
+        return Start::default();
     };
-    let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+    let real = std::fs::canonicalize(&folder).unwrap_or_else(|_| without_dots(&folder));
     let guarded = |path: &Path| guarded_depth(path, home);
     // Where a link leads is not what the user typed.
     let closed = guarded(&real).is_some()
         && guarded(&folder).is_none_or(|(depth, name)| depth == 1 || name == "library");
-    if closed {
-        discover::layout_of_main(&folder)
-    } else {
-        discover::default_layout(&folder)
+    Start {
+        name: discover::default_name(Some(&real)),
+        layout: if closed {
+            discover::layout_of_main(&real)
+        } else {
+            discover::default_layout(&folder)
+        },
     }
 }
 
@@ -477,7 +499,7 @@ mod tests {
 
     #[test]
     fn a_name_is_the_last_part_of_a_folder() {
-        let name = |path| Form::default().name_for(Path::new(path));
+        let name = |path| Form::default().name_or(&Start::of(Path::new(path)).name);
         assert_eq!(name("/a/b/"), "b");
         assert_eq!(name("/"), "/");
     }
@@ -495,7 +517,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(home.join("Documents/deep"), home.join("link")).unwrap();
         let layouts = ["~/plain", "~/Documents", "~/Documents/deep", "~/link"]
-            .map(|text| layout_for(text, Some(&home)));
+            .map(|text| start_for(text, Some(&home)).layout);
         std::fs::remove_dir_all(&home).unwrap();
         use WorktreeLayout::{Alongside, Grouped};
         // The folder in it is one that the user chose to look into.
@@ -529,7 +551,7 @@ mod tests {
                     git: false,
                 })
                 .collect(),
-            WorktreeLayout::Grouped,
+            Start::default(),
         );
         form
     }
@@ -586,7 +608,7 @@ mod tests {
     fn a_new_list_has_no_chosen_row() {
         let mut form = listed("/a", &["/ab", "/ac"]);
         form.choose(false);
-        form.list_arrived(Vec::new(), WorktreeLayout::Grouped);
+        form.list_arrived(Vec::new(), Start::default());
         assert_eq!(form.chosen(), None);
     }
 
