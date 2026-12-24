@@ -1426,8 +1426,9 @@ fn tty_result(win: &mut ControlWindow, mut child: std::process::Child, expected:
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > until {
             let _ = child.kill();
-            let _ = child.wait();
-            panic!("tty command did not return");
+            let said = child.wait_with_output();
+            let tabs = win.rpc("tab.list", json!({}));
+            panic!("tty command did not return: {said:?}, tabs {tabs:?}");
         }
         win.harness.take_wake(Duration::from_millis(10));
     }
@@ -1444,7 +1445,12 @@ fn tty_result(win: &mut ControlWindow, mut child: std::process::Child, expected:
 fn wait_for_tty(win: &mut ControlWindow, ready: &Path) -> u64 {
     let until = Instant::now() + Duration::from_secs(5);
     while !ready.exists() {
-        assert!(Instant::now() < until, "interactive program did not start");
+        if Instant::now() > until {
+            // With a second tab the program runs and is late, without one the
+            // command did not get that far.
+            let tabs = win.rpc("tab.list", json!({}));
+            panic!("interactive program did not start: tabs {tabs:?}");
+        }
         win.harness.take_wake(Duration::from_millis(10));
     }
     let tabs = win.rpc_ok("tab.list", json!({}));
@@ -1638,7 +1644,10 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
     let button = format!("bang-tty-{original}-0");
     let deadline = Instant::now() + Duration::from_secs(5);
     while win.harness.runtime().dom().by_id(&button).is_none() {
-        assert!(Instant::now() < deadline, "missing Terminal button");
+        if Instant::now() > deadline {
+            let screen = win.rpc("tab.read", json!({"session_id":original}));
+            panic!("missing Terminal button: {screen:?}");
+        }
         win.harness.take_wake(Duration::from_millis(10));
     }
     let rt = win.harness.runtime_mut();
@@ -1719,9 +1728,10 @@ fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
     let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
         .as_u64()
         .unwrap();
-    // As `touch ready; read x` with a `touch` that ends late: a shell that waits
-    // for a program leaves the signal to it, and goes on when it ends with 0.
-    let script = "stty -echo; /bin/sh -c 'trap \"\" INT; : > ready; sleep 1'; read x";
+    // The shell makes the file itself and is gone then. While it waits for a
+    // program (`touch ready`), it leaves the signal to that program, and goes on
+    // as if nothing had come when that one ends with 0.
+    let script = "stty -echo; : > ready; exec /bin/cat";
     let child = start_tty(&win, dir.path(), caller, script);
     let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
     assert_ne!(tty_id, caller);
