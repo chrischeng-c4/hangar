@@ -77,6 +77,7 @@ mod restart;
 mod restart_claude;
 mod restart_window;
 pub mod resume_guard;
+mod resume_look;
 pub(crate) mod resume_notice;
 mod resume_once;
 use profiles::{AuthSource, Binding, ProfileState};
@@ -1184,6 +1185,8 @@ pub struct Rusterm {
     /// The conversations that a tab resumes just now.
     pub(crate) typed: resume_notice::Typed,
     pub(crate) notice_tx: Option<resume_notice::Answers>,
+    /// The tabs whose conversation is asked about.
+    pub(crate) looks: resume_look::Looks,
     /// The custom profiles that were seen signed in.
     pub(crate) signed_in: std::collections::HashSet<String>,
     /// Where what was watched comes back to the window.
@@ -1317,6 +1320,7 @@ impl Rusterm {
             notices: Default::default(),
             typed: Default::default(),
             notice_tx: None,
+            looks: Default::default(),
             signed_in: Default::default(),
             resume_tx: None,
             sign_in_tx: None,

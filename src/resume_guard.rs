@@ -172,6 +172,24 @@ struct Lookup {
     found: HashMap<String, Vec<PathBuf>>,
 }
 
+thread_local! {
+    static TRANSCRIPTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has looked for transcripts or read one, in a build
+/// with debug assertions. The thread that draws the window must not once the
+/// window is there: a disk can be late.
+#[doc(hidden)]
+pub fn transcripts_read_by_this_thread() -> usize {
+    TRANSCRIPTS_READ.get()
+}
+
+fn reads() {
+    if cfg!(debug_assertions) {
+        TRANSCRIPTS_READ.set(TRANSCRIPTS_READ.get() + 1);
+    }
+}
+
 impl Lookup {
     fn projects(&mut self, config: &Path) -> io::Result<&[PathBuf]> {
         if !self.projects.contains_key(config) {
@@ -189,6 +207,7 @@ impl Lookup {
 
     /// The newest transcript of `id` below `config`.
     fn newest(&mut self, config: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+        reads();
         let name = format!("{id}.jsonl");
         let mut newest: Option<(SystemTime, PathBuf)> = None;
         for project in self.projects(config)? {
@@ -365,6 +384,7 @@ impl Guard {
 
     /// The chain of `id` over all folders. `parked` as in `moves()`.
     fn chain(&mut self, id: &str, parked: bool) -> Option<Vec<String>> {
+        reads();
         let lookup = &mut self.lookup;
         self.transcripts.follow(id, parked, &mut |_, id| {
             lookup.all(id).ok().map(|paths| paths.first().cloned())
@@ -583,10 +603,16 @@ impl Guard {
         fs::metadata(path).ok()?.modified().ok()
     }
 
+    /// The sessions in which the conversation `id` went on, itself first. Only
+    /// itself when that cannot be told.
+    pub(crate) fn went_on(&mut self, id: &str) -> Vec<String> {
+        self.chain(id, false).unwrap_or_else(|| vec![id.to_owned()])
+    }
+
     /// Whether a tab that shows `seen`, in a process that was told to open
     /// `resumed`, took up the conversation `id`.
     pub(crate) fn takes_up(&mut self, id: &str, seen: &str, resumed: Option<&str>) -> bool {
-        let chain = self.chain(id, false).unwrap_or_else(|| vec![id.to_owned()]);
+        let chain = self.went_on(id);
         chain
             .iter()
             .any(|member| member == seen || resumed.is_some_and(|from| names(from, member)))
