@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use surface_platform::HostConfig;
 
 use crate::names::CLI;
 
@@ -213,7 +214,10 @@ impl Line {
         };
         put("at", time_text(self.at).into());
         put("stage", self.stage.into());
-        put("ms", ms(self.ended - self.began).into());
+        put(
+            "ms",
+            ms(self.ended.saturating_duration_since(self.began)).into(),
+        );
         if let Some(cpu) = self.cpu {
             put("cpu", ms(cpu).into());
         }
@@ -450,16 +454,32 @@ fn turn_ends() {
     });
 }
 
-/// Has the frames of a window written down that Surface finds late.
-pub fn with_late_frames<M>(
-    config: surface_platform::HostConfig<M>,
-) -> surface_platform::HostConfig<M> {
-    config
+/// Has the frames of a window written down that Surface finds late. The record
+/// is that of the window's thread at that time.
+pub fn with_late_frames<M>(config: HostConfig<M>) -> HostConfig<M> {
+    config.with_late_frames(LIMIT, |late| {
+        frame(late.wanted, late.presented, late.gpu, late.drawable);
+    })
 }
 
-/// A frame was handed over late, or is `None` so far.
+/// A frame that was wanted at `wanted` was handed over late, or is not yet when
+/// `presented` is `None`. Only hands the values over.
 #[doc(hidden)]
-pub fn frame(_wanted: Instant, _presented: Option<Instant>, _gpu: Duration, _drawable: Duration) {}
+pub fn frame(wanted: Instant, presented: Option<Instant>, gpu: Duration, drawable: Duration) {
+    let Some(record) = in_turn(|turn| turn.record.clone()) else {
+        return;
+    };
+    let stage = presented.map_or("frame waits", |_| "frame");
+    let ended = presented.unwrap_or_else(Instant::now);
+    let mut line = Line::new(stage, wanted, ended);
+    let all = ended.saturating_duration_since(wanted);
+    line.times = vec![
+        ("gpu", gpu),
+        ("drawable", drawable),
+        ("rest", all.saturating_sub(gpu + drawable)),
+    ];
+    record.send(line);
+}
 
 /// Measures the turns of this thread from now on.
 pub(crate) fn watch(record: &Record) {
@@ -678,6 +698,19 @@ impl Times {
         }
     }
 
+    /// The next screen comes from something else than output, such as a scroll.
+    /// A key that has shown nothing yet cannot be told from it.
+    pub(crate) fn moved(&self) {
+        if self.record.is_some() {
+            Self::forget_unseen(&mut self.state());
+        }
+    }
+
+    fn forget_unseen(state: &mut State) {
+        let unseen = |key: &mut Key| key.printed.is_none() && key.screen.is_none();
+        state.key.take_if(unseen);
+    }
+
     /// A change goes into the queue. `types` when it writes for the user.
     pub(crate) fn put(&self, types: bool) {
         if self.record.is_none() {
@@ -710,9 +743,8 @@ impl Times {
             key.sent.get_or_insert(now);
         }
         if key.answered.is_some() {
-            // The next screen comes from this change and not from the key.
-            if look && key.printed.is_none() && key.screen.is_none() {
-                state.key = None;
+            if look {
+                Self::forget_unseen(&mut state);
             }
             return;
         }

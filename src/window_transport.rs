@@ -887,6 +887,7 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
         let now = self.direct.scroll_to_match(query, found);
+        self.mirror.times.moved();
         self.readers.shared.mark(self.id, false);
         now
     }
@@ -894,6 +895,7 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn clear_scrollback(&self) -> bool {
         let cleared = self.direct.clear_scrollback();
+        self.mirror.times.moved();
         self.readers.shared.mark(self.id, false);
         cleared
     }
@@ -985,7 +987,8 @@ mod tests {
         });
         let times = tab.times().unwrap();
         times.built(times.screens());
-        let steps: [(&str, &dyn Fn(&str, SearchMatch)); 2] = [
+        type Step<'a> = &'a dyn Fn(&str, SearchMatch);
+        let steps: [(&str, Step); 2] = [
             ("row-20-", &|query, found| {
                 tab.follow_match(query, found, Box::new(|_| {}));
             }),
