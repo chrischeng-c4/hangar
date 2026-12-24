@@ -3,7 +3,6 @@
 //! whose shell is still starting. The rules are in
 //! `docs/window-and-rustermd.md`.
 
-use std::io;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -62,9 +61,9 @@ fn response(id: Value, result: Result<Value, String>) -> ControlResponse {
 }
 
 /// Runs `work` on a thread of its own. Without one it is dropped.
-fn on_a_thread(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+fn on_a_thread(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     if is_thread_refused() {
-        return Err(io::Error::other("refused"));
+        return Err(std::io::Error::other("refused"));
     }
     let thread = std::thread::Builder::new().name("control".into());
     thread.spawn(work).map(drop)

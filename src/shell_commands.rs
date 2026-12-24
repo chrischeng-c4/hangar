@@ -17,8 +17,8 @@ use crate::sessions::{Asker, Sessions, Tab};
 use crate::window_transport::said_no;
 use crate::{
     canonical_or_self, discover, expand_dir_path, git_head, has_not_started, requested_layout,
-    resolve_workspace_index, show, tab_id, with_kinds, workspace_info_json, Reopening, Rusterm,
-    Session, SessionId, Shared, Workspace,
+    resolve_workspace_index, show, tab_id, with_kinds, workspace_info_json, Rusterm, Session,
+    SessionId, Shared, Workspace,
 };
 
 type Shell = Option<Result<SessionInfo, String>>;
@@ -695,13 +695,13 @@ fn reopened_json(reopened: &crate::ReopenedTab, sessions: &Sessions) -> Value {
 /// A closed tab that has left its list. When its command ends on the way, as
 /// without a thread, the tab goes back by itself.
 struct Taken {
-    closed: Option<Reopening>,
+    closed: Option<crate::Reopening>,
     profile: String,
     back: Option<Sender<OnWindow>>,
 }
 
 impl Taken {
-    fn take(mut self) -> Option<Reopening> {
+    fn take(mut self) -> Option<crate::Reopening> {
         self.closed.take()
     }
 }
