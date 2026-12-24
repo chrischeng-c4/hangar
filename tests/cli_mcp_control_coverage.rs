@@ -1104,9 +1104,12 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
     let extra = UnixStream::connect(&cap_sock).unwrap();
     // The server says no and closes at once, before this side goes on.
     std::thread::sleep(std::time::Duration::from_millis(200));
-    extra
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
+    // macOS refuses the option when the other side has closed. The answer is
+    // there to be read, and a read does not wait then.
+    match extra.set_read_timeout(Some(std::time::Duration::from_secs(20))) {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+        set => set.unwrap(),
+    }
     let mut extra_reader = BufReader::new(extra);
     let mut cap_line = String::new();
     extra_reader.read_line(&mut cap_line).unwrap();
