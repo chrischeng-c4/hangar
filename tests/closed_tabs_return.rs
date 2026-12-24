@@ -6,15 +6,16 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use rusterm::daemon::{DaemonLayout, DaemonServer, SessionInfo, SpawnSessionRequest};
+use rusterm::daemon::{DaemonLayout, SessionInfo, SpawnSessionRequest};
 use rusterm::daemon_client::DaemonClient;
 use rusterm::Launch;
 use serde_json::{json, Value};
+use support::slow_daemon::SlowDaemon;
 use support::{sh, Scratch, PATIENCE};
+use surface_app::Event;
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -28,7 +29,7 @@ struct Desk {
     folder: PathBuf,
     socket: PathBuf,
     control: PathBuf,
-    server: DaemonServer,
+    daemon: SlowDaemon,
     client: DaemonClient,
 }
 
@@ -36,22 +37,18 @@ impl Desk {
     /// A `rustermd` and a saved state with these tabs. None of them
     /// has a terminal yet.
     fn new(tag: &str, tabs: &[&str]) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         support::slow_app::empty_home();
         let scratch = Scratch::new(tag);
         let folder = std::fs::canonicalize(&scratch.0).unwrap();
-        // Short, because the path of a socket has a small limit.
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let socket = PathBuf::from(format!("/tmp/hg-ct-{}-{n}.sock", std::process::id()));
-        let server = DaemonServer::start(&socket).unwrap();
+        let daemon = SlowDaemon::start(tag);
         let desk = Self {
             file: folder.join("workspaces.json"),
-            control: socket.with_extension("ctl"),
-            client: DaemonClient::connect(&socket).unwrap(),
+            control: daemon.socket.with_extension("ctl"),
+            client: DaemonClient::connect(&daemon.direct).unwrap(),
             _scratch: scratch,
             folder,
-            socket,
-            server,
+            socket: daemon.socket.clone(),
+            daemon,
         };
         desk.write(tabs);
         desk
@@ -106,12 +103,15 @@ impl Desk {
         self.client.spawn_session(request).unwrap()
     }
 
-    /// The layout of a window with these tabs, with `closed` as the names of
-    /// its closed tabs.
-    fn save_layout(&self, tabs: &[(&str, Option<u64>)], closed: &[&str]) {
+    /// The layout of a window with these tabs, and with the closed tabs that
+    /// it names. Both have their terminals.
+    fn save_layout(&self, tabs: &[(&str, Option<u64>)], closed: &[(&str, u64)]) {
         let ids: Vec<&str> = tabs.iter().map(|(id, _)| *id).collect();
         let mut snapshot = self.state(&ids);
-        snapshot["closed_tabs"] = json!(closed);
+        let closed = closed.iter();
+        snapshot["closed_tabs"] = closed
+            .map(|(id, live)| json!({ "tab_id": id, "live": live }))
+            .collect();
         let slots: Vec<Value> = tabs
             .iter()
             .map(|(id, live)| json!({ "tab_id": id, "folder": self.folder, "live": live }))
@@ -130,10 +130,25 @@ impl Desk {
     }
 
     /// The tabs that the layout in `rustermd` names as closed.
-    fn named_closed(&self) -> Vec<String> {
+    fn named_closed(&self) -> Vec<(String, u64)> {
         let layout = self.client.status().unwrap().layout.unwrap();
-        let closed = layout.snapshot.unwrap()["closed_tabs"].clone();
-        serde_json::from_value(closed).unwrap_or_default()
+        let closed = &layout.snapshot.unwrap()["closed_tabs"];
+        let closed = closed.as_array().into_iter().flatten();
+        closed
+            .map(|tab| {
+                let id = tab["tab_id"].as_str().unwrap().to_owned();
+                (id, tab["live"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
+    /// Waits for `rustermd` without a window.
+    fn wait_for(&self, running: &[u64]) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.running() != running.iter().copied().collect() {
+            assert!(Instant::now() < deadline, "{:?} run", self.running());
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn until(&self, app: &mut App, what: &str, done: impl Fn(&Self) -> bool) {
@@ -152,12 +167,6 @@ impl Desk {
         tabs.iter()
             .map(|t| t["tab_id"].as_str().unwrap().to_owned())
             .collect()
-    }
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        self.server.state().shutdown();
     }
 }
 
@@ -234,7 +243,7 @@ fn a_closed_tab_stays_closed_when_the_window_ends_in_order() {
     assert_eq!(answer["parked"], true, "it can still be reopened");
     app.leave();
     drop(app);
-    assert_eq!(desk.running(), BTreeSet::from([kept]));
+    desk.wait_for(&[kept]);
 
     let mut app = desk.window();
     assert_eq!(app.tabs(), [(FIRST.to_owned(), Some(kept))]);
@@ -269,11 +278,11 @@ fn the_layout_names_the_closed_tabs_until_they_are_reopened() {
     // Its terminal is ended at once, and that message can be lost too.
     app.call("tab.close", json!({ "session_id": third, "force": true }));
     desk.until(&mut app, "named", |desk| {
-        desk.named_closed() == [SECOND, THIRD]
+        desk.named_closed() == [(SECOND.to_owned(), second), (THIRD.to_owned(), third)]
     });
     app.call("tab.reopen", json!({}));
     desk.until(&mut app, "without the third", |desk| {
-        desk.named_closed() == [SECOND]
+        desk.named_closed() == [(SECOND.to_owned(), second)]
     });
     app.call("tab.reopen", json!({}));
     desk.until(&mut app, "without a name", |desk| {
@@ -286,7 +295,7 @@ fn the_layout_names_the_closed_tabs_until_they_are_reopened() {
 fn a_closed_tab_stays_closed_after_a_crash() {
     let desk = Desk::new("closed-crash", &[FIRST]);
     let (kept, closed) = (desk.terminal(Some(FIRST)), desk.terminal(Some(SECOND)));
-    desk.save_layout(&[(FIRST, Some(kept.id))], &[SECOND]);
+    desk.save_layout(&[(FIRST, Some(kept.id))], &[(SECOND, closed.id)]);
 
     let mut app = desk.window();
     assert_eq!(app.tabs(), [(FIRST.to_owned(), Some(kept.id))]);
@@ -300,7 +309,9 @@ fn a_terminal_that_is_not_known_to_be_closed_is_shown() {
     let kept = desk.terminal(Some(FIRST));
     let opened = desk.terminal(Some(THIRD));
     let without_id = desk.terminal(None);
-    desk.save_layout(&[(FIRST, Some(kept.id))], &[SECOND]);
+    // One name fits by its number and one by its tab id.
+    let closed = [(SECOND, opened.id), (THIRD, kept.id)];
+    desk.save_layout(&[(FIRST, Some(kept.id))], &closed);
 
     let mut app = desk.window();
     let shown: Vec<_> = app
@@ -317,7 +328,7 @@ fn a_tab_that_a_list_has_open_is_not_ended_as_a_closed_one() {
     // The tab was reopened, and only one of the two lists has it.
     let desk = Desk::new("closed-file", &[FIRST, SECOND]);
     let (kept, back) = (desk.terminal(Some(FIRST)), desk.terminal(Some(SECOND)));
-    desk.save_layout(&[(FIRST, Some(kept.id))], &[SECOND]);
+    desk.save_layout(&[(FIRST, Some(kept.id))], &[(SECOND, back.id)]);
     let mut app = desk.window();
     assert!(app.tabs().contains(&(SECOND.to_owned(), Some(back.id))));
     drop(app);
@@ -325,7 +336,7 @@ fn a_tab_that_a_list_has_open_is_not_ended_as_a_closed_one() {
     let desk = Desk::new("closed-layout", &[FIRST]);
     let (kept, back) = (desk.terminal(Some(FIRST)), desk.terminal(Some(SECOND)));
     let tabs = [(FIRST, Some(kept.id)), (SECOND, Some(back.id))];
-    desk.save_layout(&tabs, &[SECOND]);
+    desk.save_layout(&tabs, &[(SECOND, back.id)]);
     let mut app = desk.window();
     assert!(app.tabs().contains(&(SECOND.to_owned(), Some(back.id))));
 }
@@ -361,4 +372,114 @@ fn of_two_terminals_with_one_tab_id_the_newest_that_runs_comes_first() {
 
     let mut app = desk.window();
     assert_eq!(app.tabs()[0], (FIRST.to_owned(), Some(newest.id)));
+}
+
+/// Two terminals were started with one tab id, and the window shows the second
+/// one as a tab with an id of its own.
+#[test]
+fn closing_one_of_two_terminals_with_one_tab_id_never_ends_the_other() {
+    let desk = Desk::new("closed-twins", &[FIRST]);
+    let [first, other] = [(); 2].map(|()| desk.terminal(Some(FIRST)).id);
+    desk.save_layout(&[(FIRST, Some(first))], &[]);
+    let mut app = desk.window();
+    let tabs = app.tabs();
+    assert_eq!((&tabs[0].1, &tabs[1].1), (&Some(first), &Some(other)));
+    let new_id = tabs[1].0.clone();
+    app.call("tab.close", json!({ "session_id": first }));
+    app.leave();
+    drop(app);
+    desk.wait_for(&[other]);
+    // The next window finds the name of the closed one in the layout.
+    let mut app = desk.window();
+    assert_eq!(app.tabs(), [(new_id.clone(), Some(other))]);
+    app.leave();
+    drop(app);
+
+    // The same after a crash, with the terminal of the closed tab still there.
+    let closed = desk.terminal(Some(FIRST)).id;
+    desk.save_layout(&[(&new_id, Some(other))], &[(FIRST, closed)]);
+    let mut app = desk.window();
+    assert_eq!(app.tabs(), [(new_id.clone(), Some(other))]);
+    desk.wait_for(&[other]);
+    drop(app);
+
+    // A name that fits the terminal of an open tab does not end it.
+    desk.save_layout(&[(&new_id, Some(other))], &[(FIRST, other)]);
+    let mut app = desk.window();
+    assert_eq!(app.tabs(), [(new_id, Some(other))]);
+}
+
+#[test]
+fn a_tab_without_a_terminal_takes_none_that_another_tab_has() {
+    let desk = Desk::new("closed-taken", &[FIRST, SECOND]);
+    let other = desk.terminal(Some(FIRST)).id;
+    desk.save_layout(&[(FIRST, None), (SECOND, Some(other))], &[]);
+    let mut app = desk.window();
+    let tabs = app.tabs();
+    assert_eq!(tabs[1], (SECOND.to_owned(), Some(other)));
+    assert_eq!((tabs.len(), tabs[0].0.as_str()), (2, FIRST));
+    assert_ne!(tabs[0].1, Some(other));
+}
+
+#[test]
+fn two_listed_tabs_with_one_id_keep_their_terminals() {
+    let desk = Desk::new("closed-double", &[FIRST]);
+    let terminals = [(); 2].map(|()| desk.terminal(Some(FIRST)).id);
+    for [first, second] in [terminals, [terminals[1], terminals[0]]] {
+        desk.save_layout(&[(FIRST, Some(first)), (FIRST, Some(second))], &[]);
+        let mut app = desk.window();
+        let tabs = app.tabs();
+        assert_eq!(tabs[0], (FIRST.to_owned(), Some(first)));
+        assert_eq!((tabs.len(), tabs[1].1), (2, Some(second)));
+        assert_ne!(tabs[1].0, FIRST, "one id, one tab");
+    }
+}
+
+#[test]
+fn what_is_typed_for_a_starting_tab_goes_to_no_other_with_its_old_id() {
+    let desk = Desk::new("closed-typed", &[FIRST, SECOND]);
+    let other = desk.terminal(Some(FIRST)).id;
+    desk.save_layout(&[(FIRST, None), (SECOND, Some(other))], &[]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    let mut app = desk.window();
+    app.window.draw();
+    let text = Event::Text("for-the-first".into());
+    app.window.runtime_mut().dispatch(text).unwrap();
+    app.window.draw();
+    desk.daemon.release();
+    let started = app.start(0);
+    let has = |id| {
+        let lines = desk.client.tail_lines(id, 20).unwrap();
+        lines.join("").contains("for-the-first")
+    };
+    let deadline = Instant::now() + PATIENCE;
+    while !has(started) {
+        assert!(!has(other), "typed into the other tab");
+        assert!(Instant::now() < deadline, "not typed");
+        app.window.draw();
+        app.window.take_wake(Duration::from_millis(20));
+    }
+    assert!(!has(other));
+}
+
+#[test]
+fn a_rustermd_that_does_not_end_the_closed_tabs_does_not_hold_up_the_window() {
+    let desk = Desk::new("closed-late", &[FIRST]);
+    let kept = desk.terminal(Some(FIRST)).id;
+    let [second, third] = [SECOND, THIRD].map(|id| desk.terminal(Some(id)).id);
+    desk.save_layout(&[(FIRST, Some(kept))], &[(SECOND, second), (THIRD, third)]);
+    desk.daemon
+        .hold(&["close_session"], Duration::from_secs(30));
+    let start = Instant::now();
+    let mut app = desk.window();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let shown: Vec<_> = app
+        .tabs()
+        .into_iter()
+        .filter_map(|(_, live)| live)
+        .collect();
+    assert_eq!(shown, [kept, second, third], "it runs unseen");
+    assert_eq!(desk.daemon.asked("close_session", Some(third)), 0);
 }
