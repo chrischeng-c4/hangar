@@ -2630,11 +2630,13 @@ impl Rusterm {
             }
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
-            if other.is_some() {
-                let taken = std::mem::replace(&mut session.waiting_claude_session_id, other);
-                session.taken_up_early = taken.filter(|_| !signed_in);
-            } else if taken_up {
+            if taken_up {
                 session.waiting_claude_session_id = None;
+            }
+            if other.is_some() {
+                // Without the sign-in the one that was taken up is still there.
+                session.taken_up_early =
+                    std::mem::replace(&mut session.waiting_claude_session_id, other);
             }
             if next.claude_session_id.is_none() {
                 // Its Claude has ended, perhaps because there was no sign-in.
