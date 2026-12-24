@@ -125,13 +125,14 @@ impl Daemon {
 
     /// As `open_claude`, below a program that does not ask how its children
     /// ended. The process id stays in use after the stand-in has ended, as it
-    /// does for a moment when the system is slow to clear an orphan away.
+    /// does for a moment when the system is slow to clear an orphan away. That
+    /// program ends when the folder of the test is gone.
     fn open_claude_that_nobody_waits_for(&self, seconds: u32) -> libc::pid_t {
         fs::write(self.dir.join("standin"), CLAUDE).unwrap();
         let line = format!(
             "set -m; cd \"$0\" && (SECONDS_TO_LIVE={seconds} exec /usr/bin/perl -e \
              '$SIG{{HUP}} = \"IGNORE\"; if (!fork) {{ exec {{\"/bin/bash\"}} \"claude\", @ARGV }} \
-             sleep 40' standin \"$1\") </dev/null >/dev/null 2>&1 & wait"
+             for (1..40) {{ last if !-e $ARGV[0]; sleep 1 }}' standin \"$1\") </dev/null >/dev/null 2>&1 & wait"
         );
         self.open("/bin/bash", &["-c", &line, self.dir.to_str().unwrap()])
     }
