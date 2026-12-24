@@ -216,6 +216,11 @@ pub trait SessionTransport: Send + Sync {
     /// kept current where that costs something.
     fn set_shown(&self, shown: bool);
 
+    /// Where the window says how far a key is, for a tab that is measured.
+    fn times(&self) -> Option<&crate::slow_record::Times> {
+        None
+    }
+
     /// Makes [`Self::user_input_seq`] and [`Self::program_status`] those of
     /// this moment. It may wait, so the thread that draws does not call it.
     fn sync_state(&self) -> io::Result<()>;

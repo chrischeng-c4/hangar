@@ -29,6 +29,7 @@ use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
+use crate::slow_record::Record;
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::tab_id;
 use crate::transport::{self, SessionTransport};
@@ -1002,6 +1003,14 @@ impl Sessions {
     /// (`Duration::ZERO` disables parking and terminates immediately).
     pub fn with_undo_grace(self, grace: Duration) -> Self {
         self.undo_grace.set(grace);
+        self
+    }
+
+    /// Tabs of `rustermd` that come after this say there when they were late.
+    pub(crate) fn with_record(self, record: Option<&Record>) -> Self {
+        if let (Some(daemon), Some(record)) = (&self.daemon, record) {
+            daemon.readers.record_to(record.clone());
+        }
         self
     }
 

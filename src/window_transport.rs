@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscr
 use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
+use crate::slow_record::{lock, Record, Times};
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
@@ -36,10 +37,6 @@ const AGAIN: Duration = Duration::from_millis(250);
 const LATER: Duration = Duration::from_secs(1);
 /// The most that [`News::Details`] wait for another wake of the window.
 const DETAILS_WAIT: Duration = Duration::from_secs(5);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Whether an error means that `rustermd` is gone, and not one answer of it.
 pub(crate) fn daemon_gone(error: &io::Error) -> bool {
@@ -115,6 +112,7 @@ struct Mirror {
     /// changed since.
     old: AtomicBool,
     typed: Mutex<Typed>,
+    times: Arc<Times>,
 }
 
 impl Mirror {
@@ -267,11 +265,15 @@ struct Shared {
 }
 
 impl Shared {
-    fn mark(&self, id: SessionId) -> bool {
+    /// `printed` when `rustermd` says that the program printed.
+    fn mark(&self, id: SessionId, printed: bool) -> bool {
         let mut work = lock(&self.work);
         let Some(tab) = work.tabs.get_mut(&id) else {
             return false;
         };
+        if printed {
+            tab.mirror.times.printed();
+        }
         (tab.state_due, tab.screen_due) = (true, true);
         drop(work);
         self.changed.notify_all();
@@ -285,7 +287,7 @@ impl Shared {
         if let Some(tab) = lock(&self.work).tabs.get_mut(&id) {
             tab.told = false;
         }
-        self.mark(id);
+        self.mark(id, false);
     }
 
     fn mark_all(&self) {
@@ -305,13 +307,15 @@ struct Input {
 
 impl tab_input::Heard for Input {
     fn starts(&self, writes: u64) {
+        self.mirror.times.put(writes > 0);
         self.mirror.input_starts(writes);
     }
 
     fn ends(&self, typed: bool, look: bool) {
         self.mirror.input_ends(typed);
+        self.mirror.times.done(look);
         if look {
-            self.readers.mark(self.id);
+            self.readers.mark(self.id, false);
         }
     }
 
@@ -419,6 +423,8 @@ impl Listening {
 /// waited for: a question may be on its way.
 pub(crate) struct Readers {
     shared: Arc<Shared>,
+    /// Where a tab says that it was late, for the tabs that come after it.
+    record: OnceLock<Record>,
 }
 
 impl Drop for Readers {
@@ -444,6 +450,7 @@ impl Readers {
                 lost: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
             }),
+            record: OnceLock::new(),
         });
         let tell = Arc::new(Tell {
             looked: Box::new(looked),
@@ -460,9 +467,14 @@ impl Readers {
         Ok(readers)
     }
 
-    /// The tab changed. `false` for a tab that is not one of these.
+    pub(crate) fn record_to(&self, record: Record) {
+        let _ = self.record.set(record);
+    }
+
+    /// The program of the tab printed. `false` for a tab that is not one of
+    /// these.
     pub(crate) fn mark(&self, id: SessionId) -> bool {
-        self.shared.mark(id)
+        self.shared.mark(id, true)
     }
 
     /// The tabs with news that the window was not woken for.
@@ -490,6 +502,14 @@ impl Readers {
             if shown && !tab.shown && (tab.screen_due || tab.screen_asked) {
                 tab.mirror.old.store(true, Ordering::Release);
                 tab.asked_before = tab.screen_asked;
+            }
+            match (tab.shown, shown) {
+                (false, true) => {
+                    let old = tab.mirror.old.load(Ordering::Acquire);
+                    tab.mirror.times.shown(old);
+                }
+                (true, false) => tab.mirror.times.hidden(),
+                _ => {}
             }
             tab.shown = shown;
         }
@@ -547,13 +567,16 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
         };
         let asked = shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
         let turn = mirror.quiet_turn();
+        let (began, mut other) = (Instant::now(), false);
         let mut found = News::Nothing;
         let answer = client.program_status(id).and_then(|reply| {
             let state = mirror.take_state(asked, turn, reply);
             // Told also when the screen that belongs to it does not come.
             found = state;
             if screens {
-                found = state.max(mirror.take_screen(client.snapshot(id)?));
+                let screen = mirror.take_screen(client.snapshot(id)?);
+                other = screen == News::Change;
+                found = state.max(screen);
             }
             Ok(())
         });
@@ -587,12 +610,15 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
             }
             if screens && answer.is_ok() {
                 tab.read = true;
+                let mut current = false;
                 if std::mem::take(&mut tab.asked_before) {
                     tab.screen_due = true;
                 } else {
                     // From now on the wheel and the pointer do something.
-                    wakes |= mirror.old.swap(false, Ordering::AcqRel);
+                    current = mirror.old.swap(false, Ordering::AcqRel);
+                    wakes |= current;
                 }
+                mirror.times.screen(began, other, current);
             }
             wakes |= answer.is_ok() && !std::mem::replace(&mut tab.told, true);
             wakes |= found == News::Change || found == News::Details && tab.shown;
@@ -655,6 +681,7 @@ impl WindowTransport {
                 count: info.user_input_seq,
                 ..Typed::default()
             }),
+            times: Times::new(info.id, readers.record.get().cloned()),
         });
         lock(&readers.shared.work).tabs.insert(
             info.id,
@@ -695,7 +722,7 @@ impl WindowTransport {
         }
         if self.readers.lost() {
             // Asked again, in case it answers now.
-            self.readers.mark(self.id);
+            self.readers.shared.mark(self.id, false);
             return Err(io::ErrorKind::NotConnected.into());
         }
         Ok(())
@@ -864,14 +891,16 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
         let now = self.direct.scroll_to_match(query, found);
-        self.readers.mark(self.id);
+        self.mirror.times.moved();
+        self.readers.shared.mark(self.id, false);
         now
     }
 
     /// Asks `rustermd` and waits.
     fn clear_scrollback(&self) -> bool {
         let cleared = self.direct.clear_scrollback();
-        self.readers.mark(self.id);
+        self.mirror.times.moved();
+        self.readers.shared.mark(self.id, false);
         cleared
     }
 
@@ -898,6 +927,10 @@ impl SessionTransport for WindowTransport {
 
     fn set_shown(&self, shown: bool) {
         self.readers.show(self.id, shown);
+    }
+
+    fn times(&self) -> Option<&Times> {
+        Some(&self.mirror.times)
     }
 
     fn sync_state(&self) -> io::Result<()> {
@@ -928,6 +961,60 @@ mod tests {
             assert!(Instant::now() < end, "timeout: {what}");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The program prints nothing for a key, and only the search moves the
+    /// screen.
+    #[test]
+    fn a_search_step_is_not_the_picture_of_a_key() {
+        let base = format!("/tmp/rt-wt-{}-step", std::process::id());
+        let (path, file) = (
+            PathBuf::from(format!("{base}.sock")),
+            PathBuf::from(format!("{base}.jsonl")),
+        );
+        let _ = std::fs::remove_file(&file);
+        let server = DaemonServer::start(&path).unwrap();
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let script = "stty -echo; i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo row-$i-; done; \
+            echo ready; cat > /dev/null";
+        let options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let record = Record::with(file.clone(), || false, || false).unwrap();
+        readers.record_to(record.clone());
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        tab.set_shown(true);
+        until("the rows", || {
+            readers.mark(tab.id);
+            tab.is_current() && tab.snapshot().text().contains("ready")
+        });
+        let times = tab.times().unwrap();
+        times.built(times.screens());
+        type Step<'a> = &'a dyn Fn(&str, SearchMatch);
+        let steps: [(&str, Step); 2] = [
+            ("row-20-", &|query, found| {
+                tab.follow_match(query, found, Box::new(|_| {}));
+            }),
+            ("row-60-", &|query, found| {
+                assert!(tab.scroll_to_match(query, found).is_some());
+            }),
+        ];
+        for (row, step) in steps {
+            let found = client.search(tab.id, row).unwrap()[0];
+            times.key();
+            tab.write_user(b"x\r").unwrap();
+            assert!(tab.flush(Instant::now() + Duration::from_secs(20)));
+            thread::sleep(Duration::from_millis(150));
+            step(row, found);
+            until(row, || tab.snapshot().text().contains(row));
+            times.built(times.screens());
+            until("the record", || record.is_written_for_test());
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("key to picture"), "{row}: {text}");
+        }
+        let _ = std::fs::remove_file(&file);
+        server.shutdown();
     }
 
     fn attached(
