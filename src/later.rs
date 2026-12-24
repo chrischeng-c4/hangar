@@ -3,6 +3,7 @@
 //! whose shell is still starting. The rules are in
 //! `docs/window-and-rustermd.md`.
 
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -176,6 +177,19 @@ impl Rusterm {
     }
 }
 
+/// Runs `apply` and then `put_back`, also when `apply` panics. The panic goes
+/// on after that: what still runs then, such as the save of the workspaces,
+/// must not see what was only set for `apply` (#246).
+pub(crate) fn then_put_back<S: ?Sized, T>(
+    state: &mut S,
+    apply: impl FnOnce(&mut S) -> T,
+    put_back: impl FnOnce(&mut S),
+) -> T {
+    let result = catch_unwind(AssertUnwindSafe(|| apply(state)));
+    put_back(state);
+    result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
 /// Runs `apply` with the profile at `target` as the one that is looked at.
 /// The window goes on to show the profile that it shows.
 pub(crate) fn in_profile<T>(
@@ -191,19 +205,21 @@ pub(crate) fn in_profile<T>(
     weave_reactive::batch(|| {
         sessions.background_request.set(true);
         shared.1.update(|h| h.profile_index = target);
-        let result = apply();
-        shared.1.update(|h| h.profile_index = current);
-        sessions.background_request.set(false);
-        sessions.show(shared.0.with(Rusterm::shown_live));
-        result
+        then_put_back(
+            &mut (),
+            |()| apply(),
+            |()| {
+                shared.1.update(|h| h.profile_index = current);
+                sessions.background_request.set(false);
+                sessions.show(shared.0.with(Rusterm::shown_live));
+            },
+        )
     })
 }
 
 /// The profile that is looked at for a moment, and a panic in that moment (#246).
 #[cfg(test)]
 mod tests {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
     use weave_reactive::signal;
 
     use super::*;
