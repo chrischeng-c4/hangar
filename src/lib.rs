@@ -4742,6 +4742,7 @@ pub(crate) fn restore_closed_tab(
     } = closed;
     let ws_name = state.with(|h| h.workspaces[ws_idx].name.clone());
     let mut checking = false;
+    let mut taken = false;
     let mut pending = Vec::new();
     let mut restored_session = if revived_live {
         if let Some(sessions) = ui {
@@ -4761,6 +4762,7 @@ pub(crate) fn restore_closed_tab(
         ] {
             let open = id.as_deref().is_some_and(|id| state.with(|h| h.holds(id)));
             if open {
+                taken = true;
                 let id = id.take().unwrap_or_default();
                 eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
             }
@@ -4858,6 +4860,8 @@ pub(crate) fn restore_closed_tab(
         rusterm.end_reopening(&restored_session.tab_id);
         if let Some(tab_id) = &awaited {
             rusterm.await_claude(tab_id);
+        } else if let Some(live) = session_id.filter(|_| taken) {
+            rusterm.refuse_texts(&restored_session.tab_id, live, held_text::TAKEN, 0);
         }
         rusterm.apply_workspace_sort();
         final_ws_idx = rusterm.workspace_of(key).unwrap_or(ws_idx);

@@ -251,11 +251,22 @@ pub(crate) fn steps(text: &str, paste: bool, enter: bool, now: &Now) -> Steps {
 /// Tries until the message is sent, or until it is clear that it will not be.
 /// It waits, so the thread that draws does not call it.
 pub(crate) fn deliver(to: &dyn SessionTransport, message: &Message) -> Answer {
-    let start = Instant::now();
+    deliver_until(to, message, Instant::now(), &mut || {})
+}
+
+/// The same, until `end` when that is later. `before` runs before each try.
+pub(crate) fn deliver_until(
+    to: &dyn SessionTransport,
+    message: &Message,
+    end: Instant,
+    before: &mut dyn FnMut(),
+) -> Answer {
+    let end = end.max(Instant::now() + WAITS);
     loop {
+        before();
         let answer = to.deliver(message.clone());
         match answer {
-            Answer::Not { why, .. } if why.passes() && start.elapsed() < WAITS => {
+            Answer::Not { why, .. } if why.passes() && Instant::now() < end => {
                 std::thread::sleep(NEXT_TRY);
             }
             Answer::Sent(_) => {
@@ -296,6 +307,10 @@ pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Resul
             });
         } else {
             since = None;
+            // The box is below what the user looks at.
+            if now.screen.scroll_offset > 0 && !asks(&now) {
+                tab.to_bottom();
+            }
         }
         tab.pause(NEXT_TRY).map_err(|_| Why::Ended)?;
     }
@@ -706,7 +721,11 @@ impl Tab for Direct<'_> {
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
 /// that the window has can be an old one when the tab is not shown.
-pub(crate) struct Watched<'a>(pub(crate) &'a dyn SessionTransport);
+pub(crate) struct Watched<'a> {
+    pub(crate) to: &'a dyn SessionTransport,
+    /// Gone when the tab is closed. Its shell can run on.
+    pub(crate) call: &'a Call,
+}
 
 impl Watched<'_> {
     /// `None` when the turn did not come, or without an answer.
@@ -721,18 +740,22 @@ impl Watched<'_> {
             });
             Steps::new()
         });
-        self.0.write_checked(0, make, Box::new(|_| {}))?;
+        self.to.write_checked(0, make, Box::new(|_| {}))?;
         Ok(seen.recv().ok())
     }
 }
 
 impl Tab for Watched<'_> {
     fn look(&mut self) -> io::Result<Now> {
-        if let Some(now) = self.ask()? {
-            return Ok(now);
+        // Once more without an answer: a shell that is gone says so then.
+        let now = match self.ask()? {
+            None => self.ask()?,
+            now => now,
+        };
+        if self.call.is_gone() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        // A tab that was closed meanwhile says so now.
-        self.ask()?.ok_or(io::ErrorKind::TimedOut.into())
+        now.ok_or(io::ErrorKind::TimedOut.into())
     }
 
     fn write(&mut self, _: &[u8]) -> io::Result<()> {
@@ -753,10 +776,12 @@ impl Tab for Watched<'_> {
     }
 
     fn at_prompt(&mut self) -> bool {
-        self.0.prompt() == Prompt::Ready
+        self.to.prompt() == Prompt::Ready
     }
 
-    fn to_bottom(&mut self) {}
+    fn to_bottom(&mut self) {
+        self.to.scroll_to_bottom();
+    }
 }
 
 #[cfg(test)]
