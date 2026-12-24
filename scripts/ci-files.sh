@@ -1,0 +1,75 @@
+#!/bin/bash
+# Do only documents change in this pull request? See docs/ci.md.
+# Usage: ci-files.sh                  in the checkout, with the whole history
+#        ci-files.sh --read-by-code   print the documents that count as code
+# It takes EVENT, BASE_REF, BASE_SHA and HEAD_SHA from the environment and
+# prints documents=yes or documents=no. With any doubt the answer is "no", with
+# the reason on stderr, and everything runs. It does not fail then: the tests
+# that run are the check.
+set -uo pipefail
+export LC_ALL=C
+
+# Files in docs/ and design/ that the code or a test reads.
+# tests/ci_runs.rs fails when one is missing here.
+read_by_code=(
+    docs/agent-context.md
+    docs/agent-guide.md
+    docs/agent-pipeline.md
+    docs/rename.md
+)
+
+if [[ "${1:-}" == "--read-by-code" ]]; then
+    printf '%s\n' "${read_by_code[@]}"
+    exit 0
+fi
+
+everything() {
+    printf 'everything runs: %s\n' "$1" >&2
+    echo "documents=no"
+    exit 0
+}
+
+# Folders and files that begin with a letter, a digit or `_`, so no hidden file:
+# docs/.gitattributes changes how git writes the files beside it.
+name='[A-Za-z0-9_][A-Za-z0-9._ -]*'
+document="^(docs|design)/($name/)*$name\$"
+
+is_document() {
+    local known
+    [[ "$1" =~ $document ]] || return 1
+    # On macOS a name that differs only in case is the same file.
+    shopt -s nocasematch
+    for known in "${read_by_code[@]}"; do
+        if [[ "$1" == "$known" || "$1" == "$known"/* ]]; then
+            shopt -u nocasematch
+            return 1
+        fi
+    done
+    shopt -u nocasematch
+}
+
+[[ "${EVENT:-}" == "pull_request" ]] || everything "this is no pull request"
+# A check belongs to a commit. A pull request into another branch can change its
+# base to main later, and would bring a green gate along.
+[[ "${BASE_REF:-}" == "main" ]] || everything "the base is not main"
+sha='^[0-9a-f]{40}$'
+[[ "${BASE_SHA:-}" =~ $sha && "${HEAD_SHA:-}" =~ $sha ]] || everything "the commits are not known"
+
+bases="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" || everything "there is no merge base"
+[[ "$bases" =~ $sha ]] || everything "there is not exactly one merge base"
+
+list="$(mktemp)" || everything "there is no temporary file"
+trap 'rm -f "$list"' EXIT
+# Without renames, a file that moves is a deleted file and a new one.
+git diff-tree -r -z --no-renames --name-only --ignore-submodules=none "$bases" "$HEAD_SHA" >"$list" ||
+    everything "git does not say which files change"
+
+count=0
+while IFS= read -r -d '' file; do
+    is_document "$file" || everything "$(printf '%q is not only a document' "$file")"
+    count=$((count + 1))
+done <"$list"
+[[ "$count" -gt 0 ]] || everything "no file changes"
+
+echo "only documents change: $count" >&2
+echo "documents=yes"
