@@ -2,6 +2,7 @@
 //! rules are in `docs/terminal-input-and-rendering.md`.
 
 use surface::CellMetrics;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The box: its place from the top left of the grid, and the lines of its text.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,15 +13,70 @@ pub(crate) struct Place {
     pub lines: Vec<String>,
 }
 
+/// The widest it is while its text fits that way.
+const WIDTH: f32 = 520.;
+/// The size of its text, and the height of a line of it.
+pub(crate) const FONT_SIZE: f32 = 12.;
+pub(crate) const LINE_HEIGHT: f32 = 16.;
+/// Beside the text, and above and below it.
+pub(crate) const PADDING: (f32, f32) = (10., 6.);
+/// Between the box and the row of the link.
+const GAP: f32 = 10.;
+
 /// The box for `text` below the rows `first..=last`, or above them. `None` when
 /// it does not fit with all of its text.
 pub(crate) fn place(
-    _text: &str,
-    _cell: CellMetrics,
-    (_columns, _rows): (u16, u16),
-    (_first, _last): (u16, u16),
+    text: &str,
+    cell: CellMetrics,
+    (columns, rows): (u16, u16),
+    (first, last): (u16, u16),
 ) -> Option<Place> {
-    None
+    let terminal = (
+        f32::from(columns) * cell.width,
+        f32::from(rows) * cell.height,
+    );
+    // The same font as the terminal. A character is never wider than this when
+    // the terminal has a larger size, so no line is too long.
+    let character = cell.width.max(FONT_SIZE * 0.6);
+    let fits = |width: f32| {
+        let room = (width - 2. * PADDING.0) / character;
+        // A cast saturates. A wide character needs two.
+        let lines = wrap(text, (room as usize).max(2));
+        let longest = lines.iter().map(|line| line.width()).max()?;
+        let width = longest as f32 * character + 2. * PADDING.0;
+        let height = lines.len() as f32 * LINE_HEIGHT + 2. * PADDING.1;
+        let below = (f32::from(last) + 1.) * cell.height + GAP;
+        let above = f32::from(first) * cell.height - GAP - height;
+        let top = if below + height <= terminal.1 {
+            below
+        } else {
+            above
+        };
+        (top >= 0. && width <= terminal.0).then_some(Place {
+            top,
+            width,
+            height,
+            lines,
+        })
+    };
+    fits(WIDTH.min(terminal.0)).or_else(|| fits(terminal.0))
+}
+
+/// `text` in lines of at most `columns`, broken at any character. The lines
+/// together are `text`.
+fn wrap(text: &str, columns: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let width = c.width().unwrap_or(0);
+        if used + width > columns {
+            lines.push(String::new());
+            used = 0;
+        }
+        used += width;
+        lines.last_mut().expect("a line").push(c);
+    }
+    lines
 }
 
 #[cfg(test)]

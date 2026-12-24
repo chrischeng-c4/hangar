@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use support::held::{
     cursor, event, find, keys, lines, opened, over, place, window, A_WHILE, COMMAND, NONE, NOTHING,
 };
-use support::{sh, Scratch, Window, PATIENCE};
+use support::{Scratch, Window, PATIENCE};
 use surface::Rect;
 use surface_app::{CursorStyle, Event, PointerPhase};
 
-const BOX: &str = "terminal-link-destination";
+const BOX: &str = "link-destination-0";
 
 /// A link as a program writes it. `printf %b` reads the escapes.
 fn osc(uri: &str, text: &str) -> String {

@@ -34,7 +34,7 @@ use crate::terminal::{
     SpawnOptions, Terminal, INPUT_LIMIT,
 };
 use crate::transport::{InProcessTransport, MakeSteps, Now, SentDone, SessionTransport, Steps};
-use crate::{folder, git_head, input, links, look, wake};
+use crate::{folder, git_head, input, link_box, links, look, wake};
 
 /// The least time between two wakes for a changed status of a program.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
@@ -202,6 +202,23 @@ struct Held {
     seen: Option<Arc<Snapshot>>,
 }
 
+/// The link under the pointer while ⌘ is held.
+#[derive(Clone, Default, PartialEq)]
+struct Found {
+    /// The cells that are underlined. Empty when a click there opens no address
+    /// and no file.
+    cells: Vec<links::LinkCells>,
+    /// Where a link goes whose text says something else.
+    told: Option<Told>,
+}
+
+/// A destination, and the box that shows it.
+#[derive(Clone, PartialEq)]
+struct Told {
+    to: links::Destination,
+    place: link_box::Place,
+}
+
 /// What finds the link under the pointer, beside the drawn screen.
 struct LinkLook {
     transport: Arc<dyn SessionTransport>,
@@ -247,9 +264,7 @@ struct Shown {
     past_edge: Option<PointerInput>,
     /// Set while ⌘ is held and the pointer is over the terminal.
     held: Option<Held>,
-    /// The cells that are underlined for it. Empty when a click there opens
-    /// no address and no file.
-    link: Vec<links::LinkCells>,
+    link: Found,
     look: LinkLook,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
@@ -287,7 +302,7 @@ impl Shown {
             bang_blocks,
             past_edge: None,
             held: None,
-            link: Vec::new(),
+            link: Found::default(),
             look,
             redraws: 0,
         }
@@ -325,15 +340,15 @@ impl Shown {
     }
 
     /// Reads the link under the pointer from the shown screen. True when other
-    /// cells are to be underlined.
+    /// cells are to be underlined, or another destination is to be shown.
     fn find_link(&mut self) -> bool {
-        let link = self.link_cells().unwrap_or_default();
+        let link = self.link_held().unwrap_or_default();
         let changed = link != self.link;
         self.link = link;
         changed
     }
 
-    fn link_cells(&mut self) -> Option<Vec<links::LinkCells>> {
+    fn link_held(&mut self) -> Option<Found> {
         let held = self.held.as_mut()?;
         let new = !held
             .seen
@@ -357,19 +372,36 @@ impl Shown {
                 links::link_at(&self.snapshot, &folder, row, column)
             })
             .flatten();
-        let mut files = match link {
-            Some(links::Link::Files(files)) => files,
-            other => {
-                self.look.files.forget();
-                return match other {
-                    Some(links::Link::Url { cells, .. }) => Some(cells),
-                    _ => None,
-                };
+        let only = |cells| Found { cells, told: None };
+        match link {
+            Some(links::Link::Files(mut files)) => {
+                let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+                let found = self.look.files.first(&paths, new)?;
+                Some(only(files.swap_remove(found).cells))
             }
-        };
-        let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
-        let found = self.look.files.first(&paths, new)?;
-        Some(files.swap_remove(found).cells)
+            Some(links::Link::Told { to, cells }) => {
+                if let links::LinkTarget::File { path, .. } = to.target() {
+                    self.look.files.first(&[path], new)?;
+                } else {
+                    self.look.files.forget();
+                }
+                let size = self.snapshot.size;
+                let rows = (cells.first()?.row, cells.last()?.row);
+                // Without room for all of it the link is refused.
+                let place =
+                    link_box::place(to.shown(), self.cell, (size.columns, size.rows), rows)?;
+                let told = Some(Told { to, place });
+                Some(Found { cells, told })
+            }
+            Some(links::Link::Url { cells, .. }) => {
+                self.look.files.forget();
+                Some(only(cells))
+            }
+            None => {
+                self.look.files.forget();
+                None
+            }
+        }
     }
 
     fn redraw(&mut self) {
@@ -383,7 +415,7 @@ impl Shown {
             &self.snapshot,
             self.selection,
             search,
-            &self.link,
+            &self.link.cells,
             self.font_size,
         );
         let blocks = links::visible_bang_blocks(&self.snapshot);
@@ -475,6 +507,8 @@ pub(crate) struct Live {
     clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
     open_failure: Arc<Mutex<OpenFailure>>,
+    /// The destination that the last view of this terminal shows.
+    told: RefCell<Option<links::Destination>>,
     search_slot: Arc<Mutex<SearchSlot>>,
     waker: RefCell<Option<Waker>>,
     /// The copies of all tabs of the window.
@@ -681,6 +715,7 @@ impl Live {
             clipboard,
             queue: RefCell::new(None),
             open_failure: Arc::default(),
+            told: RefCell::default(),
             search_slot: Arc::default(),
             waker: RefCell::new(None),
             copies: RefCell::default(),
@@ -1724,6 +1759,12 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
+            if let Some(links::Link::Told { to, .. }) =
+                links::link_at(&screen, &self.folder(), row, col)
+            {
+                self.press_told(&to, input.position);
+                return;
+            }
             let found =
                 links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
             // A command is looked for again right before it runs. What else is
@@ -1856,6 +1897,68 @@ impl Live {
             }
         }
         self.focus();
+    }
+
+    /// ⌘+Click on a link whose text is not its address. It opens the string that
+    /// the window shows. Without that the press only lets it be shown.
+    fn press_told(&self, to: &links::Destination, origin: (f32, f32)) {
+        let seen = self.told.borrow().as_ref() == Some(to);
+        let mut shown = self.shown.borrow_mut();
+        let told = shown.link.told.as_ref().is_some_and(|told| told.to == *to);
+        if self.transport.is_current() {
+            let target = to.target();
+            let there = match &target {
+                links::LinkTarget::File { path, .. } => path.exists(),
+                _ => true,
+            };
+            shown.gesture = Some(PointerGesture::CmdClick { origin });
+            shown.pressed_link = (seen && told && there).then_some(target);
+            shown.last_hover_cell = None;
+        }
+        drop(shown);
+        self.focus();
+    }
+
+    /// The box with the destination of the link under the pointer. It has no
+    /// node that takes the pointer, and is over everything else, so nothing
+    /// hides a part of it.
+    fn told_view(&self, told: &Told) -> V {
+        let session = self.session_id;
+        let place = &told.place;
+        let (beside, above) = link_box::PADDING;
+        let lines = place.lines.iter().enumerate().map(|(index, line)| {
+            View::new(
+                Node::new(Role::Text, line)
+                    .id(format!("link-destination-{session}-{index}"))
+                    .text(line)
+                    .styled(
+                        crate::view::type_style(
+                            link_box::FONT_SIZE,
+                            look::ON_SURFACE,
+                            look::FONT_FAMILY,
+                        )
+                        .height(Length::Px(link_box::LINE_HEIGHT)),
+                    ),
+            )
+        });
+        let style = Style::column()
+            .absolute(Insets {
+                left: Length::Px(0.),
+                top: Length::Px(place.top),
+                right: Length::Auto,
+                bottom: Length::Auto,
+            })
+            .width(Length::Px(place.width))
+            .height(Length::Px(place.height))
+            .padding_edges(Edges::new(beside, above, beside, above))
+            .radius(8.)
+            .background(look::SURFACE_HIGH);
+        View::new(
+            Node::new(Role::Tooltip, told.to.shown())
+                .id(format!("link-destination-{session}"))
+                .styled(style),
+        )
+        .children(lines.collect::<Vec<_>>())
     }
 
     fn pointer_move(&self, input: PointerInput) {
@@ -2317,7 +2420,7 @@ impl Live {
             .styled(Style::default().absolute(fill));
         children.push(
             View::new(screen)
-                .cursor(if shown.link.is_empty() {
+                .cursor(if shown.link.cells.is_empty() {
                     CursorStyle::Text
                 } else {
                     CursorStyle::Pointer
@@ -2418,6 +2521,9 @@ impl Live {
             // A cast saturates, so a narrow terminal still shows a few.
             children.push(self.open_failed_view(what, is_file, (room as usize).max(24)));
         }
+        let told = shown.link.told.as_ref();
+        children.extend(told.map(|told| self.told_view(told)));
+        self.told.replace(told.map(|told| told.to.clone()));
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
         )

@@ -15,12 +15,8 @@ use support::held::{
 };
 use support::slow_app::{self, command, App};
 use support::{sh, Scratch, Window, PATIENCE};
-use surface::{CellFlags, CellGrid, Rect};
-use surface_app::{
-    CursorStyle, Event, Key, Modifiers, PointerButton, PointerInput, PointerPhase, Runtime,
-    ScrollInput,
-};
-use weave_desktop::WeaveApp;
+use surface::CellFlags;
+use surface_app::{CursorStyle, Event, Key, Modifiers, PointerPhase, ScrollInput};
 
 #[test]
 fn the_whole_address_is_underlined_on_every_row_while_command_is_held() {
@@ -226,9 +222,9 @@ fn a_link_of_the_program_is_underlined_only_when_a_click_opens_it() {
     let mut window = window(&format!(
         "printf '{}\\n{}\\n{}\\n'; echo READY; read x",
         osc(same, same),
-        osc("https://example.com/osc-other", "the pull request"),
+        osc("ftp://example.com/osc-other", "the pull request"),
         osc(
-            "https://evil.example/osc-bad",
+            "https://example.com@evil.example/osc-bad",
             "https://example.com/osc-good"
         ),
     ));

@@ -1,7 +1,7 @@
 //! URL and file path link detection on terminal lines, and non-blocking open.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
@@ -54,6 +54,8 @@ pub(crate) fn detect_shown_at(
                 return Some(target);
             }
         }
+        // [`Live`](crate::live::Live) knows whether its destination was shown.
+        Some(Link::Told { .. }) => return None,
         // Not opened, and nothing else is looked for in its text.
         None if program_link(shown, row, pos.column).is_some() => return None,
         None => {}
@@ -94,6 +96,12 @@ pub(crate) enum Link {
     },
     /// The first one that exists is meant.
     Files(Vec<FileLink>),
+    /// A link of the program's own whose text says something else. It opens only
+    /// after the window has shown where it goes.
+    Told {
+        to: Destination,
+        cells: Vec<LinkCells>,
+    },
 }
 
 impl FileLink {
@@ -354,10 +362,6 @@ impl Destination {
         &self.shown
     }
 
-    pub fn is_file(&self) -> bool {
-        self.is_file
-    }
-
     pub fn target(&self) -> LinkTarget {
         if self.is_file {
             LinkTarget::File {
@@ -373,23 +377,96 @@ impl Destination {
 
 /// The one string that is shown and opened for `uri`, or `None` when it is
 /// refused. Whether a file exists is not known here.
-pub(crate) fn destination(_uri: &str) -> Option<Destination> {
-    None
-}
-
-/// The OSC 8 link whose run is `index`, when the window may open it: the text
-/// of the link is the address itself. The destination is not shown yet, so a
-/// link with any other text is not opened.
-fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
-    let runs = &snapshot.links;
-    let uri = runs[index].uri.as_str();
-    if !(uri.starts_with("https://") || uri.starts_with("http://"))
-        || uri.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || is_invisible(c) || is_wide_punctuation(c)
-        })
+pub(crate) fn destination(uri: &str) -> Option<Destination> {
+    // A browser reads a backslash as a slash, so the host can be another one.
+    let unsafe_ascii = |c: char| c.is_ascii_control() || matches!(c, ' ' | '\\');
+    if uri.chars().any(unsafe_ascii) {
+        return None;
+    }
+    if let Some(rest) = uri.strip_prefix("file://") {
+        let shown = file_path(rest)?;
+        return Some(Destination {
+            shown,
+            is_file: true,
+        });
+    }
+    let host_start = uri.find("://")? + "://".len();
+    if !matches!(&uri[..host_start], "https://" | "http://") {
+        return None;
+    }
+    let host_end = uri[host_start..]
+        .find(['/', '?', '#'])
+        .map_or(uri.len(), |at| host_start + at);
+    let host = &uri[host_start..host_end];
+    // No `@`, so no user name, and no `%`: a browser decodes it in a host.
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b);
+    if !host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
+        || !host.bytes().all(plain)
     {
         return None;
     }
+    let mut shown = uri[..host_end].to_owned();
+    for c in uri[host_end..].chars() {
+        if c.is_ascii_graphic() && !"\"<>^`{|}".contains(c) {
+            shown.push(c);
+        } else {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                shown.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    Some(Destination {
+        shown,
+        is_file: false,
+    })
+}
+
+/// The decoded path of a `file://` address, from what follows the scheme.
+fn file_path(rest: &str) -> Option<String> {
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut left = path.bytes();
+    while let Some(byte) = left.next() {
+        bytes.push(if byte == b'%' {
+            let mut digit = || char::from(left.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            byte
+        });
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    if has_unseen_character(&path) || path.ends_with(' ') || can_ask_a_server(Path::new(&path)) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Whether only looking at `path` can mount a folder of a server that the path
+/// names. A path with `..` can lead there too.
+fn can_ask_a_server(path: &Path) -> bool {
+    let path = path.strip_prefix("/System/Volumes/Data").unwrap_or(path);
+    let mut names = path
+        .components()
+        .filter(|part| !matches!(part, Component::RootDir));
+    let first = names.clone().next().map(Component::as_os_str);
+    first.is_some_and(|name| {
+        name.eq_ignore_ascii_case("net") || name.eq_ignore_ascii_case("network")
+    }) || names.any(|part| part == Component::ParentDir)
+}
+
+/// The OSC 8 link whose run is `index`, when the window may open it. When the
+/// text of the link is the address itself, a click opens it at once. One with
+/// any other text opens only after its destination was shown.
+fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
+    let runs = &snapshot.links;
+    let uri = runs[index].uri.as_str();
+    let opens_unseen = (uri.starts_with("https://") || uri.starts_with("http://"))
+        && !uri.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || is_invisible(c) || is_wide_punctuation(c)
+        });
     let goes_on = |first: &LinkRun, next: &LinkRun| {
         (first.uri == next.uri)
             .then(|| broken_between(snapshot, first, next))
@@ -425,9 +502,6 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
             .map_or(0, |i| i + 1);
         line.glyphs[word].row.is_none() || (word == 0 && line.cut_start)
     });
-    if starts_outside {
-        return None;
-    }
     let broken = lines.iter().any(|line| {
         line.broken
             && line
@@ -454,10 +528,11 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
     let parts: Vec<String> = runs[from..=to].iter().map(text).collect::<Option<_>>()?;
     let one = parts.concat() == uri;
     let whole = one || (!wrapped && parts.iter().all(|part| part == uri));
-    if !whole || !stands_alone(snapshot, &runs[from], &runs[to], uri) {
-        return None;
-    }
-    let own = if one {
+    let is_the_address = opens_unseen
+        && !starts_outside
+        && whole
+        && stands_alone(snapshot, &runs[from], &runs[to], uri);
+    let own = if one || !is_the_address {
         &runs[from..=to]
     } else {
         &runs[index..=index]
@@ -467,10 +542,13 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
         start: run.start,
         end: run.end,
     });
-    Some(Link::Url {
-        url: uri.to_owned(),
-        cells: cells.collect(),
-    })
+    let cells = cells.collect();
+    if is_the_address {
+        let url = uri.to_owned();
+        return Some(Link::Url { url, cells });
+    }
+    let to = destination(uri)?;
+    Some(Link::Told { to, cells })
 }
 
 /// Whether `next` goes on from `first` over a broken line: the terminal
@@ -2397,6 +2475,8 @@ mod tests {
     fn held(shown: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<Vec<LinkCells>> {
         match link_at(shown, cwd, row, column)? {
             Link::Url { cells, .. } => Some(cells),
+            // It opens only from the window, which shows its destination.
+            Link::Told { .. } => None,
             Link::Files(files) => {
                 let found = files.into_iter().find(|file| file.path.exists())?;
                 Some(found.cells)
@@ -2548,7 +2628,6 @@ mod tests {
             assert_eq!(to.shown(), wanted);
             assert!(to.shown().bytes().all(|b| b.is_ascii_graphic()), "{uri:?}");
             assert_eq!(to.target(), LinkTarget::Url(to.shown().to_owned()));
-            assert!(!to.is_file());
         }
         for (uri, wanted) in [
             ("file:///etc/hosts", "/etc/hosts"),
@@ -2564,7 +2643,6 @@ mod tests {
             let path = PathBuf::from(to.shown());
             let (line, column) = (None, None);
             assert_eq!(to.target(), LinkTarget::File { path, line, column });
-            assert!(to.is_file());
         }
     }
 
