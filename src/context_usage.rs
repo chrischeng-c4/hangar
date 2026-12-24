@@ -705,6 +705,8 @@ impl TotalsReader {
         if bytes.len() > LINE_LIMIT {
             return self.fail();
         }
+        // Not the room of the whole step: many conversations are kept (#321).
+        bytes.shrink_to_fit();
         self.rest = bytes;
         if self.offset < meta.len() {
             return true;
