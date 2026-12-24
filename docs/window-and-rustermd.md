@@ -205,6 +205,7 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | `pipeline` (`CheckIdle`) | removing a profile | worker, then a second look in the window | 4, first step |
 | the kind of a folder, which only reads files | `workspace list` and other `workspace` commands | control worker | 4, first step |
 | the check of a folder and its worktree layout, which only read files | `workspace create`, and `workspace update` with a new folder | control worker | 3 B for `create`, then `update` |
+| the name of a folder after its symlinks, which only reads the path on the disk | `workspace update` that clears a name | control worker | #228 |
 | the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |

@@ -3,6 +3,7 @@
 //! whose shell is still starting. The rules are in
 //! `docs/window-and-rustermd.md`.
 
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -196,6 +197,19 @@ impl Rusterm {
     }
 }
 
+/// Runs `apply` and then `put_back`, also when `apply` panics. The panic goes
+/// on after that: what still runs then, such as the save of the workspaces,
+/// must not see what was only set for `apply` (#246).
+pub(crate) fn then_put_back<S: ?Sized, T>(
+    state: &mut S,
+    apply: impl FnOnce(&mut S) -> T,
+    put_back: impl FnOnce(&mut S),
+) -> T {
+    let result = catch_unwind(AssertUnwindSafe(|| apply(state)));
+    put_back(state);
+    result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
 /// Runs `apply` with the profile at `target` as the one that is looked at.
 /// The window goes on to show the profile that it shows.
 pub(crate) fn in_profile<T>(
@@ -211,10 +225,115 @@ pub(crate) fn in_profile<T>(
     weave_reactive::batch(|| {
         sessions.background_request.set(true);
         shared.1.update(|h| h.profile_index = target);
-        let result = apply();
-        shared.1.update(|h| h.profile_index = current);
-        sessions.background_request.set(false);
-        sessions.show(shared.0.with(Rusterm::shown_live));
-        result
+        then_put_back(
+            &mut (),
+            |()| apply(),
+            |()| {
+                shared.1.update(|h| h.profile_index = current);
+                sessions.background_request.set(false);
+                sessions.show(shared.0.with(Rusterm::shown_live));
+            },
+        )
     })
+}
+
+/// The profile that is looked at for a moment, and a panic in that moment (#246).
+#[cfg(test)]
+mod tests {
+    use weave_reactive::signal;
+
+    use super::*;
+    use crate::{Clipboard, ProfileState, Program, Session, Status, Workspace};
+
+    const OTHERS_TAB: u64 = 7;
+
+    /// Shows the first profile. The second one has the tab.
+    fn two_profiles() -> Rusterm {
+        let mut rusterm = Rusterm::new(vec![Workspace::new("shown", Vec::new())]);
+        let mut tab = Session::new("~", None, Program::Shell, Status::Idle);
+        tab.live = Some(OTHERS_TAB);
+        rusterm.profiles.push(ProfileState {
+            workspaces: vec![Workspace::new("other", vec![tab])],
+            ..Default::default()
+        });
+        rusterm
+    }
+
+    /// The message of the panic in `run`.
+    fn panic_of(run: impl FnOnce()) -> &'static str {
+        let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("a panic");
+        panic.downcast_ref::<&str>().expect("its message")
+    }
+
+    #[test]
+    fn a_change_for_a_tab_of_another_profile_sees_that_profile() {
+        let mut rusterm = two_profiles();
+        let mut seen = None;
+        rusterm.in_owner(OTHERS_TAB, |h| {
+            seen = Some((h.profile_index, h.workspaces[0].name.clone()));
+        });
+        assert_eq!(seen, Some((1, "other".to_owned())));
+        assert_eq!(rusterm.profile_index, 0);
+    }
+
+    #[test]
+    fn a_panic_in_a_change_for_another_profile_puts_the_shown_one_back() {
+        let mut rusterm = two_profiles();
+        let message = panic_of(|| rusterm.in_owner(OTHERS_TAB, |_| panic!("in the change")));
+        assert_eq!(message, "in the change");
+        assert_eq!(rusterm.profile_index, 0);
+    }
+
+    /// Runs `check` with the two profiles and sessions without a shell.
+    fn in_window(check: impl FnOnce(Shared, &Rc<Sessions>) + 'static) {
+        let ran = Rc::new(std::cell::Cell::new(false));
+        let done = Rc::clone(&ran);
+        let _app = weave_desktop::WeaveApp::new(
+            || {},
+            move |cx| {
+                let (woken, _) = cx.channel();
+                let (answered, _) = cx.channel();
+                let (telemetry, _) = cx.channel();
+                let (sys, _) = cx.channel();
+                let sessions = Rc::new(Sessions::new(
+                    || Err("no shell".to_owned()),
+                    Clipboard::memory(),
+                    woken,
+                    answered,
+                    telemetry,
+                    sys,
+                    Arc::new(|_, _| {}),
+                ));
+                check(signal(two_profiles()), &sessions);
+                done.set(true);
+                || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            },
+        );
+        assert!(ran.get(), "the check did not run");
+    }
+
+    #[test]
+    fn a_command_for_another_profile_sees_that_profile() {
+        in_window(|shared, sessions| {
+            let seen = in_profile(shared, sessions, 1, || {
+                (
+                    shared.0.with(|h| h.profile_index),
+                    sessions.background_request.get(),
+                )
+            });
+            assert_eq!(seen, (1, true));
+            assert_eq!(shared.0.with(|h| h.profile_index), 0);
+            assert!(!sessions.background_request.get());
+        });
+    }
+
+    #[test]
+    fn a_panic_in_a_command_for_another_profile_puts_the_shown_one_back() {
+        in_window(|shared, sessions| {
+            let message = panic_of(|| in_profile(shared, sessions, 1, || panic!("in the command")));
+            assert_eq!(message, "in the command");
+            assert_eq!(shared.0.with(|h| h.profile_index), 0);
+            assert!(!sessions.background_request.get());
+        });
+    }
 }

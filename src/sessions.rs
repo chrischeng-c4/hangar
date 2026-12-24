@@ -26,7 +26,7 @@ use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
 use crate::live::{Live, SessionId};
-use crate::new_workspace::{self, Answer, ListQuery, Newest};
+use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
@@ -391,7 +391,7 @@ impl Sessions {
                     new_workspace::matching(&query.text, home.as_deref())
                 };
                 answered.send(Answer::Listed {
-                    layout: new_workspace::layout_for(&query.text, home.as_deref()),
+                    start: new_workspace::start_for(&query.text, home.as_deref()),
                     text: query.text,
                     rows,
                 });
@@ -402,8 +402,8 @@ impl Sessions {
             Newest::new(move |text: String| {
                 before_read(Reading::Create, &text);
                 let folder = new_workspace::usable(&text, home.as_deref()).map(|folder| {
-                    let layout = discover::default_layout(&folder);
-                    (folder, layout)
+                    let start = Start::of(&folder);
+                    (folder, start)
                 });
                 answered.send(Answer::Checked { text, folder });
             })

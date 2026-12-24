@@ -1166,6 +1166,7 @@ pub struct Rusterm {
     /// The tabs that start, and those that wait for it.
     pub(crate) starts: start_on_show::Starts,
     pub(crate) awaited: held_text::Awaited,
+    pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
     /// The conversations that a tab resumes just now.
@@ -1300,6 +1301,7 @@ impl Rusterm {
             pending_resume: Vec::new(),
             starts: Default::default(),
             awaited: Default::default(),
+            refusals: Default::default(),
             notices: Default::default(),
             typed: Default::default(),
             notice_tx: None,
@@ -2360,8 +2362,7 @@ impl Rusterm {
     fn in_owner(&mut self, id: SessionId, apply: impl FnOnce(&mut Self)) {
         if let Some(owner) = self.owner(id) {
             let prev = std::mem::replace(&mut self.profile_index, owner);
-            apply(self);
-            self.profile_index = prev;
+            later::then_put_back(self, apply, |h| h.profile_index = prev);
         }
     }
     fn tab_id_of(&self, id: SessionId) -> Option<String> {
@@ -4227,7 +4228,7 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
                 Ok(folder) => {
                     set_state.update(|rusterm| {
                         if let Some(form) = rusterm.form.take() {
-                            let final_name = form.name_for(&folder);
+                            let final_name = form.name_or(&discover::real_name(&folder));
                             rusterm.update_workspace(index, Some(folder), Some(&final_name));
                         }
                     });
@@ -4257,11 +4258,11 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
         })
     };
     match answer {
-        Answer::Listed { text, rows, layout } => {
+        Answer::Listed { text, rows, start } => {
             if fits(&text) {
                 set_state.update(|rusterm| {
                     if let Some(form) = &mut rusterm.form {
-                        form.list_arrived(rows, layout);
+                        form.list_arrived(rows, start);
                     }
                 });
             }
@@ -4278,11 +4279,15 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                 return;
             };
             match folder {
-                Ok((folder, layout)) => match editing {
-                    None => create_workspace((state, set_state), sessions, &folder, layout),
-                    Some(index) => {
-                        save_workspace_settings((state, set_state), sessions, index, &folder)
-                    }
+                Ok((folder, start)) => match editing {
+                    None => create_workspace((state, set_state), sessions, &folder, &start),
+                    Some(index) => save_workspace_settings(
+                        (state, set_state),
+                        sessions,
+                        index,
+                        &folder,
+                        &start.name,
+                    ),
                 },
                 Err(reason) => set_state.update(|rusterm| {
                     if let Some(form) = &mut rusterm.form {
@@ -4320,15 +4325,15 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
 }
 
 /// Closes the dialog and shows a new workspace with one shell in `folder`.
-/// `layout` is what it gets when the user chose none.
+/// `start` is what it gets where the user chose nothing.
 fn create_workspace(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
     folder: &Path,
-    layout: discover::WorktreeLayout,
+    start: &new_workspace::Start,
 ) {
     let Some(ws_name) =
-        state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_for(folder)))
+        state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_or(&start.name)))
     else {
         return;
     };
@@ -4344,9 +4349,9 @@ fn create_workspace(
         let Some(form) = rusterm.form.take() else {
             return;
         };
-        let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
+        let mut workspace = Workspace::new(&ws_name, vec![session]);
         workspace.folder = Some(folder.to_path_buf());
-        workspace.worktree_layout = form.layout.unwrap_or(layout);
+        workspace.worktree_layout = form.layout.unwrap_or(start.layout);
         rusterm.add_workspace(workspace);
         // So that the side bar shows it.
         rusterm.filter.clear();
@@ -4360,13 +4365,14 @@ fn save_workspace_settings(
     sessions: &Rc<Sessions>,
     index: usize,
     folder: &Path,
+    default_name: &str,
 ) {
     let mut shown = None;
     set_state.update(|rusterm| {
         let Some(form) = rusterm.form.take() else {
             return;
         };
-        let final_name = form.name_for(folder);
+        let final_name = form.name_or(default_name);
         if let Some(ws) = rusterm.workspaces.get_mut(index) {
             ws.worktree_layout = form.layout();
         }
@@ -4740,6 +4746,7 @@ pub(crate) fn restore_closed_tab(
     } = closed;
     let ws_name = state.with(|h| h.workspaces[ws_idx].name.clone());
     let mut checking = false;
+    let mut taken = false;
     let mut pending = Vec::new();
     let mut restored_session = if revived_live {
         if let Some(sessions) = ui {
@@ -4759,6 +4766,7 @@ pub(crate) fn restore_closed_tab(
         ] {
             let open = id.as_deref().is_some_and(|id| state.with(|h| h.holds(id)));
             if open {
+                taken = true;
                 let id = id.take().unwrap_or_default();
                 eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
             }
@@ -4856,6 +4864,8 @@ pub(crate) fn restore_closed_tab(
         rusterm.end_reopening(&restored_session.tab_id);
         if let Some(tab_id) = &awaited {
             rusterm.await_claude(tab_id);
+        } else if let Some(live) = session_id.filter(|_| taken) {
+            rusterm.refuse_texts(&restored_session.tab_id, live, held_text::TAKEN, 0);
         }
         rusterm.apply_workspace_sort();
         final_ws_idx = rusterm.workspace_of(key).unwrap_or(ws_idx);
@@ -6073,10 +6083,9 @@ fn dispatch_control(
         "msg.send" => rpc_msg_send(shared, sessions, params, call),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
-        "workspace.list" | "workspace.update" | "workspace.select" | "workspace.pin"
-        | "workspace.move" | "workspace.sort" => {
-            answer_control(shared, sessions, method, params).map(with_kinds)
-        }
+        "workspace.update" => shell_commands::workspace_update(shared, sessions, params, call),
+        "workspace.list" | "workspace.select" | "workspace.pin" | "workspace.move"
+        | "workspace.sort" => answer_control(shared, sessions, method, params).map(with_kinds),
         "tab.open" => shell_commands::tab_open(shared, sessions, params, call),
         "workspace.create" => shell_commands::workspace_create(shared, sessions, params, call),
         "tab.reopen" => shell_commands::tab_reopen(shared, sessions, call),
@@ -6124,7 +6133,6 @@ fn answer_control(
         }
         "config.auto_nudge" => rpc_config_auto_nudge(shared, sessions, params),
         "workspace.list" => rpc_workspace_list(shared.0),
-        "workspace.update" => rpc_workspace_update(shared, sessions, params),
         "workspace.select" => rpc_workspace_select(shared, sessions, params),
         "workspace.pin" => rpc_workspace_pin(shared, sessions, params),
         "workspace.move" => rpc_workspace_move(shared, sessions, params),

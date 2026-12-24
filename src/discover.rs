@@ -222,13 +222,34 @@ pub fn default_name(folder: Option<&Path>) -> String {
     }
 }
 
+/// [`default_name`] of the folder that `folder` leads to: its symlinks are
+/// followed on the disk.
+pub(crate) fn real_name(folder: &Path) -> String {
+    note_look();
+    let real = fs::canonicalize(folder);
+    default_name(Some(real.as_deref().unwrap_or(folder)))
+}
+
 /// The layout that a new workspace on `folder` starts with: that of its main
-/// checkout, which it looks for on the disk.
+/// checkout, which it looks for on the disk. A bare repository has none, and
+/// the worktree `main` beside this one takes its place.
 pub fn default_layout(folder: &Path) -> WorktreeLayout {
     match main_checkout(folder) {
-        Ok(main) => layout_of_main(&main),
-        Err(_) => layout_of_main(folder),
+        Ok(main) => layout_of_main(&main_of_bare(&main).unwrap_or(main)),
+        Err(_) => layout_of_main(&fs::canonicalize(folder).unwrap_or_else(|_| folder.into())),
     }
+}
+
+/// The worktree `main` beside the worktree `checkout` of a bare repository,
+/// when it is of the same one.
+fn main_of_bare(checkout: &Path) -> Option<PathBuf> {
+    let bare = |dir: &Path| match resolve_repo_dirs(dir)? {
+        (None, common) => Some(common),
+        _ => None,
+    };
+    let common = bare(checkout)?;
+    let beside = checkout.parent()?.join("main");
+    (bare(&beside)? == common).then_some(beside)
 }
 
 /// [`default_layout`] for a folder that is its own main checkout. It reads
@@ -879,6 +900,72 @@ mod tests {
         assert!(add(&repo, "alias", None).is_err());
         assert!(!base.join("main-wt").exists());
         let _ = fs::remove_dir_all(base);
+    }
+
+    /// A bare repository `<root>/<bare>` with a linked worktree for each name.
+    fn bare_with(root: &Path, bare: &str, worktrees: &[&str]) {
+        let seed = root.join("seed");
+        init_repo(&seed, "seed");
+        let bare = root.join(bare);
+        run_git(root, &["clone", "--bare", "seed", bare.to_str().unwrap()]);
+        for name in worktrees {
+            let branch = name.replace('/', "-");
+            let place = root.join(name);
+            run_git(
+                &bare,
+                &["worktree", "add", "-b", &branch, place.to_str().unwrap()],
+            );
+        }
+    }
+
+    #[test]
+    fn a_worktree_beside_main_of_a_bare_repository_starts_alongside() {
+        let root = scratch("bare-main");
+        bare_with(&root, "repo/.bare", &["repo/main", "repo/feat"]);
+        let inside = root.join("repo/feat/docs");
+        fs::create_dir(&inside).unwrap();
+        for folder in ["repo/main", "repo/feat", "repo/feat/docs"] {
+            let folder = root.join(folder);
+            let layout = default_layout(&folder);
+            assert_eq!(layout, WorktreeLayout::Alongside, "{}", folder.display());
+            let (_, place) = worktree_target(&folder, "new", layout).unwrap();
+            assert_eq!(place, root.join("repo/new"));
+        }
+        // A workspace that exists keeps its layout, and its places do not move.
+        let (from, place) =
+            worktree_target(&root.join("repo/feat"), "new", WorktreeLayout::Grouped).unwrap();
+        assert_eq!(from, root.join("repo/feat"));
+        assert_eq!(place, root.join("repo/feat-wt/new"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_to_a_folder_named_main_without_a_repository_starts_alongside() {
+        let root = scratch("link-main");
+        fs::create_dir_all(root.join("notes/main")).unwrap();
+        std::os::unix::fs::symlink(root.join("notes/main"), root.join("link")).unwrap();
+        let layout = default_layout(&root.join("link"));
+        assert_eq!(layout, WorktreeLayout::Alongside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn other_folders_of_a_bare_repository_start_grouped() {
+        let root = scratch("bare-other");
+        bare_with(
+            &root,
+            "repo/.bare",
+            &["repo/trunk", "repo/feat", "away/feat"],
+        );
+        // `main` beside this one is of another repository.
+        init_repo(&root.join("away/main"), "main");
+        // The folder of the worktrees may say where the bare repository is.
+        fs::write(root.join("repo/.git"), "gitdir: ./.bare\n").unwrap();
+        for folder in ["repo/trunk", "repo/feat", "away/feat", "repo"] {
+            let layout = default_layout(&root.join(folder));
+            assert_eq!(layout, WorktreeLayout::Grouped, "{folder}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
