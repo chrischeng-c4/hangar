@@ -881,8 +881,9 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
             "workspace": "proj-a",
             "cwd": proj_dir.to_string_lossy(),
             // Output need not start a line: a shell that was resized while it
-            // started draws its input again and leaves out the line break.
-            "cmd": "KEEP_RPC=still_here_99; printf 'joined '; echo \"START:$$:$KEEP_RPC\"",
+            // started draws its input again and leaves out the line break. It
+            // can then also go over the edge of the grid.
+            "cmd": "KEEP_RPC=still_here_99; printf '%070d' 0; echo \"START:$$:$KEEP_RPC\"",
         }),
     );
     let sid = tab["session_id"].as_u64().unwrap();
@@ -1713,7 +1714,10 @@ fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
     let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
         .as_u64()
         .unwrap();
-    let child = start_tty(&win, dir.path(), caller, "stty -echo; touch ready; read x");
+    // As `touch ready; read x` with a `touch` that ends late: a shell that waits
+    // for a program leaves the signal to it, and goes on when it ends with 0.
+    let script = "stty -echo; /bin/sh -c 'trap \"\" INT; : > ready; sleep 1'; read x";
+    let child = start_tty(&win, dir.path(), caller, script);
     let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
     assert_ne!(tty_id, caller);
     let control = Modifiers {
