@@ -518,17 +518,15 @@ fn open_in((state, set_state): Shared, ui: &Ui, serial: u64, path: PathBuf) {
         return;
     };
     let id = tab_id::new();
-    let asker = match sessions.asker(&id, &name, &binding) {
-        Ok(Some(asker)) => asker,
-        Ok(None) => return,
-        Err(error) => return say((state, set_state), error),
+    let Some(asker) = sessions.asker(&id, &name, &binding) else {
+        return;
     };
     let folder = path.clone();
     let counted = sessions.shell_on_the_way();
     let started = off_window(
         (state, set_state),
         sessions,
-        move || asker.ask(Some(&folder), None),
+        move || asker.ask(Some(&folder)),
         move |shared, sessions: &std::rc::Rc<Sessions>, shell| {
             drop(counted);
             let ui = Some(sessions.clone());

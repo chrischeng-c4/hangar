@@ -140,7 +140,7 @@ Whether the fallback still shows when the switch is Off: **yes.** It changes not
 - **Moved tab, resumed conversation.** The tab id does not change, so the record follows the tab. A resumed conversation has the same session id, and Claude runs the command once at the start, so the record is fresh. Until the first answer the percentage is `null`: the Inspector shows tokens only if there are any, else no row.
 - **`/clear`.** Claude starts a new conversation with a new `session_id` and runs the command. The old record no longer matches, so it goes away at once. The percentage of the new conversation is `null` until its first answer.
 - **Compaction.** After `/compact` the percentage is `null` or small until the next answer (docs). The value shown is the last non-null one only while the session id is the same and the new record has not replaced it; a `null` record clears the percentage, so a value from before the compaction is not shown as present.
-- **Old values.** The record is removed when Claude ends in the tab and when the shell of the tab starts; a record of another conversation is ignored. No age limit is used: a record of a running, idle session stays correct, because the context does not change while Claude waits.
+- **Old values.** The record is removed when Claude ends in the tab and when the shell of the tab starts (at the start, only a record that was written before the start began, because a [late disk](window-and-rustermd.md#what-the-start-reads-from-the-disk-298) can delay the removal past a newer start of the same tab); a record of another conversation is ignored. No age limit is used: a record of a running, idle session stays correct, because the context does not change while Claude waits.
 
 ## 4. What is kept
 

@@ -53,6 +53,8 @@ Resizing, scrolling and clearing do not make `rustermd` send a wake. The thread 
 
 A hidden tab gets no screens. When it is shown, the window draws its last known screen at once, and the current one replaces it when it arrives. Normally that is the next frame or the one after. The screen of each tab is read once also while it is hidden, so that a tab that was never shown has one. A screen counts as current only when it was asked for after the tab was shown and nothing changed since.
 
+Each build of the view says for every tab whether it is shown. A tab for which that is the same as before asks nobody: it takes no lock of the readers and wakes none of them, so the window does not wait for a reader that holds the lock and has lost the CPU (#297). A tab that is shown or hidden takes the lock once, and wakes the readers after it only when it has something to read. What was said last is kept with the tab in the window (`Live`). It lives as long as the entry of the tab at the readers, which a broken subscription does not change; a tab that is attached again gets a new entry and says it again.
+
 The subscription can break while `rustermd` runs: it drops a subscriber that does not read for 2 s, for example on a Mac that slept. The window then subscribes again and marks all tabs. It takes `rustermd` for ended only when it said so, when it cannot be reached, or when another process answers at its socket.
 
 ### What a screen that is late does
@@ -99,9 +101,9 @@ This queue also corrects three faults that `main` has today:
 
 **Input that is lost is written to the log**, one line for each loss, with the tab and about how many bytes, and never with the text: it can be a password. The same is said once when a tab starts to refuse input.
 
-**The start of a shell** is asked for once too, or a second shell would run without a tab. When the connection ends before the answer, the shell is looked up in the list of `rustermd` by the id of its tab, and only when it is not there the request is sent once more. When there is no answer in time, it is not sent again: the caller hears of an error, or goes on waiting when it is not the thread of the window. The list is asked once and may take 2 s. In `src/sessions.rs` the start has three steps: `prepare_spawn` and `attach_spawned` belong to the thread of the window, and the request between them to any thread.
+**The start of a shell** is asked for once too, or a second shell would run without a tab. When the connection ends before the answer, the shell is looked up in the list of `rustermd` by the id of its tab, and only when it is not there the request is sent once more. When there is no answer in time, it is not sent again: the caller hears of an error, or goes on waiting when it is not the thread of the window. The list is asked once and may take 2 s. In `src/sessions.rs` the start has three steps: `asker` and `attach_spawned` belong to the thread of the window, and what is between them, [which reads the disk](#what-the-start-reads-from-the-disk-298) and asks `rustermd`, to any thread.
 
-A tab that has no shell yet and is shown, or starts with the window, takes these steps on three threads (#217); so does a new tab by mouse or key (see [new tabs](#new-tabs-by-mouse-or-key-part-b2)): the window prepares the request, a thread `tab-start` waits for `rustermd`, and the window attaches the answer to the tab with this tab id. It gives up only when the window ends. See [restart-window.md](restart-window.md).
+A tab that has no shell yet and is shown, or starts with the window, takes these steps on three threads (#217); so does a new tab by mouse or key (see [new tabs](#new-tabs-by-mouse-or-key-part-b2)): the window gathers what it knows without the disk, a thread `tab-start` reads the rest and waits for `rustermd`, and the window attaches the answer to the tab with this tab id. It gives up only when the window ends. See [restart-window.md](restart-window.md).
 
 Two rare cases are left:
 
@@ -121,6 +123,18 @@ Two rare cases are left:
 ⌘T and the buttons and menus for a new tab (also with a chosen sign-in), a chosen row of the tab picker, a new workspace, ⌘⇧T, *Start again* and *Try again*, and the new shell after ⌘W, or the end of a `rusterm tty` terminal, closed the last tab of a workspace. The tab is added to its workspace and shown at once, with no shell, and starts as a saved tab that is shown does (#217): `start_tab`, the thread `tab-start`, and the window attaches the answer to the tab with this tab id and this start. Otherwise the keys right after ⌘T would go into the old tab. The terminal area says `Starting this tab…`, the state that exists; no new text, sign or layout.
 
 A window without `rustermd` starts the shell at once, in the window, as before: there is nothing to wait for.
+
+### What the start reads from the disk (#298)
+
+Before `rustermd` is asked for a shell, the start looks for the shell to use (`~/.local/bin/rush`, `PATH`) and for the plugin for Claude Code, removes the context record that an earlier shell of the tab left (only one that was written before this start began: a tab can be closed and opened again while its first start waits for the disk, and the record of the second shell stays), and reads the Claude settings of the profile. These are about 8 looks at the disk, and one can take most of a second on a busy Mac. They belong to the thread that then asks `rustermd`, and not to the window. This holds for every start with a `rustermd`: a tab by mouse or key, a saved tab that is shown, the pinned tabs, the tab picker, and the commands of [part 3](#commands-that-start-a-shell-or-make-a-worktree).
+
+- The window gives the thread what it knows without the disk: the tab, its folder, its workspace, its profile, the names of the data folders and the switch for the plain terminal, all as they are when the start begins.
+- In the meantime the tab is a starting tab as in the rest of this section: it says `Starting this tab…`, keeps what is typed, and can be closed. A tab that was closed does not come back.
+- An error, such as no shell that can be used, shows where it did: in the tab, in the tab picker, or as the answer of the command. `tab open` looks for the shell before it makes a worktree, and `ws create` before anything else, so an error still leaves nothing behind. When the caller of `tab open` was told of the time-out by then, no worktree is made.
+- The branch of a tab whose shell did not start is read by the same thread.
+- When the window has ended by the time the disk answers, no shell is asked for.
+
+A window without `rustermd` starts its shells itself and reads these files itself, as before.
 
 ### What is typed while it starts
 
@@ -169,8 +183,8 @@ There are two pull requests:
 
 `tab open`, `ws create`, `tab reopen`, the new shell after `tab close` closed the last tab of a workspace, and a command for a plain shell tab that has no shell.
 
-1. **Window:** the checks, the profile, the workspace, and what `rustermd` is asked for (`prepare_spawn`).
-2. **Worker:** the folders, git, the look for a tab that can be used again, and the start of the shell. It waits for `rustermd` as long as the window runs.
+1. **Window:** the checks, the profile and the workspace.
+2. **Worker:** what `rustermd` is asked for ([which reads the disk](#what-the-start-reads-from-the-disk-298)), the folders, git, the look for a tab that can be used again, and the start of the shell. It waits for `rustermd` as long as the window runs.
 3. **Window:** the profile and the workspace by their ids, then the tab (`attach_spawned`). A line of `--cmd` goes into the queue of the tab, and the answer comes when it is written.
 
 Two of them start their shell as a [saved tab that is shown](#every-call-from-the-window-thread-to-rustermd-or-git) does, so the tab is there at once in the state "starting": the new shell after `tab close`, and a plain shell tab that a command names. The command is answered when the tab has its shell. `tab open --reuse` on a saved Claude tab that has not started starts it in the same way, so it resumes its conversation and never gets a plain shell; its answer does not wait for the shell. A window without `rustermd` starts each shell in step 3.
@@ -243,7 +257,9 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | the kind of a folder, which only reads files | `workspace list` and other `workspace` commands | control worker | 4, first step |
 | the check of a folder and its worktree layout, which only read files | `workspace create`, and `workspace update` with a new folder | control worker | 3 B for `create`, then `update` |
 | the name of a folder after its symlinks, which only reads the path on the disk | `workspace update` that clears a name | control worker | #228 |
+| the shell, the plugin, the context record and the Claude settings for a new shell, which are files | each `spawn_session` above | the worker that asks for the shell | #298 |
 | the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
+| the checkout of a folder for the [pull request line](pull-request-lookup.md#the-window-does-not-read-the-checkout-itself-298), which only reads files | a switch to a tab of an agent while the Inspector is open, an answer that came in or expired | a thread, only the newest folder | #298 |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
@@ -342,6 +358,8 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Commands that start a shell, with a `rustermd` and a git that take 2 s: the window goes on, and each row of the table above (`tests/control_starts.rs`). The tab picker: `tests/quick_tabs.rs`. A hook that sleeps, one that leaves a program behind, and two worktrees with one name at once (`tests/worktree_guards.rs`).
 - The telemetry switches, removing a profile, and the two looks at the disk (`tests/small_waits.rs`).
 - New tabs by mouse or key with a `rustermd` that takes 2 s: each action is answered in less than 100 ms, the window thread makes no request, and what is typed right after it arrives in the new tab in order; and each row of the table above (`tests/new_tabs.rs`).
+- The disk is late when a tab starts, with a stand-in for the choice of the shell that waits: the window goes on for a new tab and for each command, the choice is never made on the thread of the window, a tab that was closed does not come back, and an error shows where it did (`tests/start_disk.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
+- The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).

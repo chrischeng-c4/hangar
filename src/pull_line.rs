@@ -8,11 +8,15 @@
 //! finishes (`PullLines::start`'s `wake`). A cached answer that expires while the
 //! tab stays selected is asked again at its expiry time, from a timer thread
 //! that sleeps until then.
+//!
+//! To ask reads the checkout of the folder, and a disk can be late. So the
+//! window has a [`PullWorker`], which asks on a thread of its own.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,10 +25,11 @@ use surface_material::MaterialSymbol;
 
 use crate::inspector::{fitted, one_line};
 use crate::look::{DONE, ERROR, ON_SURFACE, ON_SURFACE_VARIANT, RUNNING, SURFACE_HIGH};
+use crate::new_workspace::Newest;
 use crate::process_page::InspectorPage;
 use crate::pull_request::{
-    checkout_for, ChecksState, Clock, Lookup, Lookups, Provider, PullRequest, Quiet, ReviewState,
-    Settings, Status,
+    ChecksState, Clock, Lookup, Lookups, Provider, PullRequest, Quiet, ReviewState, Settings,
+    Status,
 };
 use crate::view::{group, medium, symbol, text, V};
 use crate::{action, Program, Rusterm, Session};
@@ -58,7 +63,8 @@ pub struct PullLines {
     timer: Timer,
 }
 
-type Key = (PathBuf, Option<String>);
+/// The folder and the branch of a tab.
+pub(crate) type Key = (PathBuf, Option<String>);
 
 impl PullLines {
     pub fn start(settings: Settings, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -76,27 +82,37 @@ impl PullLines {
 
     /// The answer for `folder` on `branch`, when the lookup has one now. `None`
     /// while the request is pending: the window then shows nothing, and `wake`
-    /// is called when the answer is in. Never waits for a program.
+    /// is called when the answer is in. Never waits for a program, but it reads
+    /// the checkout of the folder.
     pub fn ask(&mut self, folder: &Path, branch: Option<&str>) -> Option<Line> {
+        self.look(folder, branch).map(|(line, _)| line)
+    }
+
+    /// As [`Self::ask`], and whether the disk has the folder on `branch` too.
+    /// The window can hear of a new branch a little later than the disk.
+    fn look(&mut self, folder: &Path, branch: Option<&str>) -> Option<(Line, bool)> {
         let key: Key = (folder.to_path_buf(), branch.map(str::to_owned));
         let now = self.clock.now();
         self.expiries.retain(|_, at| *at > now);
-        let answer = match self.lookups.request(folder) {
+        let look = self.lookups.look(folder);
+        let answer = match look.status {
             Status::Pending => None,
             Status::Ready(lookup) => {
                 // The expiry counts from when the answer came in, which can be
                 // long before this ask when the answer was cached.
-                if let Some(at) = self.lookups.fetched_at(folder) {
+                if let Some(at) = look.stored_at {
                     self.expiries.insert(key.clone(), at + self.ttl);
                 }
-                let checkout = checkout_for(folder);
-                Some(Line {
+                let checkout = look.checkout;
+                let on_branch = checkout.as_ref().is_none_or(|c| Some(&*c.branch) == branch);
+                let line = Line {
                     folder: folder.to_path_buf(),
                     branch: key.1.clone(),
                     provider: checkout.as_ref().and_then(|c| c.provider),
                     host: checkout.map(|c| c.host).unwrap_or_default(),
                     lookup,
-                })
+                };
+                Some((line, on_branch))
             }
         };
         self.rearm();
@@ -119,6 +135,157 @@ impl PullLines {
             .next_expiry()
             .map(|at| Instant::now() + at.saturating_sub(self.clock.now()));
         self.timer.at(next);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An answer that the window can show without the disk.
+struct Known {
+    line: Line,
+    /// The clock time at which it expires. `None` for a folder without a
+    /// request, which is read again each time it is wanted.
+    until: Option<Duration>,
+    /// It is of the branch that the window named. Another one is not shown
+    /// again before the folder is read again.
+    on_branch: bool,
+}
+
+impl Known {
+    fn is_fresh(&self, now: Duration) -> bool {
+        self.until.is_none_or(|until| until > now)
+    }
+}
+
+/// What the window and the thread that reads for it share.
+struct Reads {
+    /// Locked while a folder is read, so the window never waits for it. `None`
+    /// after the end of the window.
+    pulls: Mutex<Option<PullLines>>,
+    /// What the window shows now.
+    wanted: Mutex<Option<Key>>,
+    known: Mutex<HashMap<Key, Known>>,
+    ended: AtomicBool,
+    clock: Arc<dyn Clock>,
+    /// Wakes the window: there is another line to show.
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Reads {
+    /// Asks for what the window shows, on the thread that reads.
+    fn read(&self) {
+        let Some(key) = lock(&self.wanted).clone() else {
+            return;
+        };
+        let answer = lock(&self.pulls).as_mut().and_then(|pulls| {
+            let (line, on_branch) = pulls.look(&key.0, key.1.as_deref())?;
+            let until = pulls.expiries.get(&key).copied();
+            Some(Known {
+                line,
+                until,
+                on_branch,
+            })
+        });
+        // The window ended while the folder was read, and left this to do.
+        if self.ended.load(Ordering::SeqCst) {
+            let pulls = lock(&self.pulls).take();
+            drop(pulls);
+            return;
+        }
+        if answer.is_some_and(|answer| self.keep(key, answer)) {
+            (self.wake)();
+        }
+    }
+
+    /// Whether the window has another line to show now.
+    fn keep(&self, key: Key, answer: Known) -> bool {
+        let now = self.clock.now();
+        let mut known = lock(&self.known);
+        let before = known
+            .remove(&key)
+            .filter(|before| before.is_fresh(now) && before.on_branch);
+        let is_new = before.is_none_or(|before| before.line != answer.line);
+        known.retain(|_, other| other.until.is_some() && other.is_fresh(now));
+        known.insert(key, answer);
+        is_new
+    }
+}
+
+/// The lookup of the window, on a thread of its own: the window names what it
+/// shows and never waits for the disk.
+pub(crate) struct PullWorker {
+    reads: Arc<Reads>,
+    thread: Arc<Newest<()>>,
+}
+
+impl PullWorker {
+    /// `wake` is called on another thread when there is another line to show.
+    pub(crate) fn start(settings: Settings, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        // A request that finished and an answer that expired go to the thread.
+        // It is weak: what the thread holds must not keep the thread.
+        let again = Arc::<OnceLock<Weak<Newest<()>>>>::default();
+        let ask = Arc::clone(&again);
+        let clock = Arc::clone(&settings.clock);
+        let pulls = PullLines::start(
+            settings,
+            Arc::new(move || {
+                if let Some(thread) = ask.get().and_then(Weak::upgrade) {
+                    thread.ask(());
+                }
+            }),
+        );
+        let reads = Arc::new(Reads {
+            pulls: Mutex::new(Some(pulls)),
+            wanted: Mutex::default(),
+            known: Mutex::default(),
+            ended: AtomicBool::new(false),
+            clock,
+            wake: Box::new(wake),
+        });
+        let reading = Arc::clone(&reads);
+        let thread = Arc::new(Newest::new(move |()| reading.read()));
+        let _ = again.set(Arc::downgrade(&thread));
+        Self { reads, thread }
+    }
+
+    /// The window shows this tab from now on, or none. Returns what is known of
+    /// it; what is not comes later.
+    pub(crate) fn want(&self, key: Option<Key>) -> Option<Line> {
+        lock(&self.reads.wanted).clone_from(&key);
+        let line = self.find(key.as_ref()?, |known| known.on_branch);
+        self.thread.ask(());
+        line
+    }
+
+    /// The answer that came last for a tab, without the disk.
+    pub(crate) fn known(&self, key: &Key) -> Option<Line> {
+        self.find(key, |_| true)
+    }
+
+    fn find(&self, key: &Key, wanted: impl Fn(&Known) -> bool) -> Option<Line> {
+        let now = self.reads.clock.now();
+        let known = lock(&self.reads.known);
+        let fresh = known
+            .get(key)
+            .filter(|known| known.is_fresh(now) && wanted(known));
+        fresh.map(|known| known.line.clone())
+    }
+}
+
+impl Drop for PullWorker {
+    /// Ends the lookup, and running programs with it. When the disk holds the
+    /// thread, the thread does it later.
+    fn drop(&mut self) {
+        self.reads.ended.store(true, Ordering::SeqCst);
+        let pulls = match self.reads.pulls.try_lock() {
+            Ok(mut pulls) => pulls.take(),
+            Err(TryLockError::Poisoned(pulls)) => pulls.into_inner().take(),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        // Not under the lock: it waits for the threads of the lookup.
+        drop(pulls);
     }
 }
 
@@ -267,7 +434,7 @@ impl Rusterm {
     /// shows. The window asks the lookup for this key only. A shell tab has
     /// none, so the lookup starts only when an agent starts in the tab. The
     /// Processes page has none either.
-    pub(crate) fn pull_key(&self) -> Option<(PathBuf, Option<String>)> {
+    pub(crate) fn pull_key(&self) -> Option<Key> {
         let session = self.inspected()?;
         if session.program == Program::Shell || self.inspector_page != InspectorPage::Overview {
             return None;
@@ -394,14 +561,56 @@ fn quiet(words: &str) -> V {
 }
 
 /// Sets the shown line of the window after an ask for `key`.
-pub(crate) fn show_answer(
-    app: &mut Rusterm,
-    key: Option<(PathBuf, Option<String>)>,
-    answer: Option<Line>,
-) {
+pub(crate) fn show_answer(app: &mut Rusterm, key: Option<Key>, answer: Option<Line>) {
     let (folder, branch) = match &key {
         Some((folder, branch)) => (Some(folder.as_path()), branch.as_deref()),
         None => (None, None),
     };
     app.pull_line = replace_line(app.pull_line.take(), folder, branch, answer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The window can hear of a new branch after the disk has it. What was read
+    /// between is not the answer for the branch that the window named.
+    #[test]
+    fn an_answer_of_another_branch_is_not_shown_again_without_the_disk() {
+        let root = std::env::temp_dir().join(format!("rt-pull-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git = root.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/new\n").unwrap();
+        let config = "[remote \"origin\"]\n\turl = https://github.com/owner/repo.git\n";
+        std::fs::write(git.join("config"), config).unwrap();
+        let gh = root.join("gh");
+        std::fs::write(&gh, "#!/bin/sh\necho '[]'\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (woke, wakes) = mpsc::channel();
+        let settings = Settings {
+            gh,
+            ..Settings::default()
+        };
+        let worker = PullWorker::start(settings, move || {
+            let _ = woke.send(());
+        });
+        let patience = Duration::from_secs(20);
+        let of = |branch: &str| Some((root.clone(), Some(branch.to_owned())));
+
+        assert_eq!(worker.want(of("new")), None);
+        wakes.recv_timeout(patience).expect("an answer");
+        assert_eq!(worker.want(None), None);
+        assert!(worker.want(of("new")).is_some(), "it is known");
+
+        assert_eq!(worker.want(of("old")), None);
+        wakes.recv_timeout(patience).expect("an answer");
+        assert_eq!(worker.want(None), None);
+        assert_eq!(worker.want(of("old")), None, "it is of another branch");
+
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

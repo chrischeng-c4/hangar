@@ -26,7 +26,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::claude_session::{self, ClaudeSessionInfo, Detection, Folder, Transcripts};
+use crate::claude_session::{
+    self, Children, ClaudeSessionInfo, Detection, Files, Folder, Transcripts,
+};
 use crate::daemon::{DaemonStatus, SessionInfo};
 use crate::daemon_client::DaemonClient;
 use crate::live::SessionId;
@@ -72,6 +74,7 @@ struct State {
     /// The stamp of the last pass, if it could answer for every tab.
     complete: Option<Stamp>,
     walked: Option<Instant>,
+    files: Files,
     transcripts: Transcripts,
 }
 
@@ -291,7 +294,8 @@ impl Scanner {
             }
         }
         // One process table for the whole pass, read only if a folder needs it.
-        let mut edges = None;
+        let mut children = None;
+        let without = Children::default();
         let mut found_all = Vec::new();
         let mut all = true;
         let mut asked = true;
@@ -300,19 +304,19 @@ impl Scanner {
                 .iter()
                 .map(|(session, ..)| shells.get(session).copied().unwrap_or(0))
                 .collect();
-            let (walks, table) = (&self.walks, &self.table);
-            let table = || {
-                edges
-                    .get_or_insert_with(|| {
-                        walks.fetch_add(1, Ordering::SeqCst);
-                        table()
-                    })
-                    .clone()
+            let folder = Folder::load_with(&dir, &mut state.files);
+            let children = if folder.is_empty() {
+                &without
+            } else {
+                children.get_or_insert_with(|| {
+                    self.walks.fetch_add(1, Ordering::SeqCst);
+                    Children::of(&(self.table)())
+                })
             };
-            let found = claude_session::detect_trees_in(
+            let found = claude_session::detect_trees(
                 &pids,
-                &Folder::load(&dir),
-                table,
+                &folder,
+                children,
                 claude_session::process_args,
                 &mut state.transcripts,
             );
@@ -577,8 +581,8 @@ pub(crate) fn save_ids_at(
         .chain(saved["inactive"].as_array().into_iter().flatten())
         .collect();
     let places = at(&desks);
-    let edges = table();
-    if edges.is_empty() {
+    let children = Children::of(&table());
+    if !children.is_read() {
         return Err("cannot list the processes".into());
     }
     let mut missing = Vec::new();
@@ -594,14 +598,10 @@ pub(crate) fn save_ids_at(
         let folder = folders
             .entry(dir)
             .or_insert_with_key(|dir| Folder::load(dir));
-        let Some(detection) = claude_session::detect_trees_in(
-            &[pid],
-            folder,
-            || edges.clone(),
-            args,
-            &mut transcripts,
-        )
-        .and_then(|mut found| found.pop()) else {
+        let Some(detection) =
+            claude_session::detect_trees(&[pid], folder, &children, args, &mut transcripts)
+                .and_then(|mut found| found.pop())
+        else {
             continue;
         };
         let place = places.get(&info.id);
@@ -897,6 +897,63 @@ mod tests {
         assert_eq!(value(&b), Some(info("sess-b", None)));
         assert_eq!(value(&c), None);
         assert_eq!(scanner.walks(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes a session file that did not change for a while.
+    fn write_old(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(60);
+        file.set_modified(then).unwrap();
+    }
+
+    fn count(what: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> usize {
+        what.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_pass_builds_one_map_of_the_processes_for_the_tabs_of_all_profiles() {
+        use crate::claude_session::counted::MAPS;
+        let (dir, other) = (scratch("one-map"), scratch("one-map-other"));
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        fs::write(other.join("301.json"), br#"{"sessionId":"sess-c"}"#).unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200), (3, 300)]));
+        let (a, b, c) = (slot(None), slot(None), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        scanner.register_in(3, Arc::clone(&c), Some(other.clone()));
+        let before = count(&MAPS);
+        scanner.scan();
+        assert_eq!(value(&a), Some(info("sess-a", None)));
+        assert_eq!(value(&b), None);
+        assert_eq!(value(&c), Some(info("sess-c", None)));
+        assert_eq!(count(&MAPS) - before, 1);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn a_pass_reads_only_the_session_files_that_changed() {
+        use crate::claude_session::counted::READS;
+        let dir = scratch("one-read");
+        for pid in [101, 201, 301] {
+            let body = format!(r#"{{"sessionId":"sess-{pid}"}}"#);
+            write_old(&dir.join(format!("{pid}.json")), &body);
+        }
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200), (3, 300)]));
+        let slots = [slot(None), slot(None), slot(None)];
+        for (id, slot) in (1..).zip(&slots) {
+            scanner.register(id, Arc::clone(slot));
+        }
+        let before = count(&READS);
+        assert_eq!(scanner.scan(), vec![1, 2, 3]);
+        assert_eq!(count(&READS) - before, 3);
+        // As long as before, and as old.
+        write_old(&dir.join("201.json"), r#"{"sessionId":"sess-new"}"#);
+        assert_eq!(scanner.scan(), vec![2]);
+        assert_eq!(value(&slots[1]), Some(info("sess-new", None)));
+        assert_eq!(count(&READS) - before, 4);
         fs::remove_dir_all(&dir).unwrap();
     }
 

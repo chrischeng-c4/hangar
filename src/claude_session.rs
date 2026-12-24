@@ -3,9 +3,9 @@
 //!
 //! Claude Code records its active session metadata in
 //! `$HOME/.claude/sessions/<pid>.json` as `{"sessionId": "<id>", ...}`. We walk
-//! the macOS process tree rooted at the tab's shell PID via `libproc`
-//! (`proc_listpids` + `proc_pidinfo(PROC_PIDTBSDINFO)`) and read any matching
-//! `<pid>.json` without spawning subprocesses.
+//! the macOS process tree rooted at the tab's shell PID, from one `sysctl` for
+//! all processes, and read any matching `<pid>.json` without spawning
+//! subprocesses.
 //!
 //! Which conversation is the tab's was checked with Claude Code 2.1.353, on
 //! fields and records that are not documented:
@@ -31,10 +31,11 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::mem::{size_of, zeroed};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -114,6 +115,23 @@ impl Processes for Live {
     }
 }
 
+/// How often this thread did what should be done seldom.
+#[cfg(test)]
+pub(crate) mod counted {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Session files opened and read.
+        pub(crate) static READS: Cell<usize> = const { Cell::new(0) };
+        /// Maps from a process to its children built.
+        pub(crate) static MAPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(what: &'static std::thread::LocalKey<Cell<usize>>) {
+        what.with(|n| n.set(n.get() + 1));
+    }
+}
+
 /// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
 pub fn default_sessions_dir() -> Option<PathBuf> {
     #[cfg(test)]
@@ -146,7 +164,7 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
     if folder.files.is_empty() {
         return None;
     }
-    let tree = descendants_bfs(shell_pid, &list_pid_ppid());
+    let tree = Children::of(&list_pid_ppid()).under(shell_pid);
     match detect(&folder, &tree, &process_args, &mut Transcripts::default()) {
         Detection::Found(info) => Some(info),
         Detection::Unsure(before) => before,
@@ -192,10 +210,8 @@ pub(crate) fn detect_trees_with(
     )
 }
 
-/// Detects the session under each shell in `shell_pids` with one process walk:
-/// `table` lists the `(pid, ppid)` pairs, and `args` gives the arguments of a
-/// process. Without any session file no walk happens and every shell is `Gone`.
-/// `None` when the table is empty, which means it was not read.
+/// [`detect_trees`] with a process table that is read only when it is needed.
+#[cfg(test)]
 pub(crate) fn detect_trees_in(
     shell_pids: &[u32],
     folder: &Folder,
@@ -203,9 +219,27 @@ pub(crate) fn detect_trees_in(
     args: impl Fn(u32) -> Vec<String>,
     transcripts: &mut Transcripts,
 ) -> Option<Vec<Detection>> {
-    let nothing = folder.files.is_empty();
-    let edges = if nothing { Vec::new() } else { table() };
-    if !nothing && edges.is_empty() {
+    let children = if folder.is_empty() {
+        Children::default()
+    } else {
+        Children::of(&table())
+    };
+    detect_trees(shell_pids, folder, &children, args, transcripts)
+}
+
+/// Detects the session under each shell in `shell_pids`: `children` are those
+/// of every process, and `args` gives the arguments of a process. Without any
+/// session file `children` is not looked at and every shell is `Gone`. `None`
+/// when the process table was not read.
+pub(crate) fn detect_trees(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<Detection>> {
+    let nothing = folder.is_empty();
+    if !nothing && !children.read {
         return None;
     }
     Some(
@@ -217,15 +251,101 @@ pub(crate) fn detect_trees_in(
                 } else if nothing {
                     Detection::Gone
                 } else {
-                    let tree = descendants_bfs(shell, &edges);
-                    detect(folder, &tree, &args, transcripts)
+                    detect(folder, &children.under(shell), &args, transcripts)
                 }
             })
             .collect(),
     )
 }
 
-/// The session files of one folder, each read once.
+/// The children of every process, for all shells of a look.
+#[derive(Default)]
+pub(crate) struct Children {
+    /// Sorted.
+    of: HashMap<u32, Vec<u32>>,
+    /// The table had a process in it.
+    read: bool,
+}
+
+impl Children {
+    pub(crate) fn of(edges: &[(u32, u32)]) -> Self {
+        #[cfg(test)]
+        counted::add(&counted::MAPS);
+        let mut of: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(pid, ppid) in edges {
+            if pid > 0 && ppid > 0 && pid != ppid {
+                of.entry(ppid).or_default().push(pid);
+            }
+        }
+        for kids in of.values_mut() {
+            kids.sort_unstable();
+        }
+        Self {
+            of,
+            read: !edges.is_empty(),
+        }
+    }
+
+    /// Whether the process table was read.
+    pub(crate) fn is_read(&self) -> bool {
+        self.read
+    }
+
+    /// `[root, children..., grandchildren...]` without duplicates.
+    fn under(&self, root: u32) -> Vec<u32> {
+        if root == 0 {
+            return Vec::new();
+        }
+        let mut order = Vec::new();
+        let mut visited = HashSet::from([root]);
+        let mut queue = VecDeque::from([root]);
+        while let Some(pid) = queue.pop_front() {
+            order.push(pid);
+            for &kid in self.of.get(&pid).into_iter().flatten() {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+        order
+    }
+}
+
+/// What is kept of the session files from one pass to the next, by folder and
+/// process.
+#[derive(Default)]
+pub(crate) struct Files(HashMap<PathBuf, HashMap<u32, Kept>>);
+
+struct Kept {
+    version: FileVersion,
+    /// `None` is a file that is no JSON.
+    json: Option<Arc<Value>>,
+}
+
+/// Says that a file is still the same one, with the same text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    place: (u64, u64),
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileVersion {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            place: (metadata.dev(), metadata.ino()),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// A file that was written so lately can be written again with the same time.
+const SETTLED: Duration = Duration::from_secs(2);
+
+/// The session files of one folder, each read once at most.
 pub(crate) struct Folder {
     projects: PathBuf,
     files: HashMap<u32, Result<Option<SessionFile>, ()>>,
@@ -235,18 +355,41 @@ pub(crate) struct Folder {
 
 impl Folder {
     pub(crate) fn load(sessions_dir: &Path) -> Self {
+        Self::load_with(sessions_dir, &mut Files::default())
+    }
+
+    /// As [`Self::load`], without reading a file again that did not change.
+    pub(crate) fn load_with(sessions_dir: &Path, files: &mut Files) -> Self {
         let (pids, unreadable) = session_file_pids(sessions_dir);
-        Self {
+        // Those that are gone are not kept.
+        let mut before = files.0.remove(sessions_dir).unwrap_or_default();
+        let mut kept = HashMap::new();
+        let mut read = |pid| {
+            let path = sessions_dir.join(format!("{pid}.json"));
+            let json = session_json(&path, before.remove(&pid)).map(|(json, version)| {
+                if let Some(version) = version {
+                    let json = json.clone();
+                    kept.insert(pid, Kept { version, json });
+                }
+                json
+            });
+            session_file(&path, pid, json)
+        };
+        let folder = Self {
             projects: sessions_dir
                 .parent()
                 .unwrap_or(sessions_dir)
                 .join("projects"),
-            files: pids
-                .into_iter()
-                .map(|pid| (pid, session_file(sessions_dir, pid)))
-                .collect(),
+            files: pids.into_iter().map(|pid| (pid, read(pid))).collect(),
             unreadable,
-        }
+        };
+        files.0.insert(sessions_dir.to_owned(), kept);
+        folder
+    }
+
+    /// Whether there is no session file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
     }
 
     /// Whether the job `job` was started with `--resume` of the session `id`.
@@ -351,18 +494,46 @@ struct SessionFile {
     spare: bool,
 }
 
-/// `Err` is a file that is there and cannot be read now. `Ok(None)` is no file
-/// that says anything, such as one left by an earlier process of this pid.
-fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()> {
-    let path = sessions_dir.join(format!("{pid}.json"));
-    let bytes = match read_small(&path, SESSION_FILE_LIMIT) {
-        Ok(bytes) => bytes,
+/// The JSON at `path`, from `kept` when the file is still that one. With its
+/// version when it can be kept.
+#[allow(clippy::type_complexity)]
+fn session_json(
+    path: &Path,
+    kept: Option<Kept>,
+) -> std::io::Result<(Option<Arc<Value>>, Option<FileVersion>)> {
+    if let Some(kept) = kept {
+        let now = fs::metadata(path).ok();
+        if now.is_some_and(|now| FileVersion::of(&now) == kept.version) {
+            return Ok((kept.json, Some(kept.version)));
+        }
+    }
+    #[cfg(test)]
+    counted::add(&counted::READS);
+    let (mut file, before) = open_regular(path)?;
+    let bytes = read_up_to(&mut file, SESSION_FILE_LIMIT)?;
+    let after = file.metadata()?;
+    let version = FileVersion::of(&before);
+    let settled = before.modified().ok().and_then(|at| at.elapsed().ok());
+    let same = version == FileVersion::of(&after) && settled.is_some_and(|age| age > SETTLED);
+    let json = serde_json::from_slice(&bytes).ok().map(Arc::new);
+    Ok((json, same.then_some(version)))
+}
+
+/// What the file at `path` says, whose JSON is `read`. `Err` is a file that is
+/// there and cannot be read now. `Ok(None)` is no file that says anything, such
+/// as one left by an earlier process of this pid.
+fn session_file(
+    path: &Path,
+    pid: u32,
+    read: std::io::Result<Option<Arc<Value>>>,
+) -> Result<Option<SessionFile>, ()> {
+    let json = match read {
+        Ok(json) => json,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) if of_an_earlier_process(&path, None, pid) => return Ok(None),
+        Err(_) if of_an_earlier_process(path, None, pid) => return Ok(None),
         Err(_) => return Err(()),
     };
-    let json = serde_json::from_slice::<Value>(&bytes).ok();
-    if of_an_earlier_process(&path, json.as_ref(), pid) {
+    if of_an_earlier_process(path, json.as_deref(), pid) {
         return Ok(None);
     }
     let json = json.ok_or(())?;
@@ -409,8 +580,7 @@ fn open_regular(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
     Ok((file, metadata))
 }
 
-fn read_small(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let (file, _) = open_regular(path)?;
+fn read_up_to(file: &mut File, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
@@ -866,41 +1036,126 @@ fn session_file_pids(sessions_dir: &Path) -> (HashSet<u32>, bool) {
     (out, unreadable)
 }
 
-/// Walks `(pid, ppid)` edges breadth-first from `root_pid`, returning
-/// `[root_pid, children..., grandchildren...]` without duplicates.
+/// [`Children::under`] of `root_pid` in these `(pid, ppid)` pairs.
+#[cfg(test)]
 fn descendants_bfs(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
-    if root_pid == 0 {
-        return Vec::new();
-    }
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for &(pid, ppid) in edges {
-        if pid > 0 && ppid > 0 && pid != ppid {
-            children.entry(ppid).or_default().push(pid);
-        }
-    }
-    for kids in children.values_mut() {
-        kids.sort_unstable();
-    }
-    let mut order = Vec::new();
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(root_pid);
-    queue.push_back(root_pid);
-    while let Some(pid) = queue.pop_front() {
-        order.push(pid);
-        if let Some(kids) = children.get(&pid) {
-            for &kid in kids {
-                if visited.insert(kid) {
-                    queue.push_back(kid);
-                }
-            }
-        }
-    }
-    order
+    Children::of(edges).under(root_pid)
 }
 
-/// Enumerates `(pid, ppid)` for live processes on macOS via `libproc`.
+/// The `(pid, ppid)` pairs of the living processes of this user, from one call.
+/// `None` when they have to be asked one by one.
+fn process_table() -> Option<Vec<(u32, u32)>> {
+    // SAFETY: these only say who this process is.
+    let (ppid, uid) = unsafe { (libc::getppid(), libc::geteuid()) };
+    let asker = Asker {
+        pid: std::process::id(),
+        ppid: u32::try_from(ppid).ok()?,
+        uid,
+    };
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    // The table can grow between the two calls.
+    for _ in 0..3 {
+        let mut size = 0;
+        // SAFETY: a null buffer asks for the size only.
+        let sized = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if sized != 0 {
+            return None;
+        }
+        size += size / 8;
+        let mut answer = vec![0u8; size];
+        // SAFETY: `size` is the length of `answer`.
+        let read = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                3,
+                answer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read == 0 {
+            return pairs(answer.get(..size)?, &asker, |pid| {
+                process_start(pid).is_some()
+            });
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Who asks for the process table.
+struct Asker {
+    pid: u32,
+    ppid: u32,
+    uid: u32,
+}
+
+/// The size of a `struct kinfo_proc` of macOS, which `libc` does not have, and
+/// where its fields are that matter here (`sys/sysctl.h`, 64 bit).
+const KINFO: usize = 648;
+const KINFO_FLAGS: usize = 32;
+const KINFO_STATE: usize = 36;
+const KINFO_PID: usize = 40;
+const KINFO_UID: usize = 420;
+const KINFO_PPID: usize = 560;
+/// `P_WEXIT` of `sys/proc.h`: the process has begun to exit.
+const EXITS: u32 = 0x2000;
+
+/// The pairs in the answer of the kernel, without what single questions do not
+/// give: processes of other users, unless root asks, and those that ended.
+/// One that has begun to exit is there for a while longer, and at some point it
+/// answers no question any more: `answers` is asked about these.
+/// `None` when the answer has not the expected form, or the asker is not in it
+/// as expected: then the places of the fields may be others.
+fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<Vec<(u32, u32)>> {
+    let (processes, rest) = answer.as_chunks::<KINFO>();
+    if processes.is_empty() || !rest.is_empty() {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut asks = false;
+    for one in processes {
+        let number = |at: usize| {
+            let bytes = one.get(at..at + 4)?.try_into().ok()?;
+            Some(u32::from_ne_bytes(bytes))
+        };
+        let (pid, ppid, uid) = (number(KINFO_PID)?, number(KINFO_PPID)?, number(KINFO_UID)?);
+        if pid == asker.pid {
+            asks = ppid == asker.ppid && uid == asker.uid;
+        }
+        let ended = u32::from(one[KINFO_STATE]) == libc::SZOMB;
+        let exits = number(KINFO_FLAGS)? & EXITS != 0;
+        let ours = uid == asker.uid || asker.uid == 0;
+        if pid > 0 && !ended && ours && (!exits || answers(pid)) {
+            found.push((pid, ppid));
+        }
+    }
+    asks.then_some(found)
+}
+
+/// Lists `(pid, ppid)` for the living processes of this user.
 pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
+    list_from(process_table())
+}
+
+fn list_from(table: Option<Vec<(u32, u32)>>) -> Vec<(u32, u32)> {
+    table.unwrap_or_else(one_by_one)
+}
+
+/// The process table with one question for each process (`libproc`).
+fn one_by_one() -> Vec<(u32, u32)> {
     // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
     unsafe {
         let bytes = libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
@@ -1154,6 +1409,10 @@ fn hash_text(text: &str) -> String {
     text.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
+
+#[cfg(test)]
+#[path = "claude_session_same_tests.rs"]
+mod same_tests;
 
 #[cfg(test)]
 mod tests {

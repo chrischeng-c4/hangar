@@ -3,12 +3,12 @@
 
 mod support;
 
-use std::cell::Cell;
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusterm::Launch;
@@ -24,15 +24,15 @@ const SHELL: &str =
 /// A window that keeps its state in `file`, and the shells it started.
 struct Kept {
     window: Window,
-    started: Rc<Cell<usize>>,
+    started: Arc<AtomicUsize>,
 }
 
 fn open(file: &Path) -> Kept {
-    let started = Rc::new(Cell::new(0));
-    let count = Rc::clone(&started);
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&started);
     let window = Window::keeping(
         move || {
-            count.set(count.get() + 1);
+            count.fetch_add(1, Ordering::Relaxed);
             Ok(Launch {
                 options: sh(SHELL),
                 fallback: false,
@@ -131,7 +131,7 @@ fn a_missing_file_gives_the_default_window_and_is_then_written() {
     let (_scratch, root) = scratch("missing");
     let file = root.join("rusterm/workspaces.json");
     let mut kept = open(&file);
-    assert_eq!(kept.started.get(), 1);
+    assert_eq!(kept.started.load(Ordering::Relaxed), 1);
     assert_eq!(kept.window.name("workspace-0"), "home");
     assert!(!kept.window.has("workspace-1") && !kept.window.has("session-1"));
     kept.window.see("at:");
@@ -230,13 +230,13 @@ fn a_shell_starts_when_its_tab_is_first_shown_and_only_then() {
         }),
     );
     let mut kept = open(&file);
-    let started = Rc::clone(&kept.started);
+    let started = Arc::clone(&kept.started);
     let window = &mut kept.window;
-    assert_eq!(started.get(), 1, "only the shown tab");
+    assert_eq!(started.load(Ordering::Relaxed), 1, "only the shown tab");
     let mut expected = 1;
     let mut step = |what: &str, new: usize| {
         expected += new;
-        assert_eq!(started.get(), expected, "{what}");
+        assert_eq!(started.load(Ordering::Relaxed), expected, "{what}");
     };
 
     let command = Modifiers {
@@ -522,7 +522,7 @@ fn a_tab_without_a_start_comes_back_in_the_folder_of_the_launch() {
     kept.window.see("at:/");
     kept.window.press("workspace-0");
     see(&mut kept.window, 1, "at:/");
-    assert_eq!(kept.started.get(), 2);
+    assert_eq!(kept.started.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -557,12 +557,16 @@ fn pinned_tab_persists_across_restart_and_survives_lazy_shell_start() {
     let mut kept = open(&file);
     assert!(kept.window.has("pinned-tabs"));
     assert!(kept.window.has("session-0-pin"));
-    assert_eq!(kept.started.get(), 1, "only selected unpinned tab started");
+    assert_eq!(
+        kept.started.load(Ordering::Relaxed),
+        1,
+        "only selected unpinned tab started"
+    );
 
     // Click the lazy pinned tab -> starts its shell and must preserve pinned state.
     kept.window.press("session-0");
     see(&mut kept.window, 1, &format!("at:{}", text(&a)));
-    assert_eq!(kept.started.get(), 2);
+    assert_eq!(kept.started.load(Ordering::Relaxed), 2);
     assert!(
         kept.window.has("pinned-tabs"),
         "pinned strip remains after lazy shell start"
@@ -630,11 +634,11 @@ fn a_claude_tab_resumes_and_restores_its_status_when_it_is_first_shown() {
     );
 
     let script = r#"echo "ready:$PWD"; read line; printf '%s\n' "$line" > "$PWD/.received"; echo "got:$line"; read rest"#;
-    let started = Rc::new(Cell::new(0usize));
-    let count = Rc::clone(&started);
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&started);
     let mut window = Window::keeping(
         move || {
-            count.set(count.get() + 1);
+            count.fetch_add(1, Ordering::Relaxed);
             Ok(Launch {
                 options: sh(script),
                 fallback: false,
@@ -644,7 +648,11 @@ fn a_claude_tab_resumes_and_restores_its_status_when_it_is_first_shown() {
     );
 
     // Only the visible tab starts (#217).
-    assert_eq!(started.get(), 1, "only the visible tab starts on launch");
+    assert_eq!(
+        started.load(Ordering::Relaxed),
+        1,
+        "only the visible tab starts on launch"
+    );
 
     // Visible Claude tab received `claude --resume <vis_id>` and shows restored status/summary/session_name.
     see(&mut window, 0, &format!("got:claude --resume {vis_id}"));
@@ -666,7 +674,11 @@ fn a_claude_tab_resumes_and_restores_its_status_when_it_is_first_shown() {
 
     // The hidden Claude tab starts, resumes and shows its last status now.
     window.press("session-1");
-    assert_eq!(started.get(), 2, "the Claude tab starts when it is shown");
+    assert_eq!(
+        started.load(Ordering::Relaxed),
+        2,
+        "the Claude tab starts when it is shown"
+    );
     see(&mut window, 1, &format!("got:claude --resume {bg_id}"));
     let bg_texts = window.texts();
     assert!(
@@ -678,7 +690,11 @@ fn a_claude_tab_resumes_and_restores_its_status_when_it_is_first_shown() {
 
     // Switching to the plain hidden shell tab starts it lazily now.
     window.press("session-2");
-    assert_eq!(started.get(), 3, "plain shell tab starts lazily on click");
+    assert_eq!(
+        started.load(Ordering::Relaxed),
+        3,
+        "plain shell tab starts lazily on click"
+    );
     see(&mut window, 2, &format!("ready:{}", text(&lazy_dir)));
 
     // Dropping writes back workspaces.json with claude_session_id, session_name, last_status, and task_summary intact.

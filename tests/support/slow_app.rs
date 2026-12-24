@@ -37,8 +37,6 @@ pub fn empty_home() {
 }
 
 thread_local! {
-    /// How long the window's thread takes to find the shell of a new tab.
-    pub static LAUNCH_TAKES: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     /// What the next window of this thread finds when it asks for the lock.
     pub static LOCKED: std::cell::Cell<fn() -> bool> = const { std::cell::Cell::new(|| false) };
 }
@@ -67,6 +65,23 @@ impl App {
         file: Option<PathBuf>,
         before: impl FnOnce(&DaemonClient),
     ) -> Self {
+        let launch = || {
+            Ok(Launch {
+                options: sh(ECHO),
+                fallback: false,
+            })
+        };
+        Self::launching(tag, clipboard, file, launch, before)
+    }
+
+    /// The shell of each tab is what `launch` says.
+    pub fn launching(
+        tag: &str,
+        clipboard: Clipboard,
+        file: Option<PathBuf>,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+        before: impl FnOnce(&DaemonClient),
+    ) -> Self {
         rusterm::slow_record::ask_for_the_lock(LOCKED.get());
         let daemon = SlowDaemon::start(tag);
         before(&DaemonClient::connect(&daemon.direct).expect("connect"));
@@ -75,13 +90,7 @@ impl App {
         let mut harness = Harness::open(1000., 600., move |wake| {
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
-                || {
-                    std::thread::sleep(LAUNCH_TAKES.get());
-                    Ok(Launch {
-                        options: sh(ECHO),
-                        fallback: false,
-                    })
-                },
+                launch,
                 clipboard,
                 file,
                 Arc::new(rusterm::notify::NoopNotifier),
