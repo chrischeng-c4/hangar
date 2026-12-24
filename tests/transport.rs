@@ -5,7 +5,6 @@
 
 mod support;
 
-use std::cell::Cell;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -412,9 +411,7 @@ fn sessions_unconditionally_injects_rusterm_env_vars_even_on_fallback() {
         "printf 'ENV|SOCK=%s|WS=%s|ID=%s|END\\n' ",
         "\"$RUSTERM_SOCKET\" \"$RUSTERM_WORKSPACE\" \"$RUSTERM_SESSION_ID\"; read x"
     );
-    let next = Cell::new(0usize);
     let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
         Ok(Launch {
             options: support_sh(script),
             // Explicitly test `$SHELL` fallback path too!
