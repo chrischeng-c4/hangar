@@ -28,7 +28,7 @@ Rules:
 
 - A new screen starts on a Next page, with `(waiting for approval)` at the end of its title. When the user approves it (step 3 of `AGENTS.md`), that mark is removed.
 - The pull request that builds a screen moves its artboard from Next to the Current page of its area, and the artboard it replaces to Archive. The pull request says so, with the canvas version id after the move.
-- An artboard that is built only in part stays on Next until all of it is on `main`. Today this is `Terminal-links`: only its bar for a failed opening is built.
+- An artboard that is built only in part stays on Next until all of it is on `main`. Today this is `Terminal-links`: panel 3, the destination of an OSC 8 link, is not built (#116). The others are (#110, #117).
 - When a built screen differs from its artboard in details, the artboard stays on Current and an issue lists the difference. The known ones are in #227. The ones of #191 were drawn again on 2026-12-22.
 - An approved screen that is dropped before it is built goes to Archive as `never built`, with the reason.
 - An artboard is never deleted. A moved one keeps its link.
