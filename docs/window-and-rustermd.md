@@ -116,7 +116,7 @@ Two rare cases are left:
 
 ## New tabs by mouse or key (part B2)
 
-⌘T and the buttons and menus for a new tab (also with a chosen sign-in), a chosen row of the tab picker, a new workspace, ⌘⇧T, *Start again* and *Try again*, and the new shell after ⌘W closed the last tab of a workspace. The tab is added to its workspace and shown at once, with no shell, and starts as a saved tab that is shown does (#217): `start_tab`, the thread `tab-start`, and the window attaches the answer to the tab with this tab id and this start. Otherwise the keys right after ⌘T would go into the old tab. The terminal area says `Starting this tab…`, the state that exists; no new text, sign or layout.
+⌘T and the buttons and menus for a new tab (also with a chosen sign-in), a chosen row of the tab picker, a new workspace, ⌘⇧T, *Start again* and *Try again*, and the new shell after ⌘W, or the end of a `rusterm tty` terminal, closed the last tab of a workspace. The tab is added to its workspace and shown at once, with no shell, and starts as a saved tab that is shown does (#217): `start_tab`, the thread `tab-start`, and the window attaches the answer to the tab with this tab id and this start. Otherwise the keys right after ⌘T would go into the old tab. The terminal area says `Starting this tab…`, the state that exists; no new text, sign or layout.
 
 A window without `rustermd` starts the shell at once, in the window, as before: there is nothing to wait for.
 
@@ -125,7 +125,7 @@ A window without `rustermd` starts the shell at once, in the window, as before: 
 The terminal area of a starting tab takes the keyboard. In a tab that has no conversation to resume, a key, committed text of an input method and ⌘V are kept in the order in which they came. When the shell is there, they go into the queue of the tab before anything else that waits for it, such as a `tab send` or the line of `--cmd`, so they are not lost, not typed twice and not typed out of order. The keys are encoded then, with the modes of the program that reads them.
 
 - ⌘V takes the clipboard as it is when it is pressed. A ⌘C that is on its way counts as it does in a running tab.
-- A composition of an input method is not drawn while the tab starts, only its result is kept. When the shell arrives in the middle of a composition, the composition ends with the change of the input field, and nothing of it is typed.
+- A composition of an input method is not drawn while the tab starts, only its result is kept, in its place between the keys. A composition goes on when the shell arrives: the terminal is shown, the input field of the start stays, unseen, until the terminal takes its first key, and the committed text goes into the shell once. The keyboard moves to the terminal when the composition has ended. A composition also goes on when another starting tab is shown, and its text goes to the tab that is shown then, as keys do. With a running tab shown it ends, as between two running tabs.
 - Other shortcuts act on the window as usual. Nothing that is kept is shown before the shell shows it.
 - At most `INPUT_LIMIT` (16 MB) is kept for a tab, as in its queue. More is refused and written to the log.
 - A tab that resumes a conversation takes no keys, as for #217: a key before the resume line would stop the resume. This is so for a reopened Claude tab, and for *Try again* in a saved Claude tab whose shell did not start.
@@ -142,6 +142,7 @@ Kept input is not saved. Whenever it is dropped, one line goes to the log with t
 | Two or more new tabs one after the other | Each has its own start and its own kept input |
 | The shell does not start | The tab says so, as before. The kept input is dropped. A tab that ⌘⇧T brought back is in its workspace with *Try again*, so it is not lost, and it keeps its conversation |
 | `rustermd` answers late, or the answer is lost | The thread goes on waiting, and asks only once (see [one shell for one tab](#keys-part-2-first-pull-request)): one tab never gets two shells |
+| It is closed and brought back, so it has two starts | The current start gives the tab its shell. A shell that another start found is closed when the current one is heard and no tab has it: after a lost answer both can find the same shell |
 | The window is quit or restarted | The quit question counts the tab. The kept input is dropped. The saved tab is started again by the next window, or it finds the shell that `rustermd` started for it by the tab id |
 | A `tab send` or `msg send` by tab id names it | A plain shell tab makes the command wait for the shell, as for part B1. A resuming tab holds the text, as for #217. A command that names it by its name or number is refused with `has not started`, because it has no shell yet |
 
