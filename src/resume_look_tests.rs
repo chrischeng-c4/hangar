@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::claude_scan::{Pass, ScanOutcome};
-use crate::claude_session::ClaudeSessionInfo;
+use crate::claude_session::{for_process_tree_in, set_test_sessions_dir, ClaudeSessionInfo};
 use crate::profiles::{AuthSource, Binding, DEFAULT};
 use crate::resume_guard::tests::{both, first, ids, open, rusterm, tab, Home, Ids, PROFILE};
 use crate::resume_guard::transcripts_read_by_this_thread as reads;
@@ -581,14 +581,31 @@ fn a_stop_without_an_answer_can_forget_the_first_of_three() {
 // ----- other ways to the ids of a tab ---------------------------------------------
 
 /// The Claude that the shell `live` of the window shows. The shell is real, and
-/// what watches it finds none: so it is said again right before it counts.
-fn runs(sessions: &Sessions, live: SessionId, claude: Option<ClaudeSessionInfo>) {
+/// so is what watches it: it finds the same one, in a made-up folder.
+fn runs(home: &Home, sessions: &Sessions, live: SessionId, claude: Option<ClaudeSessionInfo>) {
     let live = sessions.live(live).unwrap();
+    let watched = home.root.join("watched/sessions");
+    let pid = live.pid().unwrap();
+    let file = watched.join(format!("{pid}.json"));
+    match &claude {
+        Some(info) => {
+            let text = serde_json::json!({ "sessionId": info.id, "name": info.name });
+            // In one step: a half written file is no conversation.
+            let half = watched.join("half");
+            std::fs::write(&half, text.to_string()).unwrap();
+            std::fs::rename(half, file).unwrap();
+        }
+        None => drop(std::fs::remove_file(file)),
+    }
+    assert_eq!(for_process_tree_in(pid, &watched), claude);
+    // Waits for a look that began before the file was there.
+    live.folder();
     *live.claude_slot().lock().unwrap() = claude;
 }
 
 /// A window whose first tab has a shell, and the disk below it.
 fn live_window(
+    home: &Home,
     tabs: Vec<Session>,
 ) -> (
     weave_desktop::testing::Harness,
@@ -599,7 +616,12 @@ fn live_window(
 ) {
     let (harness, state, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
     let mut tabs = tabs;
+    // What watches the shell takes its folder when the shell starts.
+    let watched = home.root.join("watched/sessions");
+    std::fs::create_dir_all(&watched).unwrap();
+    set_test_sessions_dir(Some(watched));
     let started = sessions.start_in(&tabs[0].tab_id, None, Some("home"), true, &binding(DEFAULT));
+    set_test_sessions_dir(None);
     let live = started.live.unwrap();
     tabs[0].live = Some(live);
     tabs[0].pinned = false;
@@ -626,11 +648,10 @@ fn a_tab_that_is_closed_meanwhile_keeps_its_ids_and_comes_back_with_them() {
     // The answer comes while it is closed, or after it came back.
     for closed in [true, false] {
         let tabs = vec![tab(Some("own"), Some("x")), tab(None, None)];
-        let (_harness, state, sessions, live, disk) = live_window(tabs);
-        runs(&sessions, live, Some(info("y", None)));
+        let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+        runs(&home, &sessions, live, Some(info("y", None)));
         see(state, &sessions, live);
         let before = reads();
-        runs(&sessions, live, Some(info("y", None)));
         close_first(state, &sessions);
         let entry = |h: &Rusterm| ids(&h.closed_tabs[0].session);
         assert_eq!(state.0.with(entry), both(Some("own"), Some("x")));
@@ -638,7 +659,6 @@ fn a_tab_that_is_closed_meanwhile_keeps_its_ids_and_comes_back_with_them() {
             state.1.update(|h| disk.catch_up(h));
             assert_eq!(state.0.with(entry), both(Some("y"), Some("own")));
         }
-        runs(&sessions, live, Some(info("y", None)));
         let back = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
         assert!(back.revived_live);
         state.1.update(|h| disk.catch_up(h));
@@ -654,8 +674,8 @@ fn a_conversation_that_the_close_finds_is_looked_for_too() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(Some("own"), Some("x")), tab(None, None)];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("y", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("y", None)));
     close_first(state, &sessions);
     state.1.update(|h| disk.catch_up(h));
     let entry = state.0.with(|h| ids(&h.closed_tabs[0].session));
@@ -669,7 +689,7 @@ fn a_tab_that_gets_a_new_shell_meanwhile_keeps_the_conversation_that_was_seen() 
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(None, None)];
-    let (_harness, state, sessions, _, disk) = live_window(tabs);
+    let (_harness, state, sessions, _, disk) = live_window(&home, tabs);
     let mut gone = window_of(None, Some("x"));
     state.1.update(|h| {
         std::mem::swap(&mut gone.looks, &mut h.looks);
@@ -699,8 +719,8 @@ fn the_answer_of_a_resume_waits_for_the_ids() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(None, Some("x")), tab(None, None)];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("new", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("new", None)));
     see(state, &sessions, live);
     let wait = Pending {
         tab_id: state.0.with(tab_id),
@@ -735,8 +755,8 @@ fn an_answer_of_a_resume_that_is_gone_stops_nothing() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(Some("own"), Some("x")), tab(None, None)];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("y", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("y", None)));
     see(state, &sessions, live);
     let id = state.0.with(tab_id);
     let told = Held::Found(Box::new((
@@ -775,8 +795,8 @@ fn a_closed_tab_keeps_what_another_one_is_about_to_leave() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(Some("own"), Some("x"))];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("new", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("new", None)));
     see(state, &sessions, live);
     state.1.update(|h| {
         h.closed_tabs.push(ClosedTab {
@@ -802,15 +822,13 @@ fn no_tab_loses_a_conversation_before_the_other_one_has_it() {
     let mut other = tab(Some("new"), None);
     other.live = Some(77);
     let tabs = vec![tab(Some("own"), Some("x")), other];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("new", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("new", None)));
     see(state, &sessions, live);
     let second = |h: &Rusterm| ids(&h.workspaces[0].sessions[1]);
-    runs(&sessions, live, Some(info("new", None)));
     crate::stop_check::settle(state, &sessions, live);
     assert_eq!(state.0.with(second), both(Some("new"), None));
     disk.answer(0);
-    runs(&sessions, live, Some(info("new", None)));
     looked(state, &sessions);
     assert_eq!(
         state.0.with(|h| ids(first(h))),
@@ -846,8 +864,8 @@ fn stop_all_waits_for_the_disk_and_then_goes_on() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(Some("own"), Some("x"))];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("y", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("y", None)));
     see(state, &sessions, live);
     stopping(state, Stop::Quit);
     checked(state, &sessions, 7, done());
@@ -867,8 +885,8 @@ fn stop_all_says_so_when_the_disk_does_not_answer() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(Some("own"), Some("x"))];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("new", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("new", None)));
     see(state, &sessions, live);
     stopping(state, Stop::Quit);
     checked(state, &sessions, 7, done());
@@ -906,8 +924,8 @@ fn a_stop_that_is_called_off_leaves_the_ids_alone() {
     let home = Home::new();
     chains(&home);
     let tabs = vec![tab(Some("own"), Some("x"))];
-    let (_harness, state, sessions, live, disk) = live_window(tabs);
-    runs(&sessions, live, Some(info("y", None)));
+    let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+    runs(&home, &sessions, live, Some(info("y", None)));
     see(state, &sessions, live);
     stopping(state, Stop::Quit);
     checked(state, &sessions, 7, done());
@@ -929,8 +947,8 @@ fn a_quit_waits_a_moment_for_the_disk() {
     chains(&home);
     for answers in [true, false] {
         let tabs = vec![tab(Some("own"), Some("x"))];
-        let (_harness, state, sessions, live, disk) = live_window(tabs);
-        runs(&sessions, live, Some(info("y", None)));
+        let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+        runs(&home, &sessions, live, Some(info("y", None)));
         see(state, &sessions, live);
         let question = disk.asked.borrow_mut().remove(0);
         let mailbox = Arc::clone(&disk.answers);
