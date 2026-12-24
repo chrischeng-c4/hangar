@@ -1599,6 +1599,9 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
         export PATH="$PWD:/usr/bin:/bin"
         stty -echo
         printf '\033]7501;app=claude-code:state=blocked\007'
+        # A shell that is resized while it starts this draws its line again and
+        # leaves out the line break.
+        printf '%s' '$ exec /bin/sh ./agent'
         printf '%s\n' "  ! /bin/sh ./login 'two words' && printf private" READY
         IFS= read -r cmd
         case "$cmd" in '!rusterm tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
