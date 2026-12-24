@@ -163,6 +163,39 @@ scheduler thread:
   can be set through `Settings`, so that tests do not depend on the real time or
   on the real `gh` and `glab`.
 
+### The window does not read the checkout itself (#298)
+
+`request` never waits for a program, but it reads `.git`, `HEAD`, `commondir` and
+`config` of the folder. One small file can take most of a second on a busy Mac.
+The window asked on each switch to a tab of an agent and each time an answer came
+in or expired, and with an answer in the cache it read all of that three times.
+
+Now one thread reads for the window (`PullWorker` in `src/pull_line.rs`):
+
+- The window names the folder and the branch that it shows, and goes on. While a
+  read is on its way only the newest name waits, so a disk that does not answer
+  holds one thread, and a fast walk over many tabs reads the first and the last.
+- One answer needs one read of the folder.
+- The answer that the lookup gave is kept for as long as the cache of the lookup
+  keeps it. So a tab that is shown again within that time has its line in the
+  first frame, without the disk. The folder is read again behind it, and the line
+  changes only when the answer is another one. An answer that was read
+  while the folder was on another branch than the window named is not shown again
+  in this way.
+- Until there is an answer the window shows what it shows while `gh` runs: the
+  line of the same folder and branch if it has one, and else nothing.
+- A request that finished, and an answer that expired, go to the thread and not
+  to the window. The window is woken when there is another line to show.
+- An answer that comes for a tab that is not shown any more is not shown. The
+  cache of the lookup has it, so the line comes after one read of the folder when
+  the tab is shown again.
+- A window that closes ends the lookup as before, and running programs with it.
+  When the disk holds the read at that moment, the window does not wait for it,
+  and the thread ends the lookup when the disk answers. If the whole app has quit
+  by then, a `gh` that ran is not stopped and ends by itself. It only reads.
+
+No text, color or place changes.
+
 ## Tests
 
 `tests/pull_request.rs` uses stub `gh` and `glab` programs and a fake clock.
