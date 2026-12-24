@@ -647,6 +647,26 @@ fn a_tab_that_took_up_its_second_conversation_has_no_notice_about_the_first() {
     assert_eq!(kept, both(Some("x"), Some("own")));
 }
 
+/// "Resume" of the notice, whose Claude then ends at the sign-in.
+#[test]
+fn a_resume_of_the_notice_loses_no_id_before_the_sign_in() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    for (id, other) in [("x", "own"), ("own", "x")] {
+        let mut two = tab(Some("own"), Some("x"));
+        two.live = Some(1);
+        let tab_id = two.tab_id.clone();
+        let mut shown = rusterm(vec![two]);
+        shown.profile.id = PROFILE.to_owned();
+        shown.resumes(&tab_id, id, id.to_owned());
+        shown.session_changed(1, None, None, Some(&seen(id)), false);
+        assert_eq!(ids(first(&shown)), both(Some(id), Some(other)));
+        shown.session_changed(1, None, None, None, false);
+        assert_eq!(ids(first(&shown)), both(Some(other), Some(id)));
+    }
+}
+
 /// A `claude --resume` of this conversation.
 fn seen(id: &str) -> crate::claude_session::ClaudeSessionInfo {
     crate::claude_session::ClaudeSessionInfo {

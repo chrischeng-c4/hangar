@@ -2524,7 +2524,7 @@ impl Rusterm {
         let session = &self.workspaces[ws].sessions[tab];
         if self.signed_in.contains(&id)
             || !self.may_ask_sign_in(&id, Instant::now())
-            || !self.shows_waiting(session, detected)
+            || !self.wants_sign_in(session, detected)
         {
             return;
         }
@@ -2540,6 +2540,11 @@ impl Rusterm {
             let ok = auth::Job::Check.execute(&binding).is_ok();
             tx.send((binding.profile_id, ok));
         });
+    }
+
+    /// Whether an id of the tab depends on the sign-in of its profile.
+    fn wants_sign_in(&self, tab: &Session, detected: Option<&ClaudeSessionInfo>) -> bool {
+        self.shows_waiting(tab, detected)
     }
 
     fn may_ask_sign_in(&self, profile: &str, now: Instant) -> bool {

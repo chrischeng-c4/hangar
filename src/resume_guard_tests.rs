@@ -630,6 +630,60 @@ fn two_ids_with_one_end_resume_it_once() {
     assert_eq!(resumed, ["y"]);
 }
 
+#[test]
+fn a_tab_that_loses_its_own_conversation_keeps_the_one_it_waits_for() {
+    let home = Home::new();
+    home.said("x");
+    home.said("y");
+    let shown = launched(vec![tab(Some("x"), None), tab(Some("x"), Some("y"))]);
+    assert_eq!(ids(first(&shown)), both(Some("x"), None));
+    assert_eq!(resumed_ids(&shown), ["x", "y"]);
+}
+
+/// What the check of a tab with two ids found, told by hand.
+fn told_of_two(profile: &str, typed: bool) -> Rusterm {
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    home.said("x");
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+    shown.start_every_tab(&sessions);
+    // Only now: a shell of a profile makes a folder in the real home folder.
+    shown.profile.id = profile.to_owned();
+    let mut wait = shown.pending_resume.pop().unwrap();
+    wait.binding.profile_id = profile.to_owned();
+    let sent = crate::resume_once::Found::Sent {
+        saved: "x".to_owned(),
+        end: "x".to_owned(),
+        waiting: Some("own".to_owned()),
+        typed,
+    };
+    shown.resume_confirmed(vec![(wait, sent)], &sessions);
+    shown
+}
+
+#[test]
+fn of_two_ids_none_is_lost_when_the_line_was_not_typed() {
+    let shown = told_of_two("default", false);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    assert!(first(&shown).resume_pending);
+}
+
+/// Rusterm resumed x, and its Claude ends at the sign-in.
+#[test]
+fn of_two_ids_none_is_lost_when_the_resumed_one_ends_before_the_sign_in() {
+    let shown = told_of_two(PROFILE, true);
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("own")));
+    let shown = after(shown, false, info("x", Some("x")));
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("own")));
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    // Without a sign-in to wait for, the user has ended it.
+    let shown = after(told_of_two("default", true), false, info("x", None));
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("own")));
+}
+
 fn closed(shown: &mut Rusterm, session: Session) {
     shown.closed_tabs.push(ClosedTab {
         workspace_name: "home".to_owned(),
@@ -961,6 +1015,108 @@ fn a_restart_of_the_window_keeps_both_ids_of_a_tab_that_took_up_the_second() {
     assert_eq!(ids(first(&next)), both(Some("x"), Some("own")));
     next = after(next, false, None);
     assert_eq!(ids(first(&next)), both(None, Some("own")));
+}
+
+/// `/resume` inside Claude: the process still names what it was started with.
+#[test]
+fn a_change_inside_claude_keeps_both_ids() {
+    let home = Home::new();
+    for id in ["own", "x", "fresh"] {
+        home.said(id);
+    }
+    let polled = |mut shown: Rusterm, id: &str, resumed: &str, want: Ids| {
+        for poll in 1..3 {
+            shown = after(shown, false, info(id, Some(resumed)));
+            assert_eq!(ids(first(&shown)), want, "{id} {resumed} {poll}");
+            let seen = info(id, Some(resumed));
+            assert!(!shown.is_outdated(1, None, None, seen.as_ref()));
+        }
+        shown
+    };
+    let own_waits = || both(Some("x"), Some("own"));
+    let x_waits = || both(Some("own"), Some("x"));
+    for started_with in ["own", "x"] {
+        let shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+        let shown = polled(shown, "x", started_with, own_waits());
+        let shown = polled(shown, "own", started_with, x_waits());
+        let shown = polled(shown, "x", started_with, own_waits());
+        // `/clear` ends x, and says nothing about the other one.
+        polled(
+            shown,
+            "fresh",
+            started_with,
+            both(Some("fresh"), Some("own")),
+        );
+    }
+    // A new window finds the tab after the change.
+    let shown = rusterm(vec![tab(Some("x"), Some("own"))]);
+    let shown = polled(shown, "x", "own", own_waits());
+    polled(shown, "fresh", "own", both(Some("fresh"), Some("own")));
+}
+
+#[test]
+fn a_waiting_id_that_was_cleared_away_goes_with_the_sign_in() {
+    let _home = Home::new();
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    for _ in 0..2 {
+        shown = after(shown, false, info("fresh", Some("x")));
+        assert_eq!(ids(first(&shown)), both(Some("fresh"), Some("x")));
+    }
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    let shown = after(shown, false, info("fresh", Some("x")));
+    assert_eq!(ids(first(&shown)), both(Some("fresh"), None));
+}
+
+/// The first answer can come before the user has signed in.
+#[test]
+fn the_sign_in_is_asked_again_while_the_taken_up_conversation_runs() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    let seen = info("x", Some("x"));
+    assert!(shown.wants_sign_in(first(&shown), seen.as_ref()));
+    let mut shown = after(shown, false, seen.clone());
+    shown.signed_in_answer(PROFILE.to_owned(), false);
+    assert!(shown.wants_sign_in(first(&shown), seen.as_ref()));
+    assert!(!shown.wants_sign_in(first(&shown), None));
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    assert!(!shown.wants_sign_in(first(&shown), seen.as_ref()));
+}
+
+#[test]
+fn an_id_that_comes_back_is_not_taken_from_another_tab() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x")), tab(None, None)]);
+    shown.profile.id = PROFILE.to_owned();
+    let mut shown = after(shown, false, info("x", Some("x")));
+    // Reopened meanwhile.
+    shown.workspaces[0].sessions[1].claude_session_id = Some("own".to_owned());
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+    let other = &shown.workspaces[0].sessions[1];
+    assert_eq!(ids(other), both(Some("own"), None));
+}
+
+/// The shells stop, and the values of Claude stay as they are.
+#[test]
+fn a_stop_changes_none_of_two_ids() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    for profile in ["default", PROFILE] {
+        for seen in [info("x", Some("x")), None] {
+            let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+            shown.profile.id = profile.to_owned();
+            shown.workspaces[0].sessions[0].live = Some(1);
+            shown.session_changed(1, None, None, seen.as_ref(), true);
+            assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+        }
+    }
 }
 
 #[test]
@@ -1779,12 +1935,20 @@ fn of_two_ids_its_own_is_resumed_when_the_newer_one_is_still_written() {
         let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
         let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
         shown.start_every_tab(&sessions);
+        // It writes all the time, so no look has to come at a certain moment.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = Arc::clone(&done);
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(WATCH / 4);
-            append(&path, &said("assistant"));
+            let line = format!("{}\n", said("assistant"));
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            while !ended.load(Ordering::SeqCst) {
+                file.write_all(line.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
         });
         super::test::WAITS.with(|waits| waits.set(0));
         asked(&mut shown, &sessions);
+        done.store(true, Ordering::SeqCst);
         writer.join().unwrap();
         assert_eq!(super::test::WAITS.with(std::cell::Cell::get), watched);
         assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
