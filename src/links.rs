@@ -1,7 +1,7 @@
 //! URL and file path link detection on terminal lines, and non-blocking open.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::input;
@@ -54,6 +54,8 @@ pub(crate) fn detect_shown_at(
                 return Some(target);
             }
         }
+        // [`Live`](crate::live::Live) knows whether its destination was shown.
+        Some(Link::Told { .. }) => return None,
         // Not opened, and nothing else is looked for in its text.
         None if program_link(shown, row, pos.column).is_some() => return None,
         None => {}
@@ -94,6 +96,12 @@ pub(crate) enum Link {
     },
     /// The first one that exists is meant.
     Files(Vec<FileLink>),
+    /// A link of the program's own whose text says something else. It opens only
+    /// after the window has shown where it goes.
+    Told {
+        to: Destination,
+        cells: Vec<LinkCells>,
+    },
 }
 
 impl FileLink {
@@ -341,19 +349,147 @@ fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<
     }
 }
 
-/// The OSC 8 link whose run is `index`, when the window may open it: the text
-/// of the link is the address itself. The destination is not shown yet, so a
-/// link with any other text is not opened.
-fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
-    let runs = &snapshot.links;
-    let uri = runs[index].uri.as_str();
-    if !(uri.starts_with("https://") || uri.starts_with("http://"))
-        || uri.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || is_invisible(c) || is_wide_punctuation(c)
-        })
+/// Where a link of the program's own goes, when its text says something else.
+/// The window shows `shown`, and a click opens that same string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Destination {
+    shown: String,
+    is_file: bool,
+}
+
+impl Destination {
+    pub fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    pub fn target(&self) -> LinkTarget {
+        if self.is_file {
+            LinkTarget::File {
+                path: PathBuf::from(&self.shown),
+                line: None,
+                column: None,
+            }
+        } else {
+            LinkTarget::Url(self.shown.clone())
+        }
+    }
+}
+
+/// The one string that is shown and opened for `uri`, or `None` when it is
+/// refused. Whether a file exists is not known here.
+pub(crate) fn destination(uri: &str) -> Option<Destination> {
+    // A browser reads a backslash as a slash, so the host can be another one.
+    let unsafe_ascii = |c: char| c.is_ascii_control() || matches!(c, ' ' | '\\');
+    if uri.chars().any(unsafe_ascii) {
+        return None;
+    }
+    if let Some(rest) = uri.strip_prefix("file://") {
+        let shown = file_path(rest)?;
+        return Some(Destination {
+            shown,
+            is_file: true,
+        });
+    }
+    let host_start = uri.find("://")? + "://".len();
+    if !matches!(&uri[..host_start], "https://" | "http://") {
+        return None;
+    }
+    let host_end = uri[host_start..]
+        .find(['/', '?', '#'])
+        .map_or(uri.len(), |at| host_start + at);
+    let host = &uri[host_start..host_end];
+    // No `@`, so no user name, and no `%`: a browser decodes it in a host.
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b);
+    if !host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[')
+        || !host.bytes().all(plain)
     {
         return None;
     }
+    let mut shown = uri[..host_end].to_owned();
+    for c in uri[host_end..].chars() {
+        if c.is_ascii_graphic() && !"\"<>^`{|}".contains(c) {
+            shown.push(c);
+        } else {
+            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                shown.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    Some(Destination {
+        shown,
+        is_file: false,
+    })
+}
+
+/// The decoded path of a `file://` address, from what follows the scheme.
+fn file_path(rest: &str) -> Option<String> {
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut left = path.bytes();
+    while let Some(byte) = left.next() {
+        bytes.push(if byte == b'%' {
+            let mut digit = || char::from(left.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            byte
+        });
+    }
+    let path = String::from_utf8(bytes).ok()?;
+    if has_unseen_character(&path)
+        || path.contains(is_right_to_left)
+        || path.ends_with(' ')
+        || can_ask_a_server(Path::new(&path))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+/// Whether only looking at `path` can mount a folder of a server that the path
+/// names. A path with `..` can lead there too, and so can the names that the
+/// start volume has for itself. No volume is looked at: `/net` on another one is
+/// refused too.
+fn can_ask_a_server(path: &Path) -> bool {
+    // As the disk compares names: without case, and `ſ` is an `s`.
+    let fold = |name: &str| name.to_uppercase().to_lowercase();
+    let mut names = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => return true,
+            Component::Normal(name) => names.push(fold(&name.to_string_lossy())),
+            _ => {}
+        }
+    }
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    loop {
+        names = match names.as_slice() {
+            ["system", "volumes", "data", rest @ ..] | ["volumes", _, rest @ ..] => rest.to_vec(),
+            _ => break,
+        };
+    }
+    matches!(names.first(), Some(&("net" | "network" | "home")))
+}
+
+/// A letter or a mark of a script that is written from right to left. The box
+/// would show its path in another order than it has.
+fn is_right_to_left(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'
+        | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+}
+
+/// The OSC 8 link whose run is `index`, when the window may open it. When the
+/// text of the link is the address itself, a click opens it at once. One with
+/// any other text opens only after its destination was shown.
+fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
+    let runs = &snapshot.links;
+    let uri = runs[index].uri.as_str();
+    let opens_unseen = (uri.starts_with("https://") || uri.starts_with("http://"))
+        && !uri.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || is_invisible(c) || is_wide_punctuation(c)
+        });
     let goes_on = |first: &LinkRun, next: &LinkRun| {
         (first.uri == next.uri)
             .then(|| broken_between(snapshot, first, next))
@@ -389,9 +525,6 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
             .map_or(0, |i| i + 1);
         line.glyphs[word].row.is_none() || (word == 0 && line.cut_start)
     });
-    if starts_outside {
-        return None;
-    }
     let broken = lines.iter().any(|line| {
         line.broken
             && line
@@ -418,10 +551,11 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
     let parts: Vec<String> = runs[from..=to].iter().map(text).collect::<Option<_>>()?;
     let one = parts.concat() == uri;
     let whole = one || (!wrapped && parts.iter().all(|part| part == uri));
-    if !whole || !stands_alone(snapshot, &runs[from], &runs[to], uri) {
-        return None;
-    }
-    let own = if one {
+    let is_the_address = opens_unseen
+        && !starts_outside
+        && whole
+        && stands_alone(snapshot, &runs[from], &runs[to], uri);
+    let own = if one || !is_the_address {
         &runs[from..=to]
     } else {
         &runs[index..=index]
@@ -431,10 +565,13 @@ fn linked_url(snapshot: &Snapshot, index: usize) -> Option<Link> {
         start: run.start,
         end: run.end,
     });
-    Some(Link::Url {
-        url: uri.to_owned(),
-        cells: cells.collect(),
-    })
+    let cells = cells.collect();
+    if is_the_address {
+        let url = uri.to_owned();
+        return Some(Link::Url { url, cells });
+    }
+    let to = destination(uri)?;
+    Some(Link::Told { to, cells })
 }
 
 /// Whether `next` goes on from `first` over a broken line: the terminal
@@ -666,7 +803,9 @@ pub(crate) fn open_with(
         LinkTarget::BangCommand(_) => return,
     };
     let mut command = Command::new(program);
+    // `open` takes an address for a file when its folder has one of that name.
     command
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2361,6 +2500,8 @@ mod tests {
     fn held(shown: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<Vec<LinkCells>> {
         match link_at(shown, cwd, row, column)? {
             Link::Url { cells, .. } => Some(cells),
+            // It opens only from the window, which shows its destination.
+            Link::Told { .. } => None,
             Link::Files(files) => {
                 let found = files.into_iter().find(|file| file.path.exists())?;
                 Some(found.cells)
@@ -2469,6 +2610,235 @@ mod tests {
             underlines(40, 8, root, &osc(long, long)),
             ["https://a.example/0123456789012345678901|234567890123456789"]
         );
+    }
+
+    /// The shown string is what the program that opens is given, for every
+    /// destination that is accepted.
+    #[test]
+    fn an_accepted_destination_is_shown_as_it_is_opened() {
+        let long = format!("https://a.example/{}", "x".repeat(2000));
+        for (uri, wanted) in [
+            ("https://a.example", "https://a.example"),
+            (
+                "http://a.example:8080/x?y=1&z=%2F#w",
+                "http://a.example:8080/x?y=1&z=%2F#w",
+            ),
+            ("https://127.0.0.1:3000/", "https://127.0.0.1:3000/"),
+            ("http://[::1]:3000/", "http://[::1]:3000/"),
+            ("http://localhost", "http://localhost"),
+            ("https://a_b.a-b.example?q", "https://a_b.a-b.example?q"),
+            ("https://xn--fsq.example/", "https://xn--fsq.example/"),
+            (long.as_str(), long.as_str()),
+            // An at sign after the host names no user.
+            ("https://a.example/@me?m=a@b", "https://a.example/@me?m=a@b"),
+            (
+                "https://a.example/中?中#中",
+                "https://a.example/%E4%B8%AD?%E4%B8%AD#%E4%B8%AD",
+            ),
+            (
+                "https://a.example/\u{202e}gpj",
+                "https://a.example/%E2%80%AEgpj",
+            ),
+            (
+                "https://a.example/a\u{200b}b",
+                "https://a.example/a%E2%80%8Bb",
+            ),
+            ("https://a.example/a\u{a0}b", "https://a.example/a%C2%A0b"),
+            (
+                "https://a.example/<\">^`{|}",
+                "https://a.example/%3C%22%3E%5E%60%7B%7C%7D",
+            ),
+        ] {
+            let to = destination(uri).unwrap_or_else(|| panic!("{uri:?} is refused"));
+            assert_eq!(to.shown(), wanted);
+            assert!(to.shown().bytes().all(|b| b.is_ascii_graphic()), "{uri:?}");
+            assert_eq!(to.target(), LinkTarget::Url(to.shown().to_owned()));
+        }
+        for (uri, wanted) in [
+            ("file:///etc/hosts", "/etc/hosts"),
+            ("file://localhost/etc/hosts", "/etc/hosts"),
+            ("file:///a%20b/%E4%B8%AD.md", "/a b/中.md"),
+            ("file:///a/中.md", "/a/中.md"),
+            ("file:///a/100%25%3F%23.md", "/a/100%?#.md"),
+            ("file:///network.txt", "/network.txt"),
+            ("file:///srv/net/x", "/srv/net/x"),
+            ("file:///srv/home/x", "/srv/home/x"),
+            ("file:///Volumes/USB/x", "/Volumes/USB/x"),
+        ] {
+            let to = destination(uri).unwrap_or_else(|| panic!("{uri:?} is refused"));
+            assert_eq!(to.shown(), wanted);
+            let path = PathBuf::from(to.shown());
+            let (line, column) = (None, None);
+            assert_eq!(to.target(), LinkTarget::File { path, line, column });
+        }
+    }
+
+    #[test]
+    fn a_destination_that_could_deceive_is_refused() {
+        for (why, uris) in [
+            ("over a limit", vec![""]),
+            (
+                "another scheme",
+                vec![
+                    "ftp://a.example/",
+                    "javascript:alert(1)",
+                    "ssh://a.example",
+                    "mailto:a@b.example",
+                    "x-man-page://ls",
+                    "HTTPS://a.example",
+                    "//a.example",
+                    "a.example",
+                    "/etc/hosts",
+                    "https:a.example",
+                    "https:/a.example",
+                ],
+            ),
+            (
+                "no host",
+                vec![
+                    "https://",
+                    "https:///a.example",
+                    "https://?a.example",
+                    "https://:80/",
+                ],
+            ),
+            (
+                "a user name",
+                vec![
+                    "https://good.example@evil.example",
+                    "https://a:b@evil.example/",
+                    "https://@evil.example/",
+                ],
+            ),
+            (
+                "a host that is not plain ASCII",
+                vec![
+                    "https://ex\u{430}mple.org/",
+                    "https://中.example/",
+                    "https://a\u{200b}.example/",
+                    "https://\u{202e}elpmaxe.a/",
+                    "https://\u{5d0}.example/",
+                    "https://good.example\u{3002}evil.example/",
+                    "https://good.example\u{2215}evil.example/",
+                    "https://good.example%2eevil.example/",
+                    "https://good.example%00.evil.example/",
+                ],
+            ),
+            (
+                "a backslash, a blank or a control character",
+                vec![
+                    "https://good.example\\.evil.example/",
+                    "https://a.example/a\\b",
+                    "https://a.example/a b",
+                    "https://a.example/a\nb",
+                    "https://a.example/a\u{7f}",
+                    "https://a.example/a\tb",
+                    "file:///a b",
+                    "file:///a\\b",
+                    "file:///a\nb",
+                ],
+            ),
+            (
+                "another host",
+                vec![
+                    "file://a.example/etc/hosts",
+                    "file://127.0.0.1/etc/hosts",
+                    "file://localhost.a/x",
+                ],
+            ),
+            (
+                "no absolute path",
+                vec![
+                    "file://",
+                    "file://localhost",
+                    "file:etc/hosts",
+                    "file:/etc/hosts",
+                ],
+            ),
+            (
+                "a part that is no path",
+                vec!["file:///a?b", "file:///a#L4"],
+            ),
+            ("not UTF-8", vec!["file:///a%FF", "file:///a%E4%B8"]),
+            (
+                "no escape",
+                vec!["file:///a%", "file:///a%2", "file:///a%zz", "file:///a%+1"],
+            ),
+            (
+                "a character that is not seen",
+                vec![
+                    "file:///a%00",
+                    "file:///a%0Ab",
+                    "file:///a%1Bb",
+                    "file:///a%E2%80%AEb",
+                    "file:///a%E2%80%8Bb",
+                    "file:///a%C2%A0b",
+                    "file:///a%20",
+                    "file:///a\u{202e}b",
+                    "file:///a%C2%85b",
+                ],
+            ),
+            (
+                "a path that is written from right to left",
+                vec![
+                    "file:///a/%D7%90.md",
+                    "file:///a/%D8%A7%D8%A8/b.md",
+                    "file:///a/%F0%90%B4%80",
+                    "file:///a/\u{fe8d}",
+                ],
+            ),
+            (
+                "a path that can ask a server",
+                vec![
+                    "file:///net/a.example/x",
+                    "file:///Network/x",
+                    "file:////net/a.example",
+                    "file:///./net/a",
+                    "file:///NET/a",
+                    "file:///%6Eet/a",
+                    "file:///net",
+                    "file:///etc/../net/a",
+                    "file:///System/Volumes/Data/net/a",
+                    "file:///system/VOLUMES/data/Net/a",
+                    "file:///home/a.example/x",
+                    "file:///HOME",
+                    "file:///Volumes/Macintosh%20HD/net/a",
+                    "file:///volumes/Macintosh%20HD/System/Volumes/Data/home/a",
+                    // Letters that a disk without case takes for K and S.
+                    "file:///Networ%E2%84%AA/x",
+                    "file:///%C5%BFystem/Volumes/Data/net/a",
+                ],
+            ),
+        ] {
+            for uri in uris {
+                assert_eq!(destination(uri), None, "{why}: {uri:?}");
+            }
+        }
+    }
+
+    /// `open` takes an address for a file when there is one with that name in its
+    /// folder.
+    #[test]
+    fn the_program_that_opens_runs_in_a_folder_without_such_files() {
+        let dir = scratch_dir("open-folder");
+        let (program, record) = (dir.join("open"), dir.join("folder"));
+        let script = format!("#!/bin/sh\npwd > '{}'\n", record.display());
+        std::fs::write(&program, script).unwrap();
+        let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, may_run).unwrap();
+        let target = LinkTarget::Url("https://a.example/".to_owned());
+        open_with(&program, &target, || {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let folder = loop {
+            let folder = std::fs::read_to_string(&record).unwrap_or_default();
+            if folder.ends_with('\n') {
+                break folder;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(folder, "/\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Text right against a link of the program: the link opens nothing. A
