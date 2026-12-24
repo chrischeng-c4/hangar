@@ -978,6 +978,65 @@ mod tests {
         }
     }
 
+    /// A tab whose screen does not say where the cursor is after `writes`
+    /// writes.
+    struct NoCursor {
+        tab: Model,
+        writes: usize,
+    }
+
+    impl Tab for NoCursor {
+        fn look(&mut self) -> io::Result<Now> {
+            let mut now = self.tab.look()?;
+            if self.tab.writes.len() >= self.writes {
+                Arc::make_mut(&mut now.screen).cursor_cell = None;
+            }
+            Ok(now)
+        }
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.tab.write(bytes)
+        }
+        fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            self.tab.pause(pause)
+        }
+        fn now(&self) -> Instant {
+            self.tab.now()
+        }
+        fn half_written(&self) -> bool {
+            self.tab.half_written()
+        }
+        fn at_prompt(&mut self) -> bool {
+            self.tab.at_prompt()
+        }
+        fn to_bottom(&mut self) {
+            self.tab.to_bottom();
+        }
+    }
+
+    #[test]
+    fn enter_is_not_pressed_when_the_screen_does_not_say_where_the_cursor_is() {
+        for draft in ["", "my draft"] {
+            for writes in 0..3 {
+                let claude = match draft {
+                    "" => FakeClaude::default(),
+                    draft => FakeClaude::with_draft(draft),
+                };
+                // The Enter is the second write, or the third behind a stash.
+                let enter = if draft.is_empty() { 1 } else { 2 };
+                if writes > enter {
+                    continue;
+                }
+                let tab = Model::new(claude);
+                let mut tab = NoCursor { tab, writes };
+                let answer = try_now(&mut tab, &message("hi"));
+                let what = format!("{draft:?}, {writes}: {answer:?}");
+                assert!(matches!(answer, Answer::Not { .. }), "{what}");
+                assert!(tab.tab.claude.sent.is_empty(), "{what}");
+                assert!(!tab.tab.writes.iter().any(|w| w == ENTER), "{what}");
+            }
+        }
+    }
+
     /// What the user typed right before is not on the screen yet.
     #[test]
     fn the_last_keys_of_the_user_are_not_sent_with_the_message() {
