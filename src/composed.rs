@@ -289,3 +289,42 @@ impl Composed {
             .foreground(Color(0, 0, 0, 0))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "看一下" behind a prompt, with a part that an input method should not
+    /// name so.
+    fn named(from: usize, to: usize) -> Composed {
+        let screen = CellGrid::new(10, 2, vec![blank(); 20]).unwrap();
+        let composition = Composition {
+            text: "看一下".to_owned(),
+            selection: Some((from, to)),
+            replacement: 0..0,
+        };
+        Composed::over(&screen, &composition, (2, 0), false)
+    }
+
+    /// Nothing is marked that is not in the part, and the cursor is where the
+    /// part starts, or behind the text.
+    #[test]
+    fn a_named_part_that_is_wrong_marks_no_other_text() {
+        for (from, to, part, cursor) in [
+            // The wrong way round.
+            (6, 3, None, 6),
+            // Past the end of the text, partly and as a whole.
+            (6, 99, Some((0, 6, 8)), 6),
+            (50, 99, None, 8),
+            // Not at the start of a character.
+            (4, 9, Some((0, 6, 8)), 6),
+        ] {
+            let composed = named(from, to);
+            let grid = &composed.grid;
+            assert_eq!(grid.text().trim_end(), "  看一下", "{from}..{to}");
+            assert_eq!(composed.named, Vec::from_iter(part), "{from}..{to}");
+            let drawn = grid.cursor_state().unwrap();
+            assert_eq!((drawn.column, drawn.row), (cursor, 0), "{from}..{to}");
+        }
+    }
+}
