@@ -1424,3 +1424,16 @@ fn the_variables_of_the_old_app_are_forgotten() {
     );
     assert!(rusterm::old_install::inherited(given(), &OLD, &OLD).is_empty());
 }
+
+#[test]
+fn the_start_of_a_process_is_known_only_when_the_table_says_it() {
+    let mut table = Table::default();
+    table.add(2000, 1, &["/bin/zsh"]);
+    table.add(2001, 1, &["/usr/bin/sudo"]).started_us = 0;
+    assert_eq!(table.start(2000), Some(1_002_000));
+    // One of another user, and one that is not there.
+    assert_eq!(table.start(2001), None);
+    assert_eq!(table.start(2002), None);
+    table.unreadable = true;
+    assert_eq!(table.start(2000), None);
+}
