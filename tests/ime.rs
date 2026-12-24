@@ -261,6 +261,8 @@ fn the_exit_of_the_shell_leaves_the_preedit_harmless() {
     // Nothing ends the composition: the input method still has it.
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     assert!(window.composing() && shows_preedit(&window, 0));
+    // A program that ended takes no keys, so there is no cursor.
+    assert_eq!(window.grid().cursor_state(), None);
     // The notice takes some rows, so the blank end of the screen is left out.
     // The preedit goes away with the commit, and nothing comes for it.
     let screen = window.grid().text().replace(PREEDIT, "");

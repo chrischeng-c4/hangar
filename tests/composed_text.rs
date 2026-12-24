@@ -5,9 +5,11 @@
 
 mod support;
 
+use std::time::Duration;
+
 use support::*;
 use surface::{Cell, CellCursorShape, CellFlags, CellGrid, Color, Rect};
-use surface_app::{ImeEvent, Modifiers, ScrollInput};
+use surface_app::{GesturePhase, ImeEvent, MagnifyInput, Modifiers, ScrollInput};
 
 /// The colors of the theme (`src/look.rs`, which is private).
 const FOREGROUND: Color = Color::rgb(0xe1, 0xe8, 0xec);
@@ -473,6 +475,26 @@ fn the_characters_stay_in_their_cells_over_the_end_of_a_row() {
     }
 }
 
+/// At the bottom the text is drawn higher, and the terminal scrolls by as many
+/// rows when it gets the text.
+#[test]
+fn the_characters_stay_in_their_cells_when_the_terminal_scrolls() {
+    let mut window = near_the_end(5, 0, "$");
+    let (start, row) = cursor(&window);
+    let text = "並加上重試";
+    window.preedit(text);
+    let composed = window.grid();
+    confirm(&mut window, text);
+    let grid = window.see("上重試");
+    for (row, from, part) in [(row - 1, start, "並加"), (row, 0, "上重試")] {
+        assert_eq!(
+            columns_of(&grid, row, from, part),
+            columns_of(&composed, row, from, part)
+        );
+    }
+    assert_eq!(cursor(&window), (6, row));
+}
+
 /// Nothing is sent before Enter, and then only the confirmed text.
 #[test]
 fn only_the_confirmed_text_is_sent() {
@@ -597,4 +619,81 @@ fn text_composed_in_the_history_is_at_the_top_left() {
     assert_eq!(cursor(&window), (2, 0));
     window.ime(ImeEvent::Cancel);
     assert_eq!(window.grid(), before);
+}
+
+/// The buttons of a command look for another free row, as they do when the
+/// program writes at the end of the row of the command.
+#[test]
+fn the_buttons_of_a_command_do_not_cover_the_text() {
+    let mut window = near_the_end(4, 0, "\\033[A  ! echo demo");
+    let place = |window: &Window| {
+        let runtime = window.runtime();
+        let id = runtime.dom().by_id("bang-overlay-0-0").expect("buttons");
+        let bounds = runtime.computed().unwrap().nodes[id.index()].bounds;
+        ((bounds.y - window.origin_of(0).1) / CELL.1).floor() as u32
+    };
+    let (_, row) = cursor(&window);
+    assert_eq!(place(&window), row - 1);
+    // It is drawn one row higher, at the end of the row of the command.
+    window.preedit("一二三");
+    assert_eq!(place(&window), row);
+    window.ime(ImeEvent::Cancel);
+    assert_eq!(place(&window), row - 1);
+}
+
+#[test]
+fn another_size_of_the_font_or_the_window_keeps_the_text_in_the_cells() {
+    let mut window = prompt();
+    compose(&mut window, "看一下", Some((3, 6)));
+    // The shortcuts for it belong to the input method now, a pinch does not.
+    let (x, y) = window.origin_of(0);
+    let pinch = |window: &mut Window, delta| {
+        for (phase, delta) in [(GesturePhase::Started, delta), (GesturePhase::Ended, 0.)] {
+            let input = MagnifyInput {
+                position: (x + 50., y + 50.),
+                delta,
+                phase,
+            };
+            window.runtime_mut().dispatch_magnify(input).unwrap();
+        }
+        window.draw();
+        window.draw();
+    };
+    pinch(&mut window, 0.3);
+    let grid = window.grid();
+    assert!(grid.row_height() > CELL.1, "{}", grid.row_height());
+    assert_eq!(grid.text().trim_end(), "> 看一下");
+    let line = thick(&window)[0];
+    assert_eq!((line.y / grid.row_height()).floor(), 0.);
+    let width = line.width / 2.;
+    assert!((line.x - 4. * width).abs() < 0.01, "{line:?}");
+    let caret = window.caret().x - window.origin_of(0).0;
+    assert!((caret - 4. * width).abs() < 0.01, "{caret}");
+
+    pinch(&mut window, -0.3);
+    window.resize(900., 500.);
+    assert_eq!(window.grid().text().trim_end(), "> 看一下");
+    assert_eq!(marked(&window.grid(), 0), [4, 5]);
+    assert_eq!(candidates(&window), (4., 0.));
+}
+
+#[test]
+fn a_tab_that_closes_while_text_is_composed_leaves_nothing() {
+    let script = "printf '> '; read line; read x";
+    let mut window = Window::tabs_with_undo_grace(&[script, script], Duration::ZERO);
+    window.see(">");
+    window.chord("t");
+    window.wait("second tab", |w| w.grid_of(1).text().contains('>'));
+    window.ime_for(
+        "terminal-input-1",
+        ImeEvent::Preedit {
+            text: "看一下".into(),
+            selection: Some((9, 9)),
+        },
+    );
+    assert!(window.grid_of(1).text().contains("看一下"));
+    window.press("close-1");
+    window.wait("the first tab", |w| w.has("terminal-grid-0"));
+    assert_eq!(window.grid().text().trim_end(), ">");
+    assert!(!window.composing());
 }
