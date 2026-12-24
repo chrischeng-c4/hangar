@@ -238,6 +238,7 @@ A window that has ended the terminals of its closed tabs and stays open all the 
 Limits:
 
 - A tab that is reopened right before a crash can still be named as closed, and its terminal is then ended. The layout without the name is sent when the reopening begins, before the tab is shown and without a delay, so this takes a crash within the time of that one message (about a millisecond, longer when `rustermd` is late).
+- When `rustermd` takes longer than the 1 s, the terminal that it was asked to end last is shown and can still end a little later.
 - After a crash, a closed tab comes back when it had got a new tab id, because its terminal still has the old one.
 - A closed tab comes back when neither the close nor a layout with its name reached `rustermd`, and after a crash before the file was written (at most 1 s after the close).
 
