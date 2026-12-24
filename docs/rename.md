@@ -498,7 +498,7 @@ The guard is therefore a new question to the code that follows conversations tod
    - The start fits the file: the file counts.
    - It does not fit: the file is as good as absent in this look. It holds nothing, and it does not hide what the process that has the id now was started with.
    - It is not known: the file counts, and the arguments of the process count too. If they open a conversation that cannot be told, the answer is unknown.
-   - A living process whose file does not count for certain and whose arguments cannot be read counts as one that shows a conversation that cannot be told. One that says neither its start nor its arguments nor its folder has ended.
+   - A living process whose file does not count for certain and whose arguments cannot be read counts as one that shows a conversation that cannot be told. One that, asked then, says neither its start nor its folder has ended and leaves no doubt.
 3. The answer:
 
 | Answer | When | What happens |

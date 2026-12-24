@@ -475,7 +475,7 @@ impl Guard {
         for pid in without {
             let args = self.args(pid);
             let doubt = self.doubts.get(&pid).copied();
-            if args.is_empty() && self.may_live(pid, doubt) {
+            if args.is_empty() && doubt.is_some() && self.lives(pid) {
                 unsure.push(pid);
             }
             if !opens(&args) {
@@ -562,14 +562,9 @@ impl Guard {
         })
     }
 
-    /// Whether a process that has a file which may not be its own still runs, as
-    /// far as it answers. One that has ended says nothing at all.
-    fn may_live(&self, pid: u32, doubt: Option<Doubt>) -> bool {
-        match doubt {
-            Some(Doubt::Another) => true,
-            Some(Doubt::NotKnown) => self.processes.cwd(pid).is_some(),
-            None => false,
-        }
+    /// Whether the process still answers. One that has ended says nothing.
+    fn lives(&self, pid: u32) -> bool {
+        self.processes.start(pid).is_some() || self.processes.cwd(pid).is_some()
     }
 
     /// Whether `pid` is unsure in each of the folders `at`.
