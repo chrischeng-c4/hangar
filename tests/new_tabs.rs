@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use support::slow_app::{command, empty_home, grid, wait, App, PROMPT};
 use support::slow_daemon::Cut;
 use support::{Window, PATIENCE};
-use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_app::{Event, ImeEvent, Key, KeyPress, Modifiers};
 use surface_platform::Clipboard;
 
 const LATE: Duration = Duration::from_secs(2);
@@ -186,6 +186,60 @@ fn tabs(app: &mut App) -> Vec<Value> {
         .clone()
 }
 
+/// The number of the shell of the shown tab. Shells that are asked for at the
+/// same time get their numbers in any order.
+fn shown_shell(app: &mut App) -> u64 {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let all = tabs(app);
+        let shown = all.iter().find(|tab| tab["active"] == true);
+        if let Some(id) = shown.and_then(|tab| tab["session_id"].as_u64()) {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "no shell: {all:?}");
+        app.serve(Duration::from_millis(10));
+    }
+}
+
+fn ime(app: &mut App, event: ImeEvent) {
+    let runtime = app.harness.runtime_mut();
+    let id = runtime.focused().expect("a field").to_owned();
+    let event = Event::ImeFor { id, event };
+    assert!(runtime.dispatch(event).expect("the event"), "not taken");
+    app.harness.draw();
+}
+
+fn compose(app: &mut App, text: &str) {
+    let selection = Some((text.len(), text.len()));
+    let text = text.to_owned();
+    ime(app, ImeEvent::Preedit { text, selection });
+}
+
+fn composes(app: &App) -> bool {
+    let runtime = app.harness.runtime();
+    runtime
+        .input_snapshot()
+        .is_some_and(|input| input.composing)
+}
+
+/// The lines that the tab `id` got, in their order.
+fn got(app: &App, id: u64) -> Vec<String> {
+    // Before its shell is there, a tab has no lines.
+    let lines = app.direct.tail_lines(id, 50).unwrap_or_default();
+    let got = lines.iter().filter_map(|line| line.strip_prefix("got-"));
+    got.map(|line| line.trim_end().to_owned()).collect()
+}
+
+fn gets(app: &mut App, id: u64, want: &[&str]) {
+    let deadline = Instant::now() + PATIENCE;
+    while got(app, id).len() < want.len() {
+        assert!(Instant::now() < deadline, "{:?}", got(app, id));
+        app.serve(Duration::from_millis(10));
+    }
+    app.serve(Duration::from_millis(200));
+    assert_eq!(got(app, id), want);
+}
+
 #[test]
 fn cmd_t_shows_a_starting_tab_and_keeps_what_is_typed() {
     let mut app = open("new-key");
@@ -200,9 +254,10 @@ fn cmd_t_shows_a_starting_tab_and_keeps_what_is_typed() {
     });
     never_got(&app, 0, "abc");
     app.daemon.release();
-    arrives(&mut app, 3, "abc");
-    arrives(&mut app, 3, "second");
-    for other in [0, 1, 2] {
+    let new = shown_shell(&mut app);
+    arrives(&mut app, new, "abc");
+    arrives(&mut app, new, "second");
+    for other in (0..4).filter(|id| *id != new) {
         never_got(&app, other, "abc");
         never_got(&app, other, "second");
     }
@@ -215,7 +270,8 @@ fn the_add_button_does_the_same() {
     three_at_once("the + button", &mut app, |app| activate(app, "new-session"));
     type_line(&mut app, "mouse");
     app.daemon.release();
-    arrives(&mut app, 3, "mouse");
+    let new = shown_shell(&mut app);
+    arrives(&mut app, new, "mouse");
     never_got(&app, 0, "mouse");
 }
 
@@ -244,13 +300,12 @@ fn a_new_workspace_keeps_what_is_typed() {
     let other = folder.sub("made");
     app.daemon.hold(&ALL, LATE);
     activate(&mut app, "new-workspace");
-    for key in [Modifiers {
+    let meta = Modifiers {
         meta: true,
         ..Modifiers::default()
-    }] {
-        let press = KeyPress::new(Key::Character("a".into()), key);
-        app.harness.runtime_mut().key(&press).expect("select all");
-    }
+    };
+    let press = KeyPress::new(Key::Character("a".into()), meta);
+    app.harness.runtime_mut().key(&press).expect("select all");
     type_text(&mut app, &other);
     let dialog = "new-workspace-dialog";
     let made = requests_here(|| {
@@ -279,9 +334,7 @@ fn a_reopened_tab_keeps_what_is_typed() {
     for _ in 0..3 {
         new_tab(&mut app);
     }
-    wait(&mut app.harness, "the fourth tab", |h| {
-        grid(h, 3).contains("ready")
-    });
+    shells_become(&mut app, 4);
     for id in [1, 2, 3] {
         app.call("tab.close", json!({"session_id": id, "force": true}));
     }
@@ -293,7 +346,8 @@ fn a_reopened_tab_keeps_what_is_typed() {
     app.harness.draw();
     type_line(&mut app, "back");
     app.daemon.release();
-    arrives(&mut app, 6, "back");
+    let new = shown_shell(&mut app);
+    arrives(&mut app, new, "back");
     never_got(&app, 0, "back");
     assert_eq!(tabs(&mut app).len(), 4);
 }
@@ -422,11 +476,13 @@ fn two_new_tabs_each_get_their_own_keys() {
     new_tab(&mut app);
     type_line(&mut app, "two");
     app.daemon.release();
-    arrives(&mut app, 2, "two");
+    let two = shown_shell(&mut app);
+    arrives(&mut app, two, "two");
     command(&mut app.harness, "[", true);
-    arrives(&mut app, 1, "one");
-    never_got(&app, 1, "two");
-    never_got(&app, 2, "one");
+    let one = shown_shell(&mut app);
+    arrives(&mut app, one, "one");
+    never_got(&app, one, "two");
+    never_got(&app, two, "one");
     never_got(&app, 0, "one");
     never_got(&app, 0, "two");
 }
@@ -502,37 +558,212 @@ fn a_tab_that_is_reopened_while_its_first_shell_is_on_its_way_has_one_shell() {
     assert_eq!(tabs(&mut app).len(), 2);
 }
 
+/// The answer finds the tab by its id, wherever it is by then.
 #[test]
-fn a_tab_that_is_moved_while_it_starts_still_gets_its_keys() {
-    let folder = Folder::new();
+fn a_tab_that_is_moved_or_whose_workspace_is_renamed_still_gets_its_keys() {
     let mut app = open("new-moved");
-    let params = json!({"name": "other", "folder": folder.sub("o"), "select": false});
-    app.call("workspace.create", params);
-    app.settle();
     app.daemon.hold(&["spawn_session"], LATE);
     new_tab(&mut app);
     type_line(&mut app, "moved");
-    let all = tabs(&mut app);
-    let id = all
-        .iter()
-        .find(|tab| tab["session_id"].is_null())
-        .map(|tab| tab["tab_id"].clone())
-        .expect("the starting tab");
-    app.call("tab.move", json!({"session_id": id, "workspace": "other"}));
+    let id = tabs(&mut app)[1]["tab_id"].clone();
+    app.call("tab.move", json!({"session_id": id, "index": 0}));
+    let named = json!({"workspace": "home", "name": "other"});
+    app.call("workspace.update", named);
     app.daemon.release();
-    shells_become(&mut app, 3);
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        app.serve(Duration::from_millis(50));
-        let lines = app.direct.tail_lines(2, 20).expect("tail");
-        if lines.iter().any(|l| l == "got-moved") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{lines:?}");
-    }
+    gets(&mut app, 1, &["moved"]);
     let all = tabs(&mut app);
-    let tab = all.iter().find(|tab| tab["tab_id"] == id).expect("the tab");
-    assert_eq!(tab["workspace"], "other");
+    assert_eq!(
+        (&all[0]["tab_id"], &all[0]["workspace"]),
+        (&id, &json!("other"))
+    );
+    assert_eq!(all[0]["session_id"], 1);
+    never_got(&app, 0, "moved");
+}
+
+/// It has no number and its name is refused, until its shell is there.
+#[test]
+fn a_text_for_the_name_of_a_starting_tab_is_refused_and_not_typed() {
+    let folder = Folder::new();
+    let mut app = open("new-name");
+    let params = json!({"name": "place", "folder": folder.sub("alone")});
+    app.call("workspace.create", params);
+    app.settle();
+    app.daemon.hold(&["spawn_session"], LATE);
+    command(&mut app.harness, "w", false);
+    app.harness.draw();
+    type_line(&mut app, "typed");
+    let to = json!({"target": "place:alone", "text": "sent"});
+    let asked = app.begin("tab.send", to.clone());
+    let error = app.end(&asked).expect_err("no shell yet");
+    assert!(error.contains("has not started"), "{error}");
+    app.daemon.release();
+    gets(&mut app, 2, &["typed"]);
+    app.call("tab.send", to);
+    gets(&mut app, 2, &["typed", "sent"]);
+}
+
+/// "你" with the empty preedit that the host sends before a commit.
+fn commit(app: &mut App) {
+    compose(app, "ㄋㄧˇ");
+    compose(app, "");
+    ime(app, ImeEvent::Commit("你".into()));
+}
+
+#[test]
+fn committed_text_is_kept_in_its_place_between_the_keys() {
+    let mut app = open("new-ime");
+    app.daemon.hold(&["spawn_session"], LATE);
+    new_tab(&mut app);
+    type_text(&mut app, "a");
+    commit(&mut app);
+    type_text(&mut app, "b");
+    compose(&mut app, "ㄏㄠˇ");
+    ime(&mut app, ImeEvent::Cancel);
+    type_line(&mut app, "c");
+    app.daemon.release();
+    gets(&mut app, 1, &["a你bc"]);
+}
+
+/// The user is in the middle of a word and has not done anything to end it.
+#[test]
+fn a_composition_goes_on_when_the_shell_arrives() {
+    for cancelled in [false, true] {
+        let mut app = open("new-ime-late");
+        app.daemon.hold(&["spawn_session"], LATE);
+        new_tab(&mut app);
+        type_text(&mut app, "a");
+        compose(&mut app, "ㄋㄧ");
+        app.daemon.release();
+        wait(&mut app.harness, "the shell", |h| {
+            grid(h, 1).contains("ready")
+        });
+        app.settle();
+        app.harness.draw();
+        assert!(composes(&app), "the composition was ended");
+        compose(&mut app, "ㄋㄧˇ");
+        if cancelled {
+            ime(&mut app, ImeEvent::Cancel);
+        } else {
+            compose(&mut app, "");
+            ime(&mut app, ImeEvent::Commit("你".into()));
+        }
+        type_line(&mut app, "b");
+        gets(&mut app, 1, &[if cancelled { "ab" } else { "a你b" }]);
+        // The keyboard is where it is in every tab.
+        type_line(&mut app, "next");
+        assert_eq!(count(&grid(&app.harness, 0), "got-next"), 0);
+        gets(
+            &mut app,
+            1,
+            &[if cancelled { "ab" } else { "a你b" }, "next"],
+        );
+    }
+}
+
+/// A composition belongs to the tab in which it began.
+#[test]
+fn a_composition_does_not_go_to_another_tab() {
+    let mut app = open("new-ime-other");
+    app.daemon.hold(&["spawn_session"], LATE);
+    new_tab(&mut app);
+    compose(&mut app, "ㄋㄧˇ");
+    let first = tabs(&mut app)[0]["tab_id"].clone();
+    app.call("tab.focus", json!({"session_id": first}));
+    app.harness.draw();
+    assert!(!composes(&app));
+    type_line(&mut app, "here");
+    gets(&mut app, 0, &["here"]);
+    app.daemon.release();
+    shells_become(&mut app, 2);
+    assert_eq!(got(&app, 1), [""; 0]);
+}
+
+/// The window has heard of the shell and has not drawn it yet, too.
+#[test]
+fn no_key_is_lost_while_the_shell_arrives() {
+    let mut app = open("new-between");
+    for id in 1..5 {
+        app.daemon.hold(&["spawn_session"], LATE);
+        new_tab(&mut app);
+        let mut typed = String::new();
+        // A line of the terminal has room for all of them.
+        for n in 0..70 {
+            if n == 10 {
+                app.daemon.release();
+            }
+            let key = char::from(b'a' + (n % 26) as u8).to_string();
+            let runtime = app.harness.runtime_mut();
+            runtime.dispatch(Event::Text(key.clone())).expect("text");
+            typed.push_str(&key);
+            app.harness.take_wake(Duration::from_millis(1));
+        }
+        press_key(&mut app, Key::Enter);
+        gets(&mut app, id, &[&typed]);
+    }
+}
+
+/// Both starts lose their answer and find the newest shell of this tab.
+#[test]
+fn a_shell_that_two_starts_of_one_tab_found_is_not_closed() {
+    for _ in 0..3 {
+        let mut app = open("new-shared");
+        app.daemon.hold(&["spawn_session", "status"], PATIENCE);
+        for _ in 0..2 {
+            app.daemon.cut("spawn_session", Cut::After);
+        }
+        let before = app.daemon.asked("spawn_session", None);
+        let looks = app.daemon.asked("status", None);
+        new_tab(&mut app);
+        command(&mut app.harness, "w", false);
+        command(&mut app.harness, "t", true);
+        app.harness.draw();
+        type_line(&mut app, "back");
+        let deadline = Instant::now() + PATIENCE;
+        while app.daemon.asked("spawn_session", None) < before + 2 {
+            assert!(Instant::now() < deadline, "not asked twice");
+            app.serve(Duration::from_millis(5));
+        }
+        // Both shells run before one of the starts looks for its own.
+        app.daemon.release();
+        app.daemon.hold(&["status"], PATIENCE);
+        while app.daemon.asked("status", None) < looks + 2 || shells(&app) < 3 {
+            assert!(Instant::now() < deadline, "no two looks");
+            app.serve(Duration::from_millis(5));
+        }
+        app.daemon.release();
+        let id = shown_shell(&mut app);
+        gets(&mut app, id, &["back"]);
+        app.serve(Duration::from_millis(500));
+        type_line(&mut app, "alive");
+        gets(&mut app, id, &["back", "alive"]);
+    }
+}
+
+/// The tab of a shell that is closed while its temporary terminal is open: the
+/// terminal goes too, and it was the last tab.
+#[test]
+fn closing_a_tab_with_its_temporary_terminal_does_not_wait() {
+    let mut app = open("new-tty");
+    let run = json!({"argv": ["/bin/sh", "-c", "read x"], "cwd": "/", "caller": 0});
+    let terminal = app.begin("tty.run", run);
+    wait(&mut app.harness, "the terminal", |h| {
+        h.runtime().dom().by_id("session-1").is_some()
+    });
+    activate(&mut app, "session-0");
+    app.settle();
+    app.daemon.hold(&ALL, LATE);
+    at_once("⌘W with a terminal", || {
+        command(&mut app.harness, "w", false)
+    });
+    app.harness.draw();
+    assert!(shown_starting(&app));
+    type_line(&mut app, "next");
+    app.daemon.release();
+    let result = app.end(&terminal).expect("an answer");
+    assert_eq!(result["cancelled"], true);
+    let id = shown_shell(&mut app);
+    gets(&mut app, id, &["next"]);
+    assert_eq!(tabs(&mut app).len(), 1);
 }
 
 #[test]
