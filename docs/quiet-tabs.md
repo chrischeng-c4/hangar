@@ -1,6 +1,6 @@
 # Fold quiet tabs
 
-**Status: variant A approved by the user on 2026-12-24. No code yet:** it starts after #220 and #266, which change the same keys and the same places in `src/view.rs`. Planned for the version after 0.9.0. Issue: [#279](https://github.com/chrischeng-c4/rusterm/issues/279), the first step of [#277](https://github.com/chrischeng-c4/rusterm/issues/277) ([many-conversations.md](many-conversations.md)). The epic is open.
+**Status: variant A approved by the user on 2026-12-24. The code is in [#283](https://github.com/chrischeng-c4/rusterm/pull/283), not merged yet.** Planned for the version after 0.9.0. Issue: [#279](https://github.com/chrischeng-c4/rusterm/issues/279), the first step of [#277](https://github.com/chrischeng-c4/rusterm/issues/277) ([many-conversations.md](many-conversations.md)). The epic is open.
 
 ## 1. The problem
 
@@ -44,15 +44,18 @@ The time of the last use is saved (section 10), so a restart changes nothing. A 
 
 ## 4. Nothing moves under the pointer
 
+This is about the folding. The sorting by `Status` or `Recent` moves tabs as before, also under the pointer.
+
 - **Out of the fold:** at once when the tab works or needs the user, at its own place in the strip. While the pointer is over the strip or a tab menu is open, it waits until the pointer has left.
 - **Into the fold:** only when the user changes the tab or the workspace. Time alone moves nothing that the user looks at. After a click in the strip it waits too, until the pointer has left. Another workspace is another strip and is folded at once.
-- **Under a still pointer** the strip also does not scroll by itself when `1 needs you` makes it narrower. The buttons stand at the right end, so the longer text moves none of them.
+- **A step folds nothing.** After a break every tab can be quiet. If the first `⌘→` folded them, the second one would go back to the first tab. So a step with `⌘←` or `⌘→` leaves the strip as it is, also after a click that waits, and the next other change of the tab or the workspace folds. `⌘J` and `⌘⇧J` are no such steps: they go to the next tab that needs the user wherever it is, so the folding does not change where the next press goes.
+- **Under a still pointer** the strip also does not scroll by itself when `1 needs you` makes it narrower. The buttons stand at the right end, so the longer text moves none of them. If the shown tab is cut off by a change of the width meanwhile, it comes into view when the pointer has left, unless the user has scrolled the strip. Without folded tabs it is kept in view at once, as before.
 - **The open list:** groups are made when it opens and stay until it closes. States change in place. When a tab in the closed fold needs the user meanwhile, the line of the fold says so.
 - **The shown tab** is never in the fold. In the list it stands in the group of its state, or under `Just used`.
 
 ## 5. The groups of the list
 
-`Pinned` · `Needs you` (`Failed`, a failed shell, `Waiting`) · `Working` · `Just used` · `Quiet`. Only `Quiet` can be closed. `Just used` holds the other tabs that are not quiet; it is not called `Recent`, because a sorting has that name. Empty groups are left out, and without a fold there are no group lines at all.
+`Pinned` · `Needs you` (`Failed`, a failed shell, `Waiting`) · `Working` · `Just used` · `Quiet`. Only `Quiet` can be closed. `⌘J` goes only to `Failed` and `Waiting`, as before, so not to a tab whose shell could not start or ended with an error. `Just used` holds the other tabs that are not quiet; it is not called `Recent`, because a sorting has that name. Empty groups are left out, and without a fold there are no group lines at all.
 
 - Folding changes no order. Inside a group the order is the chosen sorting. In the strip a tab stays where the user has put it.
 - A tab that has not started is quiet and keeps its moon icon. It needs no group of its own.
@@ -97,7 +100,7 @@ Not chosen, on the page `Archive`:
 - [ ] With 50 tabs of which 44 are quiet, the strip has 6 tabs and `44 quiet`, and the list shows every tab that needs the user without scrolling at a window height of 700 px.
 - [ ] The order of the tabs is not changed by folding. After `Fold quiet tabs` is turned off the strip is in the order of before.
 - [ ] A quiet tab that starts to work or needs the user comes out at its own place. While the pointer is over the strip nothing moves; the change comes when the pointer has left.
-- [ ] A tab goes into the fold only when the user changes the tab or the workspace, never by time alone.
+- [ ] A tab goes into the fold only when the user changes the tab or the workspace, never by time alone. A step with `⌘←` or `⌘→` folds nothing; the next other change does.
 - [ ] While the list is open no row moves. States change in place, and the line of a closed fold says when a tab in it needs the user.
 - [ ] A tab in the fold that finished since the user last showed it has a mark, and the fold says how many there are. Showing the tab removes it.
 - [ ] `Fold quiet tabs`, whether the fold is open in the list, and the time of the last use of each tab are kept over a restart. A version without them reads the file, and a file without them loads.
