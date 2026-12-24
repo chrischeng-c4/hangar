@@ -114,11 +114,31 @@ pub(crate) fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     }
 }
 
+/// What a screen reader calls a tab: `usual`, or that it has not started.
+pub(crate) fn spoken(session: &Session, usual: String) -> String {
+    if session.not_started() {
+        return format!("{}, Claude, Not started", session.display_name());
+    }
+    usual
+}
+
+/// The color of a tab's name: dimmer while the tab has not started.
+pub(crate) fn name_ink(session: &Session, ink: Color) -> Color {
+    if session.not_started() {
+        return ON_SURFACE_VARIANT;
+    }
+    ink
+}
+
 /// The icon, color and words for what a session does now.
 pub(crate) fn state_of(
     session: &Session,
     tab: Option<&Tab>,
 ) -> (&'static VectorIcon, Color, String) {
+    if session.not_started() {
+        let moon = MaterialSymbol::DarkMode.icon();
+        return (moon, OUTLINE, "Not started".to_owned());
+    }
     let error = MaterialSymbol::Error.icon();
     if matches!(tab, Some(Tab::Failed(_))) {
         return (error, ERROR, "Failed to start".to_owned());
@@ -315,7 +335,7 @@ fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         return crate::dialog::workspace_dialog(form, app.window, state, ui);
     }
     if let Some(picker) = app.quick_tab_picker.as_ref() {
-        return crate::dialog::quick_tab_picker(picker, app.window, state, ui);
+        return crate::dialog::quick_tab_picker(picker, app, state, ui);
     }
     if let Some(index) = app.close_confirm {
         let workspace = app.workspaces.get(index)?;
@@ -1095,6 +1115,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
         let style = Style::row().grow(1.).clip(true);
         [inset(style, child), gap(4.)]
     };
+    if session.starting.is_some() {
+        return pane(starting(session)).into();
+    }
     match tab_of(session, ui) {
         Some(Tab::Running { live, fallback }) => {
             let mut parts = Vec::new();
@@ -1267,6 +1290,23 @@ fn failed(
             .styled(pane_style().justify(Align::Center)),
     )
     .children([middle])
+}
+
+/// Stands in the terminal area until the first screen of a tab that starts.
+fn starting(session: &Session) -> V {
+    let mut lines = vec![text("Starting this tab…", 14., ON_SURFACE)];
+    if session.claude_session_id.is_some() {
+        let what = "Its saved Claude conversation is resumed.";
+        lines.push(text(what, 12., ON_SURFACE_VARIANT));
+    }
+    let middle = Style::column().gap(4.).align(Align::Center);
+    let pane = pane_style().align(Align::Center).justify(Align::Center);
+    View::new(
+        Node::new(Role::Group, "Terminal")
+            .id("terminal")
+            .styled(pane),
+    )
+    .children([group("", middle, lines)])
 }
 
 /// Stands where a sample session has no terminal.
@@ -1632,7 +1672,7 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
         style = style.background(SECONDARY_CONTAINER);
         ON_SECONDARY_CONTAINER
     } else {
-        ON_SURFACE
+        name_ink(session, ON_SURFACE)
     };
     let sub_ink = if selected {
         ON_SECONDARY_CONTAINER
@@ -1680,6 +1720,7 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
     };
     parts.extend([body, text(session.program.label(), 11., OUTLINE), pad(2.)]);
     let label = format!("{}, {}", session.display_name(), session.program.label());
+    let label = spoken(session, label);
     let id = format!("tab-row-{index}");
     // The row does not clip: a clip with an ID would take the wheel from the
     // list around it.
@@ -1799,14 +1840,14 @@ fn tab(
                 pin_color,
             ),
             symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
-            medium(&title_max(display, 14), 12.5, ON_SURFACE),
+            medium(&title_max(display, 14), 12.5, name_ink(session, ON_SURFACE)),
         ]
     } else {
         vec![
             pad(8.),
             icon(&format!("session-{index}-status"), art, color),
             symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
-            medium(&title(display), 12.5, ON_SURFACE),
+            medium(&title(display), 12.5, name_ink(session, ON_SURFACE)),
         ]
     };
     if session.status == Status::Failed {
@@ -1870,7 +1911,8 @@ fn tab(
             ));
         }
     }
-    let node = Node::new(Role::Tab, display)
+    let label = spoken(session, display.to_owned());
+    let node = Node::new(Role::Tab, &label)
         .id(format!("session-{index}"))
         .styled(style.clip(true));
     let set_state = state.1;

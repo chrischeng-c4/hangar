@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon_client::requests_of_this_thread;
 use rusterm::discover::looks_of_this_thread;
 use serde_json::{json, Value};
-use support::slow_app::{wait, App};
+use support::slow_app::{empty_home, wait, App};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
 use surface_platform::Clipboard;
@@ -70,6 +70,7 @@ fn limit(app: &App) -> Value {
 
 /// The window with the button of the telemetry panel.
 fn telemetry(tag: &str) -> App {
+    empty_home();
     let mut app = App::open(tag);
     // The Inspector needs room.
     app.harness.resize(1500., 900.);
@@ -208,6 +209,7 @@ impl Drop for Folder {
 
 /// The window asks whether the profile "Work" shall be removed.
 fn removing(tag: &str, folder: &Folder) -> App {
+    empty_home();
     let file = folder.0.join("workspaces.json");
     let tab = json!({"folder": folder.0});
     let home = json!([{"name": "home", "folder": null, "selected": 0, "tabs": [tab]}]);
@@ -322,18 +324,18 @@ fn without_an_answer_no_profile_is_removed() {
     removed(&mut app);
 }
 
-/// Not for `workspace.create` and a new folder in `workspace.update`: they still
-/// look at the folder in the window.
+/// Not for a new folder in `workspace.update`: the window still looks at that.
 #[test]
 fn the_window_reads_no_folder_for_the_kind_of_a_workspace() {
+    empty_home();
     let folder = Folder::new("kind");
     let repo = folder.repo("one");
     let mut app = App::open("kind");
+    let before = looks_of_this_thread();
     let params = json!({"name": "one", "folder": repo, "select": false});
     let made = app.call("workspace.create", params);
     assert_eq!(made["kind"], "repo");
     app.settle();
-    let before = looks_of_this_thread();
     for (method, params) in [
         ("workspace.select", json!({"workspace": "one"})),
         ("workspace.pin", json!({"workspace": "one", "pinned": true})),
@@ -363,6 +365,7 @@ fn the_window_reads_no_folder_for_the_kind_of_a_workspace() {
 
 #[test]
 fn the_settings_say_where_a_worktree_goes_without_a_look_from_the_window() {
+    empty_home();
     let folder = Folder::new("settings");
     let repo = folder.repo("shop/main");
     let mut app = App::open("settings");

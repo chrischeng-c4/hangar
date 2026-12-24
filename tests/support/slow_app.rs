@@ -24,8 +24,8 @@ pub const ECHO: &str = "stty -echo; echo ready; while read x; do \
     case $x in /*) cd \"$x\"; echo \"at-$x\";; !*) echo \"$x\";; *) echo \"got-$x\";; esac; done";
 
 /// Gives this test binary an empty home folder, so that no test reads the
-/// Claude sessions of the user (#183). [`App`] calls it before the window
-/// opens, so nothing reads the variable before it is set. The folder belongs to
+/// Claude sessions of the user (#183). Each test calls it before it opens its
+/// app, so nothing reads the variable before it is set. The folder belongs to
 /// Cargo, so none is left in the temporary folder.
 pub fn empty_home() {
     static HOME: std::sync::Once = std::sync::Once::new();
@@ -60,7 +60,6 @@ impl App {
         file: Option<PathBuf>,
         before: impl FnOnce(&DaemonClient),
     ) -> Self {
-        empty_home();
         let daemon = SlowDaemon::start(tag);
         before(&DaemonClient::connect(&daemon.direct).expect("connect"));
         let control = daemon.socket.with_extension("ctl");

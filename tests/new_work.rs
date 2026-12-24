@@ -655,6 +655,25 @@ fn a_fetch_has_a_time_limit_and_asks_for_nothing() {
     world.nothing_made();
 }
 
+/// As `tab open --worktree`, also in another process.
+#[test]
+fn another_worktree_of_the_repository_is_waited_for() {
+    let world = World::new();
+    let common = fs::File::open(world.main.join(".git")).unwrap();
+    // SAFETY: the file is open.
+    let locked = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&common), libc::LOCK_EX) };
+    assert_eq!(locked, 0);
+    let mut env = world.env();
+    env.fetch_limit = Duration::from_secs(1);
+    let mut wanted = request("fix");
+    wanted.base = Some("main".into());
+    let refused = new_work::run(&wanted, &env).expect_err("locked");
+    assert!(refused.contains("another worktree"), "{refused}");
+    world.nothing_made();
+    drop(common);
+    world.run(&wanted).expect("started");
+}
+
 #[test]
 fn an_existing_folder_or_branch_is_an_error_and_nothing_changes() {
     let world = World::new();

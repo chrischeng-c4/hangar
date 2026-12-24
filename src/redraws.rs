@@ -18,8 +18,12 @@ const PRINT_EVERY: Duration = Duration::from_secs(10);
 /// What this thread has counted since its window opened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Frames that were laid out, for whatever reason. A frame that then gets
-    /// no drawable of the display is one too.
+    /// Layouts of the window, for whatever reason. Not each one
+    /// reaches the screen: Surface
+    /// lays out too when it then has no frame to draw on, and for a click, the
+    /// wheel or a key that it handles itself, such as an arrow in a menu, while
+    /// it holds a redraw. Compare `values` between two versions of Surface, not
+    /// this.
     pub frames: u64,
     /// The values that arrived, by what sent them. Several can share a frame.
     pub values: BTreeMap<&'static str, u64>,

@@ -706,7 +706,7 @@ fn parse_tab(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
         ));
     };
     let rest = &args[1..];
-    match sub {
+    let mut command = match sub {
         "help" | "--help" | "-h" => Ok(Command::Help(HelpTopic::Tab)),
         "list" => parse_tab_list(rest),
         "open" => parse_tab_open(rest, default_ws),
@@ -727,7 +727,16 @@ fn parse_tab(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
             "unknown tab subcommand '{other}'.\n\n{}",
             help_text(HelpTopic::Tab)
         )),
+    }?;
+    // A name is looked up in the workspace of the caller.
+    if let (Command::Rpc(call), Some(ws)) = (&mut command, default_ws) {
+        if let Some(params) = call.params.as_object_mut() {
+            if params.contains_key("target") {
+                params.insert("caller_workspace".to_owned(), ws.into());
+            }
+        }
     }
+    Ok(command)
 }
 
 fn parse_ws_list(args: &[String]) -> Result<Command, String> {
@@ -1541,7 +1550,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
 }
 
 fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Result<Command, String> {
-    let mut session_id: Option<Value> = None;
+    let mut session_id: Option<(&str, Value)> = None;
     let mut json_out = false;
 
     for arg in args {
@@ -1570,14 +1579,14 @@ fn parse_tab_id_only(args: &[String], method: &'static str, verb: &str) -> Resul
 
     Ok(Command::Rpc(RpcCall {
         method,
-        params: json!({ "session_id": session_id }),
+        params: json!({ (session_id.0): session_id.1 }),
         json: json_out,
     }))
 }
 
 fn parse_tab_close(args: &[String]) -> Result<Command, String> {
     const USAGE: &str = concat!(crate::names::cli!(), " tab close <id> [--force] [--json]");
-    let mut session_id: Option<Value> = None;
+    let mut session_id: Option<(&str, Value)> = None;
     let mut force = false;
     let mut json_out = false;
 
@@ -1605,7 +1614,7 @@ fn parse_tab_close(args: &[String]) -> Result<Command, String> {
     let session_id =
         session_id.ok_or_else(|| format!("missing required argument <id>. Usage: {USAGE}"))?;
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), session_id);
+    params.insert(session_id.0.to_owned(), session_id.1);
     if force {
         params.insert("force".to_owned(), Value::Bool(true));
     }
@@ -1639,7 +1648,7 @@ fn parse_tab_no_args(args: &[String], method: &'static str, verb: &str) -> Resul
 
 fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String> {
     let verb = if unpin_default { "unpin" } else { "pin" };
-    let mut session_id: Option<Value> = None;
+    let mut session_id: Option<(&str, Value)> = None;
     let mut pinned: Option<bool> = Some(!unpin_default);
     let mut json_out = false;
 
@@ -1700,7 +1709,7 @@ fn parse_tab_pin(args: &[String], unpin_default: bool) -> Result<Command, String
     })?;
 
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), session_id);
+    params.insert(session_id.0.to_owned(), session_id.1);
     if let Some(pinned) = pinned {
         params.insert("pinned".to_owned(), Value::Bool(pinned));
     }
@@ -1717,7 +1726,7 @@ fn parse_tab_move(args: &[String]) -> Result<Command, String> {
         crate::names::cli!(),
         " tab move <id> (--left | --right | --to <index>) [--json]"
     );
-    let mut session_id: Option<Value> = None;
+    let mut session_id: Option<(&str, Value)> = None;
     let mut delta: Option<isize> = None;
     let mut target: Option<usize> = None;
     let mut json_out = false;
@@ -1787,7 +1796,7 @@ fn parse_tab_move(args: &[String]) -> Result<Command, String> {
     let session_id =
         session_id.ok_or_else(|| format!("missing required argument <id>. Usage: {USAGE}"))?;
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), session_id);
+    params.insert(session_id.0.to_owned(), session_id.1);
     match (delta, target) {
         (Some(d), None) => {
             params.insert("delta".to_owned(), Value::from(d));
@@ -1887,7 +1896,7 @@ fn parse_tab_sort(args: &[String], default_ws: Option<&str>) -> Result<Command, 
 }
 
 fn parse_tab_read(args: &[String]) -> Result<Command, String> {
-    let mut session_id: Option<Value> = None;
+    let mut session_id: Option<(&str, Value)> = None;
     let mut lines: Option<usize> = None;
     let mut json_out = false;
     let mut i = 0;
@@ -1935,7 +1944,7 @@ fn parse_tab_read(args: &[String]) -> Result<Command, String> {
     })?;
 
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), session_id);
+    params.insert(session_id.0.to_owned(), session_id.1);
     if let Some(lines) = lines {
         params.insert("lines".to_owned(), Value::from(lines));
     }
@@ -1948,7 +1957,7 @@ fn parse_tab_read(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_tab_send(args: &[String]) -> Result<Command, String> {
-    let mut session_id: Option<Value> = None;
+    let mut session_id: Option<(&str, Value)> = None;
     let mut text: Option<String> = None;
     let mut no_enter = false;
     let mut paste = false;
@@ -2014,7 +2023,7 @@ fn parse_tab_send(args: &[String]) -> Result<Command, String> {
     })?;
 
     let mut params = Map::new();
-    params.insert("session_id".to_owned(), session_id);
+    params.insert(session_id.0.to_owned(), session_id.1);
     params.insert("text".to_owned(), Value::String(text));
     if no_enter {
         params.insert("enter".to_owned(), Value::Bool(false));
@@ -2056,12 +2065,18 @@ fn set_workspace_once(
     Ok(())
 }
 
-fn parse_session_id(raw: &str, verb: &str) -> Result<Value, String> {
-    tab_value(raw).ok_or_else(|| {
-        format!(
-            "invalid session id '{raw}' for '{CLI} tab {verb}': expected a positive integer or a tab id."
-        )
-    })
+/// The parameter that names a tab: its number, its id, or else its name.
+fn parse_session_id(raw: &str, verb: &str) -> Result<(&'static str, Value), String> {
+    if let Some(id) = tab_value(raw) {
+        return Ok(("session_id", id));
+    }
+    let name = raw.trim();
+    if name.is_empty() || name.parse::<f64>().is_ok() {
+        return Err(format!(
+            "invalid session id '{raw}' for '{CLI} tab {verb}': expected a positive integer, a tab id or the name of a tab."
+        ));
+    }
+    Ok(("target", name.into()))
 }
 
 /// A tab `<id>` as the control plane takes it: a number or a tab id.
@@ -2384,7 +2399,20 @@ fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
         "tab.closed" => format_tab_closed(result, out),
         "tab.status" => format_tab_status(result, out),
         "tab.read" => format_tab_read(result, out),
+        "tab.send" if result["starting"] == true => {
+            format_started("The text is sent when Claude is ready.", result, out);
+        }
         "tab.send" => format_tab_action("Sent input to", result, out),
+        "msg.send" if result["not_started"].is_u64() => format_msg_all(result, out),
+        "msg.send" if is_held(&result["deliveries"][0]) => {
+            for answer in result["deliveries"].as_array().into_iter().flatten() {
+                if is_held(answer) {
+                    format_started(MESSAGE_WAITS, answer, out);
+                } else {
+                    write_pretty_fallback(answer, out);
+                }
+            }
+        }
         _ => write_pretty_fallback(result, out),
     }
 }
@@ -2576,15 +2604,20 @@ fn format_discovery_entry<W: Write>(label: &str, entry: &Value, out: &mut W) {
                 .collect()
         })
         .unwrap_or_default();
-    if sessions.is_empty() {
-        let _ = writeln!(out, "  {label}  {name}  ({branch})  {path}");
-    } else {
-        let _ = writeln!(
-            out,
-            "  {label}  {name}  ({branch})  {path}  [open: {}]",
-            sessions.join(", ")
-        );
+    let _ = write!(out, "  {label}  {name}  ({branch})  {path}");
+    if !sessions.is_empty() {
+        let _ = write!(out, "  [open: {}]", sessions.join(", "));
     }
+    let ids = entry["not_started_tab_ids"].as_array();
+    let ids: Vec<&str> = ids
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !ids.is_empty() {
+        let _ = write!(out, "  [not started: {}]", ids.join(", "));
+    }
+    let _ = writeln!(out);
 }
 
 fn format_tab_list<W: Write>(result: &Value, out: &mut W) {
@@ -2613,7 +2646,10 @@ fn format_tab_list<W: Write>(result: &Value, out: &mut W) {
             .get("program")
             .and_then(Value::as_str)
             .unwrap_or("shell");
-        let status = tab.get("status").and_then(Value::as_str).unwrap_or("Idle");
+        let status = match tab.get("status").and_then(Value::as_str) {
+            Some("not_started") => "Not started",
+            status => status.unwrap_or("Idle"),
+        };
         let branch = tab.get("branch").and_then(Value::as_str).unwrap_or("-");
         let folder = tab.get("folder").and_then(Value::as_str).unwrap_or("~");
         let pinned = tab.get("pinned").and_then(Value::as_bool).unwrap_or(false);
@@ -2641,7 +2677,7 @@ fn format_tab_list<W: Write>(result: &Value, out: &mut W) {
 }
 
 fn format_tab_open<W: Write>(result: &Value, out: &mut W) {
-    let id = result.get("session_id").and_then(Value::as_u64);
+    let id = tab_named(result);
     let workspace = result.get("workspace").and_then(Value::as_str);
     let folder = result.get("folder").and_then(Value::as_str);
     let reused = result
@@ -2651,39 +2687,39 @@ fn format_tab_open<W: Write>(result: &Value, out: &mut W) {
     let verb = if reused { "Reused" } else { "Opened" };
     match (id, workspace, folder) {
         (Some(id), Some(workspace), Some(folder)) => {
-            let _ = writeln!(out, "{verb} tab #{id} in '{workspace}' ({folder})");
+            let _ = writeln!(out, "{verb} tab {id} in '{workspace}' ({folder})");
         }
         (Some(id), _, _) => {
-            let _ = writeln!(out, "{verb} tab #{id}");
+            let _ = writeln!(out, "{verb} tab {id}");
         }
         _ => write_pretty_fallback(result, out),
     }
 }
 
 fn format_tab_pin<W: Write>(result: &Value, out: &mut W) {
-    let id = result.get("session_id").and_then(Value::as_u64);
+    let id = tab_named(result);
     let pinned = result.get("pinned").and_then(Value::as_bool);
     match (id, pinned) {
         (Some(id), Some(true)) => {
-            let _ = writeln!(out, "Pinned tab #{id}");
+            let _ = writeln!(out, "Pinned tab {id}");
         }
         (Some(id), Some(false)) => {
-            let _ = writeln!(out, "Unpinned tab #{id}");
+            let _ = writeln!(out, "Unpinned tab {id}");
         }
         _ => write_pretty_fallback(result, out),
     }
 }
 
 fn format_tab_move<W: Write>(result: &Value, out: &mut W) {
-    let id = result.get("session_id").and_then(Value::as_u64);
+    let id = tab_named(result);
     let index = result.get("index").and_then(Value::as_u64);
     let moved = result.get("moved").and_then(Value::as_bool).unwrap_or(true);
     match (id, index) {
         (Some(id), Some(index)) if moved => {
-            let _ = writeln!(out, "Moved tab #{id} to index {index}");
+            let _ = writeln!(out, "Moved tab {id} to index {index}");
         }
         (Some(id), Some(index)) => {
-            let _ = writeln!(out, "Tab #{id} stayed at index {index}");
+            let _ = writeln!(out, "Tab {id} stayed at index {index}");
         }
         _ => write_pretty_fallback(result, out),
     }
@@ -2706,9 +2742,57 @@ fn format_tab_sort<W: Write>(result: &Value, out: &mut W) {
     }
 }
 
+const MESSAGE_WAITS: &str = "The message is delivered when Claude is ready.";
+
+/// The message waits for the Claude of a tab that starts.
+fn is_held(delivery: &Value) -> bool {
+    delivery["status"] == "starting"
+}
+
+fn format_started<W: Write>(then: &str, tab: &Value, out: &mut W) {
+    let name = tab["name"].as_str().unwrap_or("?");
+    let _ = writeln!(out, "Started tab '{name}'. {then}");
+}
+
+/// The answer to `msg send @all` when it left tabs out.
+fn format_msg_all<W: Write>(result: &Value, out: &mut W) {
+    let all = result["deliveries"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let failed = |answer: &&Value| answer["status"] == "failed";
+    let held = |answer: &&Value| is_held(answer);
+    let sent = all.len() - all.iter().filter(|a| failed(a) || held(a)).count();
+    let tabs = |count: u64| if count == 1 { "tab" } else { "tabs" };
+    let left = result["not_started"].as_u64().unwrap_or(0);
+    let have = if left == 1 { "has" } else { "have" };
+    let _ = writeln!(
+        out,
+        "Delivered to {sent} {}. Not sent to {left} {} that {have} not started.",
+        tabs(sent as u64),
+        tabs(left)
+    );
+    for answer in all.iter().filter(held) {
+        format_started(MESSAGE_WAITS, answer, out);
+    }
+    for answer in all.iter().filter(failed) {
+        write_pretty_fallback(answer, out);
+    }
+}
+
+/// How the output names a tab: a tab that has not started has no number.
+fn tab_named(result: &Value) -> Option<String> {
+    if let Some(id) = result["session_id"].as_u64() {
+        return Some(format!("#{id}"));
+    }
+    let name = result["session_name"]
+        .as_str()
+        .or(result["name"].as_str())?;
+    Some(format!("'{name}'"))
+}
+
 fn format_tab_action<W: Write>(verb: &str, result: &Value, out: &mut W) {
-    if let Some(id) = result.get("session_id").and_then(Value::as_u64) {
-        let _ = writeln!(out, "{verb} tab #{id}");
+    if let Some(tab) = tab_named(result) {
+        let _ = writeln!(out, "{verb} tab {tab}");
     } else {
         write_pretty_fallback(result, out);
     }
@@ -2968,7 +3052,9 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab closed [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab status <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab read <id> [--lines <n>] [--json]\n"),
-            concat!("  ", crate::names::cli!(), " tab send <id> <text> [--no-enter] [--paste] [--json]\n"),
+            concat!("  ", crate::names::cli!(), " tab send <id> <text> [--no-enter] [--paste] [--json]\n\n"),
+            "<id> is the number, the tab id or the name of a tab. A tab that has not\n",
+            "started has no number (#-). 'tab focus' starts it.\n",
         ),
         HelpTopic::Mcp => concat!(
             "USAGE:\n",
@@ -3178,5 +3264,33 @@ mod waiting_id_tests {
         format_tab_closed(&result, &mut out);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("(waiting claude:x)"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod not_started_tests {
+    use super::*;
+
+    #[test]
+    fn a_message_to_all_says_how_many_tabs_have_not_started() {
+        let said = |deliveries: Value, left: u64| {
+            let mut out = Vec::new();
+            let answer = json!({ "deliveries": deliveries, "not_started": left });
+            format_human_result("msg.send", &answer, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let sent = json!({ "status": "delivered" });
+        assert_eq!(
+            said(json!([sent, sent]), 2),
+            "Delivered to 2 tabs. Not sent to 2 tabs that have not started.\n"
+        );
+        assert_eq!(
+            said(json!([sent]), 1),
+            "Delivered to 1 tab. Not sent to 1 tab that has not started.\n"
+        );
+        let failed = json!({ "status": "failed", "reason": "a question waits" });
+        let text = said(json!([sent, failed]), 1);
+        assert!(text.starts_with("Delivered to 1 tab. "), "{text}");
+        assert!(text.contains("a question waits"), "{text}");
     }
 }

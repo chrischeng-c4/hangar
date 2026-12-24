@@ -87,7 +87,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
-  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.8.0`），
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.8.1`），
   `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -135,7 +135,7 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Profile 內的 workspace 排序模式與篩選文字）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 rusterm 再開仍在。輸出、捲動紀錄與視窗大小不保存。
 
 - **一般分頁**：在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁會先顯示上次儲存的資料夾名稱與狀態（待重啟後的即時回報更新）。資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
-- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
+- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，只有正在顯示的分頁和釘選的分頁會啟動 shell 並送出 `claude --resume <id>`；釘選分頁每次啟動 4 個。仍在 `rustermd` 執行的分頁照常接回。其他 Claude 分頁顯示月亮圖示（Not started），保留名稱、資料夾、釘選和對話 id，第一次顯示時才啟動並續接（見 [docs/restart-window.md](docs/restart-window.md)）。啟動後先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
   - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，依前景 transcript 結尾的 `continued-in` 紀錄存背景 session 的 id（之後又在前景對話就存前景的；紀錄與 `parkedJobId` 不一致或讀不出時不改）；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。舊版 Hangar 的 `hangard` 沒有分頁 id 或版面資訊時，不以資料夾猜分頁。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
   - 這些欄位是 Claude Code 未公開的格式（以 2.1.353 查證）。欄位不見時，存分頁自己的 session id。
 
@@ -404,7 +404,8 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rusterm-<worktree 或 main 名稱> cargo doc
 
 `.github/workflows/ci.yml` 在每個 pull request 和 `main` 的每次 push 執行 `lint` → `test-workspace` → `gate`，
 依照 [CI standard](https://github.com/faberline/aw/blob/main/docs/standards/ci.md)。
-`lint` 跑 fmt 和 clippy，`test-workspace` 跑 `cargo test --workspace --locked`；沒有覆蓋率門檻。
+`lint` 跑 fmt 和 clippy，`test-workspace` 分兩組同時跑全部測試（`scripts/test-part.sh 1` 和 `2`，合起來等於 `cargo test --workspace --locked`）；沒有覆蓋率門檻。
+新的測試檔自動歸到第二組。兩組的時間差很多時，調整腳本裡第一組的清單。
 
 - 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
   `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。

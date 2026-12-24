@@ -707,12 +707,22 @@ impl Live {
             .and_then(|info| info.name.clone())
     }
 
-    /// Writes raw bytes directly to the session's PTY input queue.
-    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+    /// Puts a line into the queue of the tab, as `tab open --cmd` types it,
+    /// and says where to hear whether it was written.
+    pub(crate) fn type_line(&self, line: String) -> Result<Receiver<bool>, String> {
+        let (tell, written) = channel();
+        let bytes = line.into_bytes();
         self.transport.acknowledge_status();
         self.transport
-            .write_user(bytes)
-            .map_err(|err| format!("failed to write to terminal: {err}"))
+            .write_checked(
+                bytes.len(),
+                Box::new(move |_| at_once(bytes)),
+                Box::new(move |typed| {
+                    let _ = tell.send(typed);
+                }),
+            )
+            .map_err(|err| format!("failed to write to terminal: {err}"))?;
+        Ok(written)
     }
 
     /// Sends text (and optional Enter) from the Control Plane (`tab.send`), and
@@ -804,6 +814,13 @@ impl Live {
         if let Some(queue) = &*self.queue.borrow() {
             queue.focus(&self.ids.input);
         }
+    }
+
+    /// Whether the program has put anything on the screen.
+    pub(crate) fn has_written(&self) -> bool {
+        let screen = self.transport.snapshot();
+        screen.cursor_cell.is_some_and(|cell| cell != (0, 0))
+            || screen.cells.iter().any(|cell| cell.character != ' ')
     }
 
     pub fn grid_id(&self) -> &str {

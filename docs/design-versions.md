@@ -50,14 +50,23 @@ Tried on 2026-12-21: the 84 artboards and `canvas.json` read as 85 files, 1.41 M
 
 ## Snapshots
 
-The optional PNG export was not made. In both, the `sha256` of each file was equal to the one that the canvas gave for that version.
+The optional PNG export was not made. In each, the `sha256` of each file was equal to the one that the canvas gave for that version.
 
-Both were taken on 2026-12-22 while #227 was open, so both have the differences in details that it lists. Step 1 above asks for no such issue: these two are the exception.
+Both were taken on 2026-12-22 while #227 was open, so both have the differences in details that it lists. Step 1 above asks for no such issue: these two are the exception. The third was taken on 2026-12-24, with #227 still open, so it is one too.
 
 | Folder | Canvas version | Content |
 |---|---|---|
 | `design/v0.7.1/` | `1797950506-4583` | 68 artboards and `canvas.json` |
 | `design/v0.8.0/` | `1797950517-70de` | 71 artboards and `canvas.json` |
+| `design/v0.8.1/` | `1798044171-f0cd` | 74 artboards and `canvas.json` |
+
+`design/v0.8.1/` has the differences that #227 lists and, not listed there yet, these of the three artboards of a tab that has not started (#217, `Next-resume-*`), compared with `e902aa3`:
+
+- The rows of the tab list show a branch under each name. The app shows that line, as name and branch, only for a tab with a session name. Go to tab shows the folder and the branch.
+- The rows say "Claude". The app says "claude".
+- The texts say that the branch is the saved one. The app reads it from the checkout of the saved folder.
+- The first look says that "Starting this tab…" stays until the shell has written its first screen. The app keeps it until the resume line is in the shell and the shell has written something.
+- In the command line example, `msg send @all` and `tab read` answer as if `docs-site` had not been started by the two commands above them.
 
 `design/v0.7.1/` was taken after 0.7.1, from the artboards as corrected for #191. To keep it to what 0.7.1 showed, the source of `v0.7.1` was compared with the source of 0.8.0 (`8047afc`), and:
 

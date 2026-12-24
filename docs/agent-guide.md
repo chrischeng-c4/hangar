@@ -25,7 +25,7 @@ rusterm tab open --ws platform --cwd ~/repos/platform/api --cmd 'claude --name a
 
 For isolated edits, add `--worktree api-check --branch feat/api-check --base main` to a tab open command after checking the repository and base. This can create a branch and sibling checkout or reuse an existing directory. Check the returned path, branch and session_id.
 
-`--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
+`--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. A saved Claude tab that has not started resumes its conversation with `--reuse`, and refuses `--cmd`; its session_id is null at first, so use the returned tab_id. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
 
 ## Start a separate piece of work
 
@@ -51,7 +51,7 @@ Older versions can open a regular tab with `rusterm tab open --cwd "$PWD" --cmd 
 
 ## Coordinate with an authorized worker
 
-Check the program, status, exit and task_summary. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.
+Check the program, status, exit and task_summary. A saved Claude tab that nobody has shown since the start has the status `not_started` and no session number: name it by its name or its tab id. It has nothing to read. `msg send` and `tab send` start it in the background and answer at once with `starting`: the text follows when Claude is ready. `rusterm msg history` says whether a message was `delivered` or `failed`: after 60 seconds, plus about 5 seconds for each text that waits before it. A text of `tab send` is there only when it failed. Do not send it a second time before that. A message that is not in the history after a restart of Rusterm was not sent, or nobody knows: look at the tab first. `Claude has not reported in this tab` or `its conversation was not resumed` means that a shell would get the text: look at the tab, and do not try again blindly. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.
 
 ```sh
 rusterm tab status 12 --json

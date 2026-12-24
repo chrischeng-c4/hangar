@@ -104,32 +104,29 @@ fn sessions_of(rusterm: &Rusterm) -> impl Iterator<Item = (&str, &Session)> {
 impl Rusterm {
     /// Whether a tab other than the one of `owner` has the conversation `id`.
     pub(crate) fn holds_elsewhere(&self, owner: SessionId, id: &str) -> bool {
-        sessions_of(self).any(|(_, s)| {
-            s.live != Some(owner)
-                && (s.claude_session_id.as_deref() == Some(id)
-                    || s.waiting_claude_session_id.as_deref() == Some(id))
-        })
+        sessions_of(self)
+            .any(|(_, s)| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id))
     }
 
-    /// The conversation `id` runs in the tab of `owner`: no other tab keeps it.
-    /// A tab of which that is not certain stays as it is.
+    /// Whether the profile has a tab that runs, or one that would lose its
+    /// conversation with the profile.
+    pub(crate) fn has_tabs_in_use(&self) -> bool {
+        self.workspaces
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .any(|t| (t.live.is_some() && t.exit.is_none()) || t.is_still_to_resume())
+    }
+
+    /// The conversation `id` runs in the tab of `owner`: no other tab shows it.
+    /// A tab of which that is not certain stays as it is. A tab without a
+    /// shell waits for it, and asks for it when it starts. A tab that waits
+    /// goes on: the guard asks before each resume.
     pub(crate) fn claim_claude(
         &mut self,
         owner: SessionId,
         id: &str,
         seen: &dyn Fn(SessionId) -> Seen,
     ) {
-        for session in self
-            .profiles
-            .iter_mut()
-            .flat_map(|profile| &mut profile.workspaces)
-            .flat_map(|workspace| &mut workspace.sessions)
-            .filter(|s| s.live != Some(owner))
-        {
-            if session.waiting_claude_session_id.as_deref() == Some(id) {
-                session.waiting_claude_session_id = None;
-            }
-        }
         let others = self
             .profiles
             .iter_mut()
@@ -137,6 +134,11 @@ impl Rusterm {
             .flat_map(|workspace| &mut workspace.sessions)
             .filter(|s| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id));
         for session in others {
+            if session.live.is_none() {
+                let other = session.waiting_claude_session_id.replace(id.to_owned());
+                session.claude_session_id = other.filter(|other| other != id);
+                continue;
+            }
             let own = match session.live {
                 None => None,
                 Some(_) if session.resume_pending => continue,
@@ -484,7 +486,7 @@ fn quit(state: Shared, sessions: &Rc<Sessions>) {
         _ => {
             state.1.update(|h| h.restart_ask = None);
             sessions.shutdown_all();
-            sessions.close_window();
+            crate::end_window(state, sessions);
         }
     }
 }
@@ -494,7 +496,7 @@ pub(crate) fn stopped(state: Shared, sessions: &Rc<Sessions>, result: Result<(),
     match result {
         Ok(()) => {
             state.1.update(|h| h.restart_ask = None);
-            sessions.close_window();
+            crate::end_window(state, sessions);
         }
         Err(reason) => state.1.update(|h| {
             h.quit_confirmed = false;

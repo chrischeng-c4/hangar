@@ -107,19 +107,31 @@ fn draw_for(harness: &mut Harness, time: Duration) {
     }
 }
 
-/// Draws until the daemon runs every tab, and then past a look.
-fn settle(harness: &mut Harness, socket: &Path) {
+/// Draws until the daemon runs this many tabs, and then past a look.
+fn settle(harness: &mut Harness, socket: &Path, tabs: usize) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         harness.draw();
         let status = DaemonClient::connect(socket).and_then(|client| client.status());
-        if status.is_ok_and(|s| s.sessions.len() == WORKSPACES * TABS) {
+        if status.is_ok_and(|s| s.sessions.len() >= tabs) {
             break;
         }
         assert!(Instant::now() < deadline, "not every tab ran");
         let _ = harness.take_wake(Duration::from_millis(30));
     }
     draw_for(harness, LOOKS);
+}
+
+/// Shows every tab once: a saved tab starts then (#217).
+fn show_all(harness: &mut Harness) {
+    for w in 0..WORKSPACES {
+        for t in 0..TABS {
+            for id in [format!("workspace-{w}"), format!("session-{t}")] {
+                harness.runtime_mut().activate(&id).expect("a tab");
+                harness.draw();
+            }
+        }
+    }
 }
 
 /// ⌘Q and "stop all", pressed again when it asks, until the window closes.
@@ -153,10 +165,12 @@ fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
         |name: &str| PathBuf::from(format!("/tmp/hg-ra-{}-{name}.sock", std::process::id()));
 
     // The first window resumes every tab, and is closed while they resume.
+    let all = WORKSPACES * TABS;
     let old = socket("old");
     let server = DaemonServer::start(&old).expect("start daemon");
     let mut first = window(file.clone(), old.clone());
-    settle(&mut first, &old);
+    show_all(&mut first);
+    settle(&mut first, &old, all);
     assert!(!first.runtime_mut().request_close().expect("close"));
     first.draw();
     first.runtime_mut().activate("quit-detach").unwrap();
@@ -166,7 +180,7 @@ fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
 
     // The second window attaches, and stops everything.
     let mut second = window(file.clone(), old.clone());
-    settle(&mut second, &old);
+    settle(&mut second, &old, all);
     assert_eq!(kept(&read(&file)), kept(&start), "after attaching again");
     stop_all(&mut second);
     drop(second);
@@ -194,7 +208,8 @@ fn resuming_tabs_keep_their_conversation_through_close_stop_and_restart() {
     let new = socket("new");
     let server = DaemonServer::start(&new).expect("start daemon");
     let mut third = window(file.clone(), new.clone());
-    settle(&mut third, &new);
+    // The shown tab and the first pinned ones start; none is lost.
+    settle(&mut third, &new, 5);
     let marker = read(&channel.join("restart.json"));
     assert_eq!(marker["state"], "attached", "{marker}");
     assert_eq!(marker["tabs"], WORKSPACES * TABS, "{marker}");
