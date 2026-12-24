@@ -1343,8 +1343,52 @@ mod handoff {
         let dir = scratch("one");
         let held = lock(&dir).expect("free");
         assert!(lock(&dir).is_none());
+        let start = StartedProgram::before_its_exec();
         drop(held);
         assert!(lock(&dir).is_some());
+        drop(start);
+    }
+
+    /// A program that another thread starts, stopped between `fork` and `exec`:
+    /// until its `exec` it has a copy of every open file of this process.
+    struct StartedProgram {
+        pid: libc::pid_t,
+        go_on: Option<std::os::fd::OwnedFd>,
+    }
+
+    impl StartedProgram {
+        fn before_its_exec() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let mut ends = [0; 2];
+            // SAFETY: `ends` has room for the two descriptors.
+            assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+            // SAFETY: both are open and belong to nobody else.
+            let [wait, go_on] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+            let (wait_fd, go_on_fd) = (wait.as_raw_fd(), go_on.as_raw_fd());
+            // SAFETY: the child calls only functions that are safe after a fork.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: as above; `read` ends when the parent closes its end.
+                unsafe {
+                    libc::close(go_on_fd);
+                    libc::read(wait_fd, (&mut [0u8; 1]).as_mut_ptr().cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            assert!(pid > 0);
+            Self {
+                pid,
+                go_on: Some(go_on),
+            }
+        }
+    }
+
+    impl Drop for StartedProgram {
+        fn drop(&mut self) {
+            drop(self.go_on.take());
+            // SAFETY: a child of this process that nobody else waits for.
+            unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) };
+        }
     }
 
     #[test]
