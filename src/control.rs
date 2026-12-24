@@ -38,6 +38,19 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum concurrent client handler threads accepted by the server.
 const MAX_ACTIVE_CLIENTS: usize = 32;
 
+/// The params of the requests that have reached the window. `None`, and nothing
+/// is kept, until a test asks.
+static HANDED_ON: Mutex<Option<Vec<Value>>> = Mutex::new(None);
+
+/// For tests: how often a request with these params has reached the window since
+/// the first call. That call starts the record, so a normal run keeps no text of
+/// a message.
+pub fn handed_on(params: &Value) -> usize {
+    let mut kept = HANDED_ON.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = kept.get_or_insert_default();
+    kept.iter().filter(|seen| *seen == params).count()
+}
+
 /// Default control socket path for the current effective user:
 /// `/tmp/rusterm-ctl-<euid>.sock`.
 pub fn default_socket_path() -> PathBuf {
@@ -543,12 +556,21 @@ fn handle_client(
             "tab.send" | "msg.send" => "nothing was typed",
             _ => "nothing was done",
         };
+        let record = HANDED_ON
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let params = record.then(|| request.params.clone());
         dispatch(ControlEnvelope {
             request,
             reply: reply_tx,
             tty_client: tty_client.clone(),
             call: call.clone(),
         });
+        if let Some(params) = params {
+            let mut kept = HANDED_ON.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.get_or_insert_default().push(params);
+        }
 
         if let Some(client) = tty_client {
             // One private command owns this connection until it finishes.

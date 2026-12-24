@@ -181,6 +181,23 @@ fn report(app: &App, id: u64, state: &str, title: &str, progress: u8) {
     }
 }
 
+/// Waits until the window has read what `rustermd` knows now of the hidden tab
+/// `id`. The window is not served meanwhile, so it takes nothing of it. One
+/// reader asks for the hidden tabs, and asks again only when it has kept the
+/// answer before: its second question shows that the first was answered.
+fn is_read(app: &App, id: u64) {
+    let asked = || app.daemon.asked("program_status", Some(id));
+    let (first, end) = (asked(), Instant::now() + PATIENCE);
+    while asked() < first + 2 {
+        assert!(Instant::now() < end, "the tab {id} is not read");
+        // The output of a hidden tab is not told, so the test says that
+        // something changed. The answer is the same as before.
+        app.daemon
+            .push(&serde_json::json!({"event": "wake", "session_id": id}));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Two tabs. The first is hidden, and has reported that it works.
 fn hidden_that_works(tag: &str) -> App {
     let mut app = open(tag);
@@ -212,7 +229,8 @@ fn an_answer_that_equals_the_last_one_gives_no_frame() {
 }
 
 /// `rustermd` tells of the output at once, and of a report that follows
-/// another one within 100 ms later. The window has read both by then.
+/// another one within 100 ms later. The window has read both by then, or reads
+/// them together.
 #[test]
 fn a_line_of_output_with_its_report_gives_one_frame() {
     let mut app = open("one");
@@ -222,6 +240,7 @@ fn a_line_of_output_with_its_report_gives_one_frame() {
         report(&app, 0, "working", &format!("one-{n}"), n);
         watch(&mut app, Duration::from_millis(40));
         report(&app, 0, "working", &format!("two-{n}"), n);
+        wait(&mut app.harness, "a report", |_| tabs_heard(&before) > 0);
         watch(&mut app, Duration::from_millis(400));
         // One is right too: both lines can come with one answer.
         let heard = tabs_heard(&before);
@@ -260,6 +279,7 @@ fn a_report_that_a_hidden_tab_does_not_show_waits_and_then_comes_with_the_others
     // The values may come along with a frame of the system metrics.
     assert_eq!(frames_for_tabs(&before), 0, "{}", since(&before));
     // Who asks gets the newest, whatever the window has heard.
+    is_read(&app, 0);
     let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
     assert_eq!(tab["task_summary"], "title-5");
     // The question had a frame of its own.
@@ -312,17 +332,31 @@ fn a_tab_that_is_shown_again_has_its_newest_report_at_once() {
 #[test]
 fn a_quit_saves_the_newest_report_of_a_hidden_tab() {
     let mut app = hidden_that_works("quit");
+    // `rustermd` is slow to answer, so a late reader is always tested.
+    app.daemon
+        .hold(&["program_status"], Duration::from_millis(300));
+    let before = counts();
     report(&app, 0, "working", "last", 90);
     // The reader has it, and the window has not heard of it.
-    std::thread::sleep(Duration::from_millis(200));
+    is_read(&app, 0);
+    assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
     let runtime = app.harness.runtime_mut();
     assert!(!runtime.request_close().expect("a question"));
     app.harness.draw();
     let runtime = app.harness.runtime_mut();
     runtime.activate("quit-detach").expect("a press");
-    let layout = app.direct.status().expect("status").layout;
-    let saved = format!("{:?}", layout.expect("a layout").snapshot);
-    assert!(saved.contains("\"last\""), "{saved}");
+    // The layout is sent after the press, on a thread of its own. The window is
+    // not served any more, so only the quit can have taken the report.
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let layout = app.direct.status().expect("status").layout;
+        let saved = format!("{:?}", layout.expect("a layout").snapshot);
+        if saved.contains("\"last\"") {
+            break;
+        }
+        assert!(Instant::now() < end, "{saved}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The look at the Claude session of a tab hung on the wakes of the window.
@@ -374,10 +408,15 @@ fn the_branch_follows(tag: &str, hidden: bool) {
     for (folder, branch) in &stops {
         let line = format!("{}\r", folder.display());
         app.direct.write_user(0, line.as_bytes()).expect("write");
-        watch(&mut app, Duration::from_millis(800));
-        let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
-        assert_eq!(tab["path"], folder.to_str().unwrap());
-        assert_eq!(tab["branch"].as_str(), *branch, "{folder:?}");
+        let end = Instant::now() + PATIENCE;
+        loop {
+            watch(&mut app, Duration::from_millis(100));
+            let tab = app.call("tab.status", serde_json::json!({"session_id": 0}));
+            if tab["path"] == folder.to_str().unwrap() && tab["branch"].as_str() == *branch {
+                break;
+            }
+            assert!(Instant::now() < end, "{folder:?}, {branch:?}: {tab}");
+        }
         if hidden {
             command(&mut app.harness, "[", true);
             watch(&mut app, Duration::from_millis(300));
