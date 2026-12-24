@@ -3008,6 +3008,7 @@ fn blank_like(proto: &SavedTab) -> SavedTab {
     tab.former_name = None;
     tab.last_status = None;
     tab.task_summary = None;
+    tab.last_used = None;
     tab.features = crate::store::FeatureOverrides::default();
     tab
 }
@@ -3408,6 +3409,8 @@ fn add_tab(
             tab_sort: Default::default(),
             features: Default::default(),
             tabs: Vec::new(),
+            keep_quiet_tabs: false,
+            quiet_open: false,
         });
         value.workspaces.len() - 1
     });
@@ -3430,6 +3433,7 @@ fn add_tab(
         last_status: None,
         task_summary: None,
         features: Default::default(),
+        last_used: None,
     });
     (desk, workspace, tabs.len() - 1)
 }

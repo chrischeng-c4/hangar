@@ -366,3 +366,189 @@ fn a_mark_does_not_hide_that_a_folded_tab_needs_the_user() {
         "Quiet, 5 tabs, 1 with new results"
     );
 }
+
+fn checked(window: &Harness) -> Option<bool> {
+    let dom = window.runtime().dom();
+    let node = dom.by_id("fold-quiet-tabs").expect("the switch");
+    dom.get(node).unwrap().is_checked()
+}
+
+#[test]
+fn the_switch_in_the_list_lets_all_tabs_out_in_their_order_and_folds_them_again() {
+    let (mut window, (state, _)) = open(fifty());
+    let order = state.with(|h| h.workspaces[0].sessions.clone());
+    let same = move |h: &Rusterm| {
+        let ids = |tabs: &[Session]| tabs.iter().map(|t| t.tab_id.clone()).collect::<Vec<_>>();
+        ids(&h.workspaces[0].sessions) == ids(&order)
+    };
+    press(&mut window, "tab-count");
+    assert_eq!(said(&window, "fold-quiet-tabs"), "Fold quiet tabs");
+    assert_eq!(checked(&window), Some(true));
+    // It is below the rows, and all of it is in the window.
+    let (list, switch) = (
+        bounds(&window, "tab-list-rows"),
+        bounds(&window, "fold-quiet-tabs"),
+    );
+    assert!(switch.y >= list.y + list.height && switch.y + switch.height <= 700.);
+
+    press(&mut window, "fold-quiet-tabs");
+    assert_eq!(checked(&window), Some(false));
+    assert_eq!(rows(&window), (0..50).collect::<Vec<_>>());
+    assert!(!has(&window, "tab-fold") && !has(&window, "quiet-count"));
+    assert!((0..50).all(|index| has(&window, &format!("session-{index}"))));
+    assert!(state.with(&same));
+
+    // It is there with the next list too, else nobody could fold them again.
+    window.runtime_mut().dispatch(Event::Cancel).unwrap();
+    window.draw();
+    command(&mut window, Key::ArrowRight, false);
+    assert!(!has(&window, "quiet-count"), "nothing is folded");
+    press(&mut window, "tab-count");
+    press(&mut window, "fold-quiet-tabs");
+    assert_eq!(checked(&window), Some(true));
+    assert_eq!(said(&window, "tab-fold"), "Quiet, 44 tabs");
+    assert_eq!(said(&window, "quiet-count"), "44 quiet");
+    assert!(state.with(&same));
+}
+
+#[test]
+fn the_switch_is_reached_by_the_arrows_and_keeps_the_keyboard() {
+    let (mut window, _) = open(fifty());
+    press(&mut window, "tab-count");
+    arrow(&mut window, EditKey::Down);
+    arrow(&mut window, EditKey::Down);
+    assert_eq!(focused(&window), "fold-quiet-tabs");
+    for on in [false, true] {
+        window.runtime_mut().dispatch(Event::Activate).unwrap();
+        window.draw();
+        assert_eq!(checked(&window), Some(on));
+        assert_eq!(focused(&window), "fold-quiet-tabs");
+    }
+}
+
+#[test]
+fn without_a_fold_the_list_has_no_switch() {
+    let (mut window, _) = open(workspace(4));
+    press(&mut window, "tab-count");
+    assert!(!has(&window, "fold-quiet-tabs"));
+}
+
+// What is saved.
+
+/// `rusterm` after a restart with the file that it wrote.
+fn restarted(rusterm: &Rusterm) -> Rusterm {
+    let file = serde_json::to_string(&rusterm.saved()).unwrap();
+    let saved: Saved = serde_json::from_str(&file).unwrap();
+    Rusterm::restored(&saved, |path| path.display().to_string())
+}
+
+fn times(rusterm: &Rusterm) -> Vec<Option<u64>> {
+    let tabs = rusterm.workspaces.iter().flat_map(|w| &w.sessions);
+    tabs.map(|tab| tab.last_used).collect()
+}
+
+#[test]
+fn a_restart_keeps_the_times_the_fold_and_the_switch() {
+    quiet::set_now(Some(NOW));
+    let mut rusterm = Rusterm::new(vec![workspace(6), workspace(6), workspace(1)]);
+    rusterm.note_use(NOW);
+    rusterm.workspaces[0].quiet_open = true;
+    rusterm.workspaces[1].keep_quiet_tabs = true;
+    rusterm.workspaces[1].sessions[2].last_used = None;
+    quiet::set_now(Some(NOW + 60));
+    let mut again = restarted(&rusterm);
+    assert_eq!(times(&again), times(&rusterm));
+    let flags = |w: &Workspace| (w.quiet_open, w.keep_quiet_tabs);
+    assert_eq!(
+        again.workspaces.iter().map(flags).collect::<Vec<_>>(),
+        [(true, false), (false, true), (false, false)]
+    );
+    // The first look at the window folds what was folded before.
+    again.note_use(NOW + 60);
+    assert_eq!(folded(&again.workspaces[0]), folded(&rusterm.workspaces[0]));
+    again.select_workspace(1);
+    again.note_use(NOW + 60);
+    assert_eq!(folded(&again.workspaces[1]), [""; 0]);
+    quiet::set_now(None);
+}
+
+#[test]
+fn a_file_of_an_older_version_loads_and_its_tabs_count_as_not_used() {
+    quiet::set_now(Some(NOW));
+    let mut rusterm = Rusterm::new(vec![workspace(6)]);
+    rusterm.workspaces[0].quiet_open = true;
+    rusterm.workspaces[0].keep_quiet_tabs = true;
+    let mut file = serde_json::to_value(rusterm.saved()).unwrap();
+    // An older app reads the file, does not know the fields and writes it
+    // without them.
+    let space = file["workspaces"][0].as_object_mut().unwrap();
+    assert!(space.remove("quiet_open").is_some());
+    assert!(space.remove("keep_quiet_tabs").is_some());
+    for tab in space["tabs"].as_array_mut().unwrap() {
+        assert!(tab.as_object_mut().unwrap().remove("last_used").is_some());
+    }
+    let saved: Saved = serde_json::from_value(file).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    assert_eq!(times(&again), [None; 7]);
+    again.note_use(NOW);
+    assert_eq!(folded(&again.workspaces[0]).len(), 6);
+    quiet::set_now(None);
+}
+
+#[test]
+fn what_is_not_set_is_not_in_the_file() {
+    let mut rusterm = Rusterm::new(vec![workspace(1)]);
+    for tab in &mut rusterm.workspaces[0].sessions {
+        tab.last_used = None;
+    }
+    let file = serde_json::to_string(&rusterm.saved()).unwrap();
+    for field in ["last_used", "quiet_open", "keep_quiet_tabs"] {
+        assert!(!file.contains(field), "{field}");
+    }
+}
+
+#[test]
+fn a_field_of_a_newer_version_does_not_keep_the_file_from_loading() {
+    let rusterm = Rusterm::new(vec![workspace(1)]);
+    let mut file = serde_json::to_value(rusterm.saved()).unwrap();
+    file["workspaces"][0]["of_tomorrow"] = true.into();
+    file["workspaces"][0]["tabs"][0]["of_tomorrow"] = 7.into();
+    assert!(serde_json::from_value::<Saved>(file).is_ok());
+}
+
+#[test]
+fn a_tab_that_gets_its_running_shell_back_keeps_its_time() {
+    quiet::set_now(Some(NOW));
+    let (window, state, ui) = crate::profile_keys_tests::show_window(1280., |cx| {
+        let (_, ui) = crate::profile_keys_tests::shells(cx);
+        (Rusterm::new(vec![workspace(6)]), ui)
+    });
+    let sessions = ui.expect("sessions");
+    let mut rusterm = state.0.with(|h| restarted(h));
+    rusterm.note_use(NOW);
+    let tab = rusterm.workspaces[0].sessions[2].clone();
+    assert!(tab.folded);
+    let info = daemon::SessionInfo {
+        binding: Default::default(),
+        id: 70,
+        tab_id: Some(tab.tab_id.clone()),
+        workspace: "shop".to_owned(),
+        folder: "/".into(),
+        branch: None,
+        fallback: None,
+        pid: None,
+        exit: None,
+        status: None,
+        user_input_seq: 0,
+    };
+    quiet::set_now(Some(NOW + 60));
+    let mut by_id = [(70, &info)].into_iter().collect();
+    rusterm.attach_listed(&sessions, None, &mut by_id);
+    assert!(by_id.is_empty(), "the shell was attached");
+    let attached = &rusterm.workspaces[0].sessions[2];
+    assert_eq!(attached.tab_id, tab.tab_id);
+    assert_eq!(attached.last_used, tab.last_used);
+    assert!(attached.folded, "it does not jump into the strip");
+    drop(window);
+    quiet::set_now(None);
+}

@@ -872,6 +872,8 @@ pub struct Workspace {
     pub features: FeatureOverrides,
     /// The user left the fold open in the list of all tabs.
     pub(crate) quiet_open: bool,
+    /// The user wants no quiet tabs folded in this workspace.
+    pub(crate) keep_quiet_tabs: bool,
     /// Monotonic sequence number of this workspace's most recent activity.
     pub last_active_seq: u64,
 }
@@ -889,6 +891,7 @@ impl Workspace {
             tab_sort: SortOrder::Manual,
             features: FeatureOverrides::default(),
             quiet_open: false,
+            keep_quiet_tabs: false,
             last_active_seq: 0,
         }
     }
@@ -2275,6 +2278,7 @@ impl Rusterm {
                 .map(|status| status_str(status).to_owned()),
             task_summary: session.task_summary.clone(),
             features: session.features,
+            last_used: None,
         };
         let workspace = |workspace: &Workspace| {
             let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
@@ -2297,6 +2301,8 @@ impl Rusterm {
                 tab_sort: workspace.tab_sort,
                 features: workspace.features,
                 tabs,
+                keep_quiet_tabs: false,
+                quiet_open: false,
             }
         };
         SavedDesk {
@@ -2354,6 +2360,7 @@ impl Rusterm {
                     last_status: None,
                     task_summary: None,
                     features: FeatureOverrides::default(),
+                    last_used: None,
                 };
                 sessions.push(tab(&default_tab));
             }
@@ -8164,6 +8171,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -8178,8 +8186,11 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                     ],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },
@@ -8976,6 +8987,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -8990,6 +9002,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -9004,8 +9017,11 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                     ],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },
@@ -9053,6 +9069,7 @@ mod tests {
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -9067,8 +9084,11 @@ mod tests {
                             last_status: Some("done".to_owned()),
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                     ],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },
