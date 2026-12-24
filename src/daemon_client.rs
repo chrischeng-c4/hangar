@@ -2233,3 +2233,7 @@ mod stop_record_tests {
         server.join().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "daemon_answer_tests.rs"]
+mod answer_tests;
