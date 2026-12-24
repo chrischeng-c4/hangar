@@ -203,9 +203,20 @@ fn read_pid(file: &Path) -> Option<libc::pid_t> {
     fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
+/// The state that `ps` shows for a process; empty when there is none.
+fn state_of(pid: libc::pid_t) -> String {
+    let shown = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&shown.stdout).trim().to_owned()
+}
+
+/// A program that has ended keeps its process id until its parent, or the system
+/// for an orphan, asks how it ended. It is not alive then, for the app neither.
 fn alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only checks.
-    unsafe { libc::kill(pid, 0) == 0 }
+    let state = state_of(pid);
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// The window as `main` opens it, and how many shells it started itself.
@@ -328,11 +339,16 @@ fn it_goes_on_by_itself_once_after_the_old_programs_have_ended() {
     let daemon = Daemon::start();
     let pid = daemon.open_claude_that_nobody_waits_for(12);
     daemon.stop();
+    let record = fs::read_to_string(daemon.record());
     let (mut window, relaunched) = waiting(&daemon.socket, PATIENCE);
     let shown = texts(&window);
     assert!(shown.contains("This can take up to 30 seconds."), "{shown}");
     wait_for(&mut window, |_| relaunched.load(Ordering::SeqCst) == 1);
-    assert!(!alive(pid), "it went on while the program lived");
+    assert!(
+        !alive(pid),
+        "it went on while the program lived: {pid} is {:?}, the record was {record:?}",
+        state_of(pid)
+    );
     assert!(window.runtime_mut().take_close());
 }
 
