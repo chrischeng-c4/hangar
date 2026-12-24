@@ -1,8 +1,8 @@
 //! Which tabs are quiet and folded (docs/quiet-tabs.md, #279).
 
 use super::*;
+use crate::profile_keys_tests::{shells, show_window};
 use crate::quiet::{FEWEST, QUIET_AFTER};
-use std::cell::RefCell;
 use weave_desktop::testing::Harness;
 
 const NOW: u64 = 1_800_000_000;
@@ -85,16 +85,72 @@ fn the_shown_tab_a_pinned_one_and_a_private_terminal_are_never_quiet() {
 }
 
 #[test]
-fn a_tab_without_a_time_was_not_used_and_one_from_the_future_was() {
+fn a_tab_without_a_time_was_not_used() {
     let mut old = tab("old", Status::Idle);
     old.last_used = None;
     assert!(
         old.is_quiet(false, NOW),
         "from the file of an older version"
     );
-    // The clock of the computer was set back.
-    old.last_used = Some(NOW + 60 * 60);
-    assert!(!old.is_quiet(false, NOW));
+}
+
+#[test]
+fn a_time_in_the_future_counts_only_when_it_is_near() {
+    let mut tab = tab("tab", Status::Idle);
+    // The clock was set back a little.
+    tab.last_used = Some(NOW + 60);
+    assert!(!tab.is_quiet(false, NOW));
+    // The clock was wrong by a year: this says nothing about the use.
+    tab.last_used = Some(NOW + 365 * 24 * 60 * 60);
+    assert!(tab.is_quiet(false, NOW));
+}
+
+/// A window whose shells cannot start.
+fn sessions_that_fail(cx: &mut Setup) -> Rc<Sessions> {
+    let (woken, _) = cx.channel();
+    let (answered, _) = cx.channel();
+    let (telemetry, _) = cx.channel();
+    let (system, _) = cx.channel();
+    Rc::new(Sessions::new(
+        || {
+            Ok(Launch {
+                options: SpawnOptions::new("/nowhere/shell", "/"),
+                fallback: false,
+            })
+        },
+        Clipboard::memory(),
+        woken,
+        answered,
+        telemetry,
+        system,
+        Arc::new(|_, _| {}),
+    ))
+}
+
+#[test]
+fn a_tab_whose_shell_could_not_start_is_never_quiet() {
+    let (_window, (state, _), _) = show_window(1280., |cx| {
+        let sessions = sessions_that_fail(cx);
+        let failed = sessions.open(Some(Path::new("/")), Some("shop"));
+        let id = failed.live.expect("a number");
+        assert!(matches!(sessions.tab(id), Some(Tab::Failed(_))));
+        let mut shop = workspace(FEWEST);
+        // One is opened so, the other gets the shell that it asked for.
+        apply_started_session(&mut shop.sessions[2], failed.clone());
+        shop.sessions.push(failed);
+        (Rusterm::new(vec![shop]), Some(sessions))
+    });
+    state.with(|h| {
+        let shop = &h.workspaces[0];
+        for index in [2, FEWEST + 1] {
+            let mut tab = shop.sessions[index].clone();
+            tab.last_used = Some(LONG_AGO);
+            assert!(!tab.is_quiet(false, NOW), "tab {index}");
+            // It is to be started again when it is shown.
+            tab.live = None;
+            assert!(tab.is_quiet(false, NOW), "tab {index}");
+        }
+    });
 }
 
 #[test]
@@ -178,12 +234,19 @@ fn a_folded_tab_that_is_shown_or_pinned_comes_out() {
 }
 
 #[test]
-fn when_fewer_than_five_would_stay_folded_all_come_out() {
+fn only_the_busy_tab_comes_out_also_when_fewer_than_five_stay_folded() {
     let mut shop = workspace(FEWEST);
     shop.fold_quiet(NOW);
     assert_eq!(folded(&shop).len(), FEWEST);
     shop.sessions[1].status = Status::Running;
     shop.unfold();
+    assert_eq!(
+        folded(&shop),
+        ["quiet-1", "quiet-2", "quiet-3", "quiet-4"],
+        "a program does not put five tabs into the strip"
+    );
+    // The user changes the tab: now the four come out too.
+    shop.fold_quiet(NOW);
     assert_eq!(folded(&shop), [""; 0]);
 }
 
@@ -277,22 +340,9 @@ fn what_a_program_does_is_no_use_by_the_user() {
     assert!(tab.is_quiet(false, NOW));
 }
 
-/// A window that shows `rusterm`, and its state.
+/// A window that shows `rusterm` without shells, and its state.
 fn window(rusterm: Rusterm) -> (Harness, Shared) {
-    let kept: Rc<RefCell<Option<Shared>>> = Rc::default();
-    let out = Rc::clone(&kept);
-    let mut window = Harness::open(1280., 800., move |wake| {
-        WeaveApp::new(
-            move || wake.wake(),
-            move |cx| {
-                let state = signal(rusterm);
-                *out.borrow_mut() = Some(state);
-                view_of(cx, state, None, None)
-            },
-        )
-    });
-    window.draw();
-    let state = kept.borrow().expect("the window was made");
+    let (window, state, _) = show_window(1280., |_| (rusterm, None));
     (window, state)
 }
 
@@ -317,5 +367,46 @@ fn the_window_notes_each_change_of_the_tab_and_lets_a_busy_tab_out() {
     assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 5);
     assert_eq!(state.with(|h| used(h, "quiet-1")), Some(NOW + 60));
     assert_eq!(state.with(|h| used(h, "quiet-3")), Some(LONG_AGO));
+    quiet::set_now(None);
+}
+
+#[test]
+fn a_command_for_a_tab_of_another_profile_is_no_use_by_the_user() {
+    quiet::set_now(Some(NOW));
+    let (mut window, shared, ui) = show_window(1280., |cx| {
+        let (mut rusterm, ui) = shells(cx);
+        let mut quiet = workspace(6);
+        quiet.selected = 1;
+        rusterm.profiles[1].workspaces.push(quiet);
+        rusterm.profiles[1].selected = 1;
+        (rusterm, ui)
+    });
+    let (state, set_state) = shared;
+    let sessions = ui.expect("sessions");
+    let seen = |h: &Rusterm| {
+        let tabs = h.profiles.iter().flat_map(|desk| &desk.workspaces);
+        let tabs = tabs.flat_map(|workspace| &workspace.sessions);
+        let times: Vec<_> = tabs.map(|tab| (tab.last_used, tab.folded)).collect();
+        (h.used_tab.clone(), times)
+    };
+    let before = state.with(seen);
+
+    quiet::set_now(Some(NOW + 100));
+    later::in_profile(shared, &sessions, 1, || {
+        assert_eq!(state.with(|h| h.profile_index), 1);
+        set_state.update(|h| h.workspaces[1].sessions[3].status = Status::Idle);
+    });
+    window.draw();
+    assert_eq!(state.with(seen), before, "in_profile");
+
+    let owned = state.with(|h| h.profiles[1].workspaces[0].sessions[0].live);
+    set_state.update(|h| {
+        h.in_owner(owned.expect("a shell"), |h| {
+            assert_eq!(h.profile_index, 1);
+            h.workspaces[1].sessions[3].status = Status::Done;
+        });
+    });
+    window.draw();
+    assert_eq!(state.with(seen), before, "in_owner");
     quiet::set_now(None);
 }
