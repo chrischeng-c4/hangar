@@ -1117,13 +1117,14 @@ mod repair_tests {
         }
 
         /// A stub `rush` that writes its arguments to `<name>.log` and ends,
-        /// as a daemon that is gone again at once.
+        /// as a daemon that is gone again at once. It runs late: macOS looks at
+        /// a new program before its first line runs, and that has no limit.
         fn rush(&self, name: &str) -> PathBuf {
             let path = self.0.join(name);
             let log = self.0.join(format!("{name}.log"));
             fs::write(
                 &path,
-                format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display()),
+                format!("#!/bin/sh\nsleep 6\necho \"$@\" >> \"{}\"\n", log.display()),
             )
             .unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1282,7 +1283,13 @@ mod repair_tests {
         let scratch = Scratch::new("periodic");
         let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
         let _bridge = bridge(&rush, &dirs, SOON);
-        fs::remove_dir_all(&dirs.root).unwrap();
+        // `remove_dir_all`, with a check of the bridge between its two halves.
+        for name in SHIM_NAMES {
+            fs::remove_file(dirs.shims().join(name)).unwrap();
+        }
+        thread::sleep(SOON * 4);
+        fs::remove_dir(dirs.shims()).unwrap();
+        fs::remove_dir(&dirs.root).unwrap();
 
         eventually("shims never came back", || shims_point_at(&dirs, &rush));
     }
