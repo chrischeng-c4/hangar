@@ -121,13 +121,26 @@ impl Repo {
 
     fn answer_with(&self, changed: &[(&str, &str)]) -> String {
         let head = self.head();
-        self.at_merge(&[&self.base, &head], || answer(self.path(), &head, changed))
+        // The files as GitHub merges them.
+        let tree = git(
+            self.path(),
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--allow-unrelated-histories",
+                &self.base,
+                &head,
+            ],
+        );
+        self.at_merge(&tree, &[&self.base, &head], || {
+            answer(self.path(), &head, changed)
+        })
     }
 
-    /// Runs `what` while a commit with these parents is checked out, as GitHub
-    /// checks out the merge of a pull request with its base.
-    fn at_merge<T>(&self, parents: &[&str], what: impl FnOnce() -> T) -> T {
-        let mut args = vec!["commit-tree", "HEAD^{tree}", "-m", "merge"];
+    /// Runs `what` while a commit with these files and parents is checked out, as
+    /// GitHub checks out the merge of a pull request with its base.
+    fn at_merge<T>(&self, tree: &str, parents: &[&str], what: impl FnOnce() -> T) -> T {
+        let mut args = vec!["commit-tree", tree, "-m", "merge"];
         for parent in parents {
             args.extend(["-p", parent]);
         }
@@ -220,6 +233,73 @@ fn one_other_file_and_everything_runs() {
         repo.write(file, "changed\n");
         repo.commit("a document and more");
         assert_eq!(repo.answer(), "no", "{file:?}");
+    }
+}
+
+/// A link can lead to the code, and what reads all files may stop at a link to a
+/// folder or at a submodule. Only regular files are documents.
+#[test]
+fn a_link_and_a_submodule_are_no_documents() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mut repo = Repo::new();
+    let page = repo.path().join("docs/hive.md");
+    let link = repo.path().join("docs/link");
+
+    for target in ["../src", "hive.md", "nowhere"] {
+        git(repo.path(), &["reset", "-q", "--hard", &repo.base]);
+        symlink(target, &link).unwrap();
+        repo.commit("a link");
+        assert_eq!(repo.answer(), "no", "{target}");
+    }
+
+    git(repo.path(), &["reset", "-q", "--hard", &repo.base]);
+    fs::remove_file(&page).unwrap();
+    symlink("../src/lib.rs", &page).unwrap();
+    let linked = repo.commit("a document becomes a link");
+    assert_eq!(repo.answer(), "no");
+    // And back: one side is a link.
+    let start = std::mem::replace(&mut repo.base, linked);
+    fs::remove_file(&page).unwrap();
+    repo.write("docs/hive.md", "a page again\n");
+    repo.commit("the link becomes a document");
+    assert_eq!(repo.answer(), "no");
+    repo.base = start;
+
+    git(repo.path(), &["reset", "-q", "--hard", &repo.base]);
+    let entry = format!("160000,{},docs/other", repo.base);
+    git(
+        repo.path(),
+        &["update-index", "--add", "--cacheinfo", &entry],
+    );
+    git(repo.path(), &["commit", "-q", "-m", "a submodule"]);
+    assert_eq!(repo.answer(), "no", "a submodule");
+
+    // A page that can be executed is still a regular file.
+    git(repo.path(), &["reset", "-q", "--hard", &repo.base]);
+    fs::set_permissions(&page, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.commit("another mode");
+    assert_eq!(repo.answer(), "yes");
+}
+
+/// The branch changes a document that `main` has moved into the code. Git
+/// follows the move, so the merge changes the code.
+#[test]
+fn a_document_that_main_has_moved_into_the_code_counts() {
+    for (to, wanted) in [
+        ("src/hive.md", "no"),
+        ("docs/agent-guide.md", "no"),
+        ("docs/bees.md", "yes"),
+    ] {
+        let mut repo = Repo::new();
+        let page = fs::read_to_string(repo.path().join("docs/hive.md")).unwrap();
+        repo.write("docs/hive.md", &format!("{page}one more line\n"));
+        repo.commit("a document");
+        assert_eq!(repo.answer(), "yes");
+        git(repo.path(), &["switch", "-q", "main"]);
+        git(repo.path(), &["mv", "docs/hive.md", to]);
+        repo.base = repo.commit("main moves it");
+        git(repo.path(), &["switch", "-q", "work"]);
+        assert_eq!(repo.answer(), wanted, "{to}");
     }
 }
 
@@ -348,7 +428,7 @@ fn a_doubt_means_that_everything_runs() {
         &[&head, &repo.base],
         &[&repo.base, &head, unknown_parent(&repo).as_str()],
     ] {
-        let said = repo.at_merge(parents, || answer(repo.path(), &head, &[]));
+        let said = repo.at_merge("HEAD^{tree}", parents, || answer(repo.path(), &head, &[]));
         assert_eq!(said, "no", "{parents:?}");
     }
     assert_eq!(answer(repo.path(), &head, &[]), "no", "the head itself");
@@ -390,7 +470,7 @@ fn a_change_of_main_that_the_branch_drops_counts() {
 fn no_or_two_merge_bases_mean_that_everything_runs() {
     let repo = Repo::new();
     git(repo.path(), &["switch", "-q", "--orphan", "alone"]);
-    repo.write("docs/hive.md", "new\n");
+    repo.write("docs/alone.md", "new\n");
     repo.commit("no common commit");
     assert_eq!(repo.answer(), "no");
 
@@ -483,8 +563,7 @@ const READS_NO_DOCUMENT: &[(&str, &str)] = &[
     ("scripts/licenses.py", "Rusterm.app (docs/bundled-rush.md)"),
     ("src/discover.rs", "create_dir_all(root.join(\"docs\"))"),
     ("src/discover.rs", "\"repo/feat/docs\""),
-    ("src/lib.rs", "\"/repos/main/docs\""),
-    ("src/lib.rs", "\"docs\"),"),
+    ("src/lib.rs", "(\"/repos/main/docs\", \"docs\"),"),
     ("src/links.rs", "https://example.com/docs/"),
     ("src/sample.rs", "~/dev/design-system/docs"),
     ("tests/control.rs", "main.join(\"docs\")"),
@@ -525,23 +604,15 @@ fn documents_in(line: &str) -> Vec<String> {
     found
 }
 
-/// Each line of code that names a document, but no whole-line comment.
+/// Each line that names a document, in every tracked file that is no document
+/// itself, so that a new folder is not left out. Whole-line comments do not count.
 fn lines_that_name_a_document() -> Vec<(String, usize, String)> {
-    let files = git(
-        root(),
-        &[
-            "ls-files",
-            "src",
-            "tests",
-            "scripts",
-            "build.rs",
-            "Cargo.toml",
-            ".github",
-        ],
-    );
+    let files = git(root(), &["ls-files"]);
     let mut found = Vec::new();
     for file in files.lines() {
-        if NOT_SEARCHED.contains(&file) || file.ends_with(".md") {
+        let document =
+            file.starts_with("docs/") || file.starts_with("design/") || file.ends_with(".md");
+        if document || NOT_SEARCHED.contains(&file) {
             continue;
         }
         let Ok(text) = fs::read_to_string(root().join(file)) else {
