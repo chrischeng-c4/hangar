@@ -263,7 +263,8 @@ pub(crate) fn read_workspace(shared: Shared, ui: &Ui) {
     let Some((key, root, folders)) = shared.0.with(|h| what_to_read(h, ui)) else {
         return;
     };
-    off_window(
+    // The next look reads it, and the log says why.
+    let _ = off_window(
         shared,
         sessions,
         move || look(&root, folders),
@@ -480,7 +481,7 @@ pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
         }
         return;
     };
-    off_window(
+    let started = off_window(
         (state, set_state),
         sessions,
         make,
@@ -499,6 +500,9 @@ pub(crate) fn create_quick_tab_worktree((state, set_state): Shared, ui: &Ui) {
             }
         },
     );
+    if let Err(error) = started {
+        say((state, set_state), error);
+    }
 }
 
 /// The new tab of the worktree at `path`, unless the picker was closed.
@@ -521,7 +525,7 @@ fn open_in((state, set_state): Shared, ui: &Ui, serial: u64, path: PathBuf) {
     };
     let folder = path.clone();
     let counted = sessions.shell_on_the_way();
-    off_window(
+    let started = off_window(
         (state, set_state),
         sessions,
         move || asker.ask(Some(&folder), None),
@@ -544,4 +548,7 @@ fn open_in((state, set_state): Shared, ui: &Ui, serial: u64, path: PathBuf) {
             }
         },
     );
+    if let Err(error) = started {
+        say((state, set_state), error);
+    }
 }
