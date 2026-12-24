@@ -114,6 +114,23 @@ impl Processes for Live {
     }
 }
 
+/// How often this thread did what should be done seldom.
+#[cfg(test)]
+pub(crate) mod counted {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Session files opened and read.
+        pub(crate) static READS: Cell<usize> = const { Cell::new(0) };
+        /// Maps from a process to its children built.
+        pub(crate) static MAPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(what: &'static std::thread::LocalKey<Cell<usize>>) {
+        what.with(|n| n.set(n.get() + 1));
+    }
+}
+
 /// Default Claude Code sessions metadata directory (`$HOME/.claude/sessions`).
 pub fn default_sessions_dir() -> Option<PathBuf> {
     #[cfg(test)]
@@ -225,6 +242,37 @@ pub(crate) fn detect_trees_in(
     )
 }
 
+/// As [`detect_trees_in`], with the children of every process.
+#[allow(dead_code)]
+pub(crate) fn detect_trees(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<Detection>> {
+    detect_trees_in(shell_pids, folder, || children.0.clone(), args, transcripts)
+}
+
+/// The children of every process.
+pub(crate) struct Children(Vec<(u32, u32)>);
+
+impl Children {
+    pub(crate) fn of(edges: &[(u32, u32)]) -> Self {
+        Self(edges.to_vec())
+    }
+
+    /// `root` and what runs under it, shallowest first.
+    #[allow(dead_code)]
+    fn under(&self, root: u32) -> Vec<u32> {
+        descendants_bfs(root, &self.0)
+    }
+}
+
+/// What is kept of the session files from one pass to the next.
+#[derive(Default)]
+pub(crate) struct Files;
+
 /// The session files of one folder, each read once.
 pub(crate) struct Folder {
     projects: PathBuf,
@@ -247,6 +295,12 @@ impl Folder {
                 .collect(),
             unreadable,
         }
+    }
+
+    /// As [`Self::load`], without reading a file again that did not change.
+    #[allow(dead_code)]
+    pub(crate) fn load_with(sessions_dir: &Path, _files: &mut Files) -> Self {
+        Self::load(sessions_dir)
     }
 
     /// Whether the job `job` was started with `--resume` of the session `id`.
@@ -355,6 +409,8 @@ struct SessionFile {
 /// that says anything, such as one left by an earlier process of this pid.
 fn session_file(sessions_dir: &Path, pid: u32) -> Result<Option<SessionFile>, ()> {
     let path = sessions_dir.join(format!("{pid}.json"));
+    #[cfg(test)]
+    counted::add(&counted::READS);
     let bytes = match read_small(&path, SESSION_FILE_LIMIT) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -872,6 +928,8 @@ fn descendants_bfs(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     if root_pid == 0 {
         return Vec::new();
     }
+    #[cfg(test)]
+    counted::add(&counted::MAPS);
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for &(pid, ppid) in edges {
         if pid > 0 && ppid > 0 && pid != ppid {
@@ -899,8 +957,34 @@ fn descendants_bfs(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     order
 }
 
+/// The `(pid, ppid)` pairs of the living processes of this user, from one call.
+#[allow(dead_code)]
+fn process_table() -> Option<Vec<(u32, u32)>> {
+    None
+}
+
+/// Who asks for the process table.
+#[allow(dead_code)]
+struct Asker {
+    pid: u32,
+    ppid: u32,
+    uid: u32,
+}
+
+/// The pairs in the answer of the kernel. `None` when it has not the expected
+/// form, or the asker is not in it.
+#[allow(dead_code)]
+fn pairs(_answer: &[u8], _asker: &Asker) -> Option<Vec<(u32, u32)>> {
+    None
+}
+
 /// Enumerates `(pid, ppid)` for live processes on macOS via `libproc`.
 pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
+    one_by_one()
+}
+
+/// The process table with one question for each process.
+fn one_by_one() -> Vec<(u32, u32)> {
     // SAFETY: Standard macOS libproc `proc_listpids` + `proc_pidinfo` calls.
     unsafe {
         let bytes = libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
@@ -1154,6 +1238,10 @@ fn hash_text(text: &str) -> String {
     text.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
+
+#[cfg(test)]
+#[path = "claude_session_same_tests.rs"]
+mod same_tests;
 
 #[cfg(test)]
 mod tests {

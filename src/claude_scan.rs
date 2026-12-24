@@ -900,6 +900,63 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Writes a session file that did not change for a while.
+    fn write_old(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let then = SystemTime::now() - Duration::from_secs(60);
+        file.set_modified(then).unwrap();
+    }
+
+    fn count(what: &'static std::thread::LocalKey<std::cell::Cell<usize>>) -> usize {
+        what.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_pass_builds_one_map_of_the_processes_for_the_tabs_of_all_profiles() {
+        use crate::claude_session::counted::MAPS;
+        let (dir, other) = (scratch("one-map"), scratch("one-map-other"));
+        fs::write(dir.join("101.json"), br#"{"sessionId":"sess-a"}"#).unwrap();
+        fs::write(other.join("301.json"), br#"{"sessionId":"sess-c"}"#).unwrap();
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200), (3, 300)]));
+        let (a, b, c) = (slot(None), slot(None), slot(None));
+        scanner.register(1, Arc::clone(&a));
+        scanner.register(2, Arc::clone(&b));
+        scanner.register_in(3, Arc::clone(&c), Some(other.clone()));
+        let before = count(&MAPS);
+        scanner.scan();
+        assert_eq!(value(&a), Some(info("sess-a", None)));
+        assert_eq!(value(&b), None);
+        assert_eq!(value(&c), Some(info("sess-c", None)));
+        assert_eq!(count(&MAPS) - before, 1);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn a_pass_reads_only_the_session_files_that_changed() {
+        use crate::claude_session::counted::READS;
+        let dir = scratch("one-read");
+        for pid in [101, 201, 301] {
+            let body = format!(r#"{{"sessionId":"sess-{pid}"}}"#);
+            write_old(&dir.join(format!("{pid}.json")), &body);
+        }
+        let scanner = scanner_for(&dir, daemon(&[(1, 100), (2, 200), (3, 300)]));
+        let slots = [slot(None), slot(None), slot(None)];
+        for (id, slot) in (1..).zip(&slots) {
+            scanner.register(id, Arc::clone(slot));
+        }
+        let before = count(&READS);
+        assert_eq!(scanner.scan(), vec![1, 2, 3]);
+        assert_eq!(count(&READS) - before, 3);
+        // As long as before, and as old.
+        write_old(&dir.join("201.json"), r#"{"sessionId":"sess-new"}"#);
+        assert_eq!(scanner.scan(), vec![2]);
+        assert_eq!(value(&slots[1]), Some(info("sess-new", None)));
+        assert_eq!(count(&READS) - before, 4);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_pass_asks_the_daemon_once_for_every_tab() {
         let dir = scratch("one-query");
