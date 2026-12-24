@@ -8,6 +8,7 @@
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`rusterm` CLI、`/tmp/rusterm-ctl-<uid>.sock` JSON-RPC、`rusterm mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
 - [The window never waits for rustermd](docs/window-and-rustermd.md)（視窗的主執行緒不等 `rustermd`：背景讀畫面、每個分頁依序送出輸入、控制指令移出主執行緒；#174 的設計）
+- [A hidden window stays awake while there is work](docs/app-nap.md)（有 agent 工作或控制指令時，macOS 不壓低看不見的視窗；閒置時照常省電）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
 - [Ember bridge](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計；2026-12-20 核准，排在 0.7.0 之後實作）
@@ -60,6 +61,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
 - `src/hive/`、`src/hive_view.rs`：由 `rustermd` 持有的 SQLite 工作流、Claude Code／Codex／agy 背景任務，以及側欄 Pipelines 和 Settings → Agent profiles。需以 `RUSTERM_HIVE=1` 啟動，預設關閉。
 - `src/links.rs`：`⌘+Click` 偵測（`http(s)://` URL、`path:line:col`、`! <cmd>` 區塊）、可視 `! <cmd>` 浮動按鈕掃描與非阻塞 `/usr/bin/open`。可能執行程式的檔案只用 `open -R` 在 Finder 顯示（`src/opening.rs`）。
 - `src/notify.rs`：背景 macOS Notification Center 通知與 Dock 提醒（純 Obj-C runtime FFI）。
+- `src/awake.rs`：有程式工作或控制指令進行時，請 macOS 不要對看不見的視窗啟用 App Nap（詳見 `docs/app-nap.md`）。
 - `src/wake.rs`：以單一共用背景計時器（`SharedWaker`）限制終端機喚醒視窗的頻率，避免每個分頁各自開啟睡眠執行緒。
 - `src/git_head.rs`：不啟動子行程、直接讀取 `.git/HEAD`（含 worktree `gitdir:`）並以 `(dev, ino, mtime)` 快取偵測 git branch。
 - `src/rush_bridge.rs`：自動監管 `rush --daemon`、建立 `shims/` 並注入多 agent 環境變數，以及透過 `rpc.sock`（與 Seatbelt POSIX FIFO 後備）輪詢遙測與控制並行閘門（gate）。
