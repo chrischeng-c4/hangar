@@ -156,6 +156,25 @@ fn a_tab_whose_shell_could_not_start_is_never_quiet() {
 }
 
 #[test]
+fn a_shell_that_ended_with_an_error_is_never_quiet() {
+    let mut ended = tab("ended", Status::Idle);
+    ended.live = Some(7);
+    for exit in [ExitStatus::Code(1), ExitStatus::Signal(9)] {
+        ended.exit = Some(exit);
+        assert!(!ended.is_quiet(false, NOW), "{exit:?}: its icon is red");
+    }
+    ended.exit = Some(ExitStatus::Code(0));
+    assert!(ended.is_quiet(false, NOW), "it ended well");
+    // A folded one comes out when its shell ends so.
+    let mut shop = workspace(FEWEST);
+    shop.fold_quiet(NOW);
+    shop.sessions[2].exit = Some(ExitStatus::Code(1));
+    assert!(shop.has_to_unfold());
+    shop.unfold();
+    assert_eq!(folded(&shop), ["quiet-0", "quiet-2", "quiet-3", "quiet-4"]);
+}
+
+#[test]
 fn a_new_tab_counts_as_used_when_it_is_opened() {
     quiet::set_now(Some(NOW));
     let new = Session::new("~/dev/new", None, Program::Shell, Status::Idle);
