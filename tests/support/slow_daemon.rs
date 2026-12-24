@@ -1,0 +1,225 @@
+//! A stand-in for a `rustermd` that is late. It passes each request on to a
+//! real one in the test, after as long as the test says for this kind of
+//! request. Nothing here makes load.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rusterm::daemon::DaemonServer;
+
+#[derive(Default)]
+struct Held {
+    /// How long each kind of request waits, by its `op`.
+    delays: HashMap<String, Duration>,
+    asked: Vec<(String, Option<u64>)>,
+    /// The newest request of each kind that was passed on.
+    passed: HashMap<String, serde_json::Value>,
+    /// The next request of this kind loses its connection.
+    cut: Vec<(String, Cut)>,
+    subscribers: Vec<UnixStream>,
+    clients: Vec<UnixStream>,
+    /// How many connections are open.
+    open: usize,
+}
+
+/// When a connection ends.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cut {
+    /// `rustermd` never sees the request.
+    Before,
+    /// `rustermd` carries it out, and nobody hears its answer.
+    After,
+    /// Right after the answer.
+    Behind,
+}
+
+type Shared = Arc<(Mutex<Held>, Condvar)>;
+
+pub struct SlowDaemon {
+    /// Where the window connects.
+    pub socket: PathBuf,
+    /// The real one, for the test itself.
+    pub direct: PathBuf,
+    pub server: DaemonServer,
+    held: Shared,
+}
+
+impl SlowDaemon {
+    pub fn start(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = |end: &str| {
+            PathBuf::from(format!(
+                "/tmp/rt-slow-{}-{tag}-{n}{end}",
+                std::process::id()
+            ))
+        };
+        let (socket, direct) = (name(".sock"), name("-real.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let server = DaemonServer::start(&direct).expect("daemon");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let held = Shared::default();
+        let (shared, upstream) = (Arc::clone(&held), direct.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (shared, upstream) = (Arc::clone(&shared), upstream.clone());
+                shared.0.lock().unwrap().open += 1;
+                std::thread::spawn(move || {
+                    relay(client, &upstream, &shared);
+                    shared.0.lock().unwrap().open -= 1;
+                });
+            }
+        });
+        Self {
+            socket,
+            direct,
+            server,
+            held,
+        }
+    }
+
+    /// From now on requests of these kinds wait for `delay`.
+    pub fn hold(&self, ops: &[&str], delay: Duration) {
+        let mut held = self.held.0.lock().unwrap();
+        for op in ops {
+            held.delays.insert((*op).to_owned(), delay);
+        }
+    }
+
+    /// Lets every request through, also those that wait now.
+    pub fn release(&self) {
+        self.held.0.lock().unwrap().delays.clear();
+        self.held.1.notify_all();
+    }
+
+    /// Tells the window something, as `rustermd` does to a subscriber.
+    pub fn push(&self, value: &serde_json::Value) {
+        let line = format!("{value}\n");
+        for stream in &mut self.held.0.lock().unwrap().subscribers {
+            let _ = stream.write_all(line.as_bytes());
+        }
+    }
+
+    /// Ends the connection of the next request of this kind.
+    pub fn cut(&self, op: &str, when: Cut) {
+        self.held.0.lock().unwrap().cut.push((op.to_owned(), when));
+    }
+
+    /// As `rustermd` does to a subscriber that did not read for 2 s.
+    pub fn cut_subscriptions(&self) {
+        for stream in self.held.0.lock().unwrap().subscribers.drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Ends every connection, as a `rustermd` that has gone. A new one works.
+    pub fn end_connections(&self) {
+        let clients = std::mem::take(&mut self.held.0.lock().unwrap().clients);
+        for stream in clients {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        // An end that is still open here is not gone for the client.
+        while self.held.0.lock().unwrap().open > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The kinds of all requests that arrived, in their order.
+    pub fn order(&self) -> Vec<String> {
+        let held = self.held.0.lock().unwrap();
+        held.asked.iter().map(|(op, _)| op.clone()).collect()
+    }
+
+    /// The newest request of this kind that `rustermd` got.
+    pub fn last(&self, op: &str) -> Option<serde_json::Value> {
+        self.held.0.lock().unwrap().passed.get(op).cloned()
+    }
+
+    /// How many requests of this kind arrived, for one tab or for all.
+    pub fn asked(&self, op: &str, id: Option<u64>) -> usize {
+        let held = self.held.0.lock().unwrap();
+        let of = |(name, tab): &&(String, Option<u64>)| name == op && (id.is_none() || *tab == id);
+        held.asked.iter().filter(of).count()
+    }
+}
+
+impl Drop for SlowDaemon {
+    fn drop(&mut self) {
+        self.release();
+        self.server.shutdown();
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.direct);
+    }
+}
+
+fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
+    let Ok(server) = UnixStream::connect(upstream) else {
+        return;
+    };
+    let mut requests = BufReader::new(client.try_clone().expect("clone"));
+    let known = client.try_clone().expect("clone");
+    held.0.lock().unwrap().clients.push(known);
+    let mut answers = BufReader::new(server.try_clone().expect("clone"));
+    let (mut to_client, mut to_server) = (client, server);
+    let mut line = String::new();
+    while requests.read_line(&mut line).is_ok_and(|count| count > 0) {
+        let request: serde_json::Value = serde_json::from_str(&line).expect("json");
+        let op = request["op"].as_str().unwrap_or_default().to_owned();
+        if op == "subscribe" {
+            let stream = to_client.try_clone().expect("clone");
+            held.0.lock().unwrap().subscribers.push(stream);
+        }
+        wait(held, &op, request["id"].as_u64());
+        let cut = {
+            let mut state = held.0.lock().unwrap();
+            let due = state.cut.iter().position(|(kind, _)| *kind == op);
+            due.map(|at| state.cut.remove(at).1)
+        };
+        if cut == Some(Cut::Before) {
+            break;
+        }
+        if to_server.write_all(line.as_bytes()).is_err() {
+            break;
+        }
+        held.0.lock().unwrap().passed.insert(op.clone(), request);
+        loop {
+            line.clear();
+            if !answers.read_line(&mut line).is_ok_and(|count| count > 0)
+                || cut == Some(Cut::After)
+                || to_client.write_all(line.as_bytes()).is_err()
+                || cut == Some(Cut::Behind)
+            {
+                let _ = to_client.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            // A subscription has answers without end.
+            if op != "subscribe" {
+                break;
+            }
+        }
+        line.clear();
+    }
+    let _ = to_server.shutdown(std::net::Shutdown::Both);
+    let _ = to_client.shutdown(std::net::Shutdown::Both);
+}
+
+fn wait(held: &Shared, op: &str, id: Option<u64>) {
+    let start = Instant::now();
+    let mut state = held.0.lock().unwrap();
+    state.asked.push((op.to_owned(), id));
+    while let Some(left) = state
+        .delays
+        .get(op)
+        .and_then(|delay| delay.checked_sub(start.elapsed()))
+        .filter(|left| !left.is_zero())
+    {
+        state = held.1.wait_timeout(state, left).unwrap().0;
+    }
+}

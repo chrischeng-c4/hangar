@@ -20,7 +20,7 @@ Closing issues, the 1.0.0 tag, deployments, repo settings and rulesets stay with
 ## Build and test
 
 - The toolchain is pinned in `rust-toolchain.toml` (1.99.1). Only rustup's `cargo` reads that file.
-- CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`. There is no coverage threshold. Keep these passing.
+- CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, the tests in two parts at the same time (`scripts/test-part.sh`). There is no coverage threshold. Keep these passing.
 - Development run: `cargo run`. When Cargo's `build.build-dir` is set per checkout, no `--target-dir` is needed. If a target dir is needed, use the folder of this checkout: `cargo run --target-dir /tmp/cargo-target/rusterm-<worktree or main>`.
 - Install the app, `rush` and the `rusterm` CLI with `./scripts/bundle-app.sh`. Use `--skip-build` to package an existing release binary. `./scripts/bundle-app.sh --print-target-dirs` prints the target folders of this checkout without building.
 - Signing: the script signs `Rusterm.app` and `~/.local/bin/rush` with the identity in `RUSTERM_SIGN_IDENTITY` (default `Hangar Local Signing`). It falls back to ad-hoc signing with a warning when the identity is not in the keychain. Keep a fixed identity: macOS ties privacy grants to the designated requirement, and an ad-hoc signature changes it with every build, so the grants are asked again. Create the identity once with `./scripts/create-signing-identity.sh`; the install never creates it. `./scripts/bundle-app.sh --print-sign-identity` prints the identity that would be used, or `adhoc`. Do not create certificates or change the keychain from a test; the tests in `tests/bundle_signing.rs` stub `security` and `codesign` on `PATH`.
@@ -39,4 +39,5 @@ Rusterm 只維護兩條發行線。每條線只有一個固定安裝位置。產
 - 兩條線的工作區、控制 socket、rustermd、Rush 執行目錄和 Hive 儲存分開。兩邊的 Default 都沿用使用者的 `~/.claude/`。切換通道時避免重複續接同一個 Claude 對話。
 - 升正式版前，備份原 App 和工作區設定。App 備份用保留 bundle 的 ZIP。打包暫存放在不索引的目錄，完成後清掉本次建立的暫存，避免 Spotlight 出現重複圖示。
 - 關閉視窗後仍可能有終端在執行。依使用者的指示保留或停止程序，未獲授權時保留執行中的工作。要求保持關閉時只做離線驗證。
+- 發行用的 DMG 由 GitHub Actions 的 workflow `dmg` 建置並放到草稿 release，由使用者發佈（見 [docs/release-dmg.md](docs/release-dmg.md)）。它只建置正式版，不安裝任何東西。
 - 依照 [Rusterm 發版技能](skills/rusterm/SKILL.md) 執行建置、安裝、DMG 打包與清理。各通道的正式指令記載於 [README](README.md#正式版測試版與本機-dmg)。

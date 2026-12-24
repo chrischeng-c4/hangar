@@ -2,6 +2,9 @@
 //! only folders that no other account can write. Every run here ends before an
 //! app is assembled or installed.
 
+mod bundle_support;
+use bundle_support::Stand;
+
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -39,13 +42,18 @@ impl Drop for Scratch {
 /// Runs the script with its home and its stage folder in `scratch`, and no
 /// program to find in the build folders. Returns what it wrote to stderr.
 fn run(scratch: &Scratch, arguments: &[&str], rusterm: &Path, rush: &Path) -> String {
-    let output = Command::new("/bin/bash")
-        .arg(script())
-        .args(arguments)
-        .env("HOME", &scratch.0)
+    // The rush source is a stand-in checkout (RUSH_DIR), so that nothing is fetched.
+    let stand = Stand::bare_at(scratch.0.clone());
+    // The rush of the pair is in its folder, when that folder can be used.
+    let usable = fs::metadata(rush).map_or(true, |m| m.permissions().mode() & 0o022 == 0);
+    if usable {
+        fs::create_dir_all(rush.join("release")).unwrap();
+        fs::copy(scratch.0.join("made/rush"), rush.join("release/rush")).unwrap();
+    }
+    let output = stand
+        .command(arguments)
         .env("RUSTERM_TARGET_DIR", rusterm)
         .env("RUSH_TARGET_DIR", rush)
-        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
         .output()
         .unwrap();
     assert!(!output.status.success(), "the script went on");
@@ -171,22 +179,20 @@ fn a_long_version_report_does_not_end_the_script() {
     let scratch = Scratch::new("pipe");
     scratch.folder("target", 0o755);
     scratch.folder("target/release", 0o755);
+    let stand = Stand::at(scratch.0.clone());
     let program = scratch.0.join("target/release/rusterm");
     fs::write(
         &program,
-        "#!/bin/sh\necho '{}'\nhead -c 300000 /dev/zero | tr '\\0' ' '\n",
+        format!(
+            "#!/bin/sh\necho '{{\"expected_rush_sha\":\"{}\"}}'\nhead -c 300000 /dev/zero | tr '\\0' ' '\n",
+            stand.commit
+        ),
     )
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     let stage = scratch.0.join("stage");
-    let output = Command::new("/bin/bash")
-        .arg(script())
-        .args(["--skip-build", "--stage-dir", stage.to_str().unwrap()])
-        .env("HOME", &scratch.0)
-        .env("RUSTERM_TARGET_DIR", scratch.0.join("target"))
-        .env("RUSTERM_SIGN_IDENTITY", "no-such-identity-for-a-test")
-        .env_remove("RUSH_SHA")
-        .env_remove("RUSTERM_RUSH_SHA")
+    let output = stand
+        .command(&["--skip-build", "--stage-dir", stage.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(

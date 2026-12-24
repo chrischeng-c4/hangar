@@ -182,6 +182,18 @@ pub(crate) struct Done {
     pending: Option<Pending>,
 }
 
+#[cfg(test)]
+impl Done {
+    /// A restart that went well and that nobody waits for.
+    pub(crate) fn went_well() -> Self {
+        Self {
+            result: Ok("token".to_owned()),
+            stopped: false,
+            pending: None,
+        }
+    }
+}
+
 /// What the window keeps for a restart: the way back from the worker thread.
 struct Handle {
     done: weave_desktop::Sender<Done>,
@@ -560,7 +572,7 @@ pub(crate) fn confirm_would_end((_, set_state): crate::Shared) {
 
 /// The user confirmed: stop rustermd and restart into the installed build.
 pub(crate) fn confirm_stop_all(
-    (_, set_state): crate::Shared,
+    (state, set_state): crate::Shared,
     sessions: &std::rc::Rc<crate::sessions::Sessions>,
 ) {
     // A second press must not undo what the first one set.
@@ -568,6 +580,7 @@ pub(crate) fn confirm_stop_all(
         set_state.update(|h| h.restart_ask = None);
         return;
     }
+    crate::apply_details((state, set_state), sessions);
     set_state.update(|h| {
         h.restart_ask = None;
         // The tabs end now; their Claude ids stay in the saved file.

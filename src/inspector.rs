@@ -36,7 +36,7 @@ pub(crate) const WIDTH: f32 = 320.;
 /// The space inside the panel around its parts.
 const PADDING: f32 = 16.;
 /// The width of the parts.
-const CONTENT: f32 = WIDTH - 2. * PADDING;
+pub(crate) const CONTENT: f32 = WIDTH - 2. * PADDING;
 /// Between the icon, the title and the close button.
 const HEADER_GAP: f32 = 10.;
 /// The space between the terminal and the panel.
@@ -100,26 +100,57 @@ pub(crate) fn one_line(text: &str, columns: usize) -> String {
     line
 }
 
+/// The widths of the ASCII characters from the space on in the UI font, the
+/// wider one of its two weights, in hundredths of the font size, rounded up.
+/// Each is the width alone or in a run, whichever is more: the font pulls two
+/// slashes together, but not a slash and a letter.
+#[rustfmt::skip]
+const ASCII: [u8; 95] = [
+    25, 32, 39, 77, 53, 92, 64, 21, 36, 36, 54, 52, 30, 35, 30, 29,
+    57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 31, 31, 52, 52, 52, 50,
+    105, 65, 63, 68, 68, 58, 56, 70, 73, 28, 55, 64, 55, 89, 72, 73,
+    61, 73, 63, 61, 59, 68, 64, 91, 61, 62, 60, 35, 29, 35, 58, 50,
+    50, 56, 59, 54, 59, 55, 32, 59, 57, 26, 26, 52, 26, 88, 57, 58,
+    59, 59, 35, 51, 33, 57, 48, 78, 50, 48, 50, 36, 30, 36, 53,
+];
+
 /// A little more than the width of `grapheme` in the UI font, in parts of
 /// the font size. Surface cannot measure or elide a text while a view is
 /// built.
 fn advance(grapheme: &str) -> f32 {
     match grapheme.chars().next().unwrap_or(' ') {
-        ' ' => 0.27,
-        'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.31,
-        'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '/' | '"' => 0.42,
-        'm' | 'w' => 0.88,
-        'M' | 'W' => 1.0,
-        '@' => 1.1,
-        '%' => 1.0,
-        '0'..='9' => 0.6,
-        'A'..='Z' => 0.72,
-        'a'..='z' => 0.56,
-        c if c.is_ascii() => 0.66,
+        c @ ' '..='~' => f32::from(ASCII[c as usize - 0x20]) / 100.,
+        '·' => 0.31,
         c if u32::from(c) >= 0x1f000 => 1.35,
+        '—' => 1.02,
+        c if grapheme.width() == 1 && letter(c) => letter_advance(c),
         _ if grapheme.width() > 1 => 1.02,
         _ => 0.92,
     }
+}
+
+/// Whether `c` is a letter of accented Latin, Greek, Cyrillic or Vietnamese.
+fn letter(c: char) -> bool {
+    c.is_alphabetic()
+        && matches!(c, '\u{c0}'..='\u{1c3}' | '\u{370}'..='\u{45f}' | '\u{1ea0}'..='\u{1eff}')
+}
+
+fn letter_advance(c: char) -> f32 {
+    match c {
+        'Љ' | 'Њ' | 'Щ' | 'Ю' | 'Ш' | 'Æ' | 'Œ' | 'œ' => 1.02,
+        'æ' | 'ш' | 'щ' | 'ю' | 'љ' | 'њ' | 'ω' | 'ώ' | 'ŵ' | 'ŉ' | 'Ж' | 'М' | 'Ф' | 'Ы' | 'Ћ'
+        | 'Ђ' | 'Μ' | 'Φ' | 'Ψ' | 'Ώ' | 'Ή' | 'Ό' | 'Ύ' | 'ϓ' | 'ϔ' | 'Ϻ' | 'Ŵ' | 'Ĳ' => {
+            0.92
+        }
+        'м' | 'ф' | 'ы' | 'ж' | 'φ' | 'ψ' => 0.76,
+        c if c.is_lowercase() => 0.65,
+        _ => 0.76,
+    }
+}
+
+/// A little more than the width of `text` at `size`, in pixels.
+pub(crate) fn width_of(text: &str, size: f32) -> f32 {
+    text.graphemes(true).map(advance).sum::<f32>() * size
 }
 
 /// `text` as one line that is at most `width` pixels wide at `size`.
@@ -308,7 +339,7 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
 }
 
 /// A named box, so that a test and a screen reader can find a part.
-fn part(id: &str, name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn part(id: &str, name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
     V::new(Node::new(Role::Group, name).id(id).styled(style)).children(children)
 }
 
@@ -316,7 +347,7 @@ fn heading(title: &str) -> V {
     medium(title, 11., ON_SURFACE_VARIANT)
 }
 
-fn section(title: &str, lines: impl IntoIterator<Item = V>) -> V {
+pub(crate) fn section(title: &str, lines: impl IntoIterator<Item = V>) -> V {
     group(
         "",
         Style::column().gap(6.),
@@ -363,7 +394,8 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     // Beside the icon and the close button, and the mark of a session name.
-    let room = CONTENT - 2. * 32. - 2. * HEADER_GAP - if named.is_some() { 22. } else { 0. };
+    let words_room = CONTENT - 2. * 32. - 2. * HEADER_GAP;
+    let room = words_room - if named.is_some() { 22. } else { 0. };
     let title = medium(&fitted(session.display_name(), room, 14.), 14., ON_SURFACE);
     let title = match named {
         Some(name) => inline(
@@ -375,19 +407,23 @@ fn header(session: &Session, tab: Option<&Tab>, state: Shared, ui: &Ui) -> V {
         ),
         None => part("inspector-title", session.name(), Style::row(), [title]),
     };
-    let words = group(
-        "",
-        Style::column().grow(1.).clip(true),
-        [
-            title,
-            part(
-                "info-agent",
-                session.program.label(),
-                Style::row(),
-                [text(&subtitle(session, tab), 11., ON_SURFACE_VARIANT)],
-            ),
-        ],
-    );
+    // The words give way, never the close button.
+    let words = Node::new(Role::Group, "")
+        .shrink_to_fit_width()
+        .styled(Style::column().grow(1.).clip(true));
+    let words = View::new(words).children([
+        title,
+        part(
+            "info-agent",
+            session.program.label(),
+            Style::row(),
+            [text(
+                &fitted(&subtitle(session, tab), words_room, 11.),
+                11.,
+                ON_SURFACE_VARIANT,
+            )],
+        ),
+    ]);
     let close = icon_button(
         "inspector-close-btn",
         "Close Inspector",
@@ -494,7 +530,8 @@ fn status_line(app: &Rusterm, session: &Session) -> Option<V> {
 /// The most of a text that a screen reader gets; the panel shows less.
 pub(crate) const WHOLE: usize = 500;
 
-fn progress_bar(percent: u8) -> V {
+/// The bar of a percentage, as wide as there is room.
+pub(crate) fn bar(percent: u8, color: Color) -> V {
     let percent = percent.min(100);
     let fill = group(
         "",
@@ -502,10 +539,10 @@ fn progress_bar(percent: u8) -> V {
             .width(Length::Percent(f32::from(percent) / 100.))
             .height(Length::Px(6.))
             .radius(3.)
-            .background(RUNNING),
+            .background(color),
         [],
     );
-    let track = group(
+    group(
         "",
         Style::row()
             .grow(1.)
@@ -513,13 +550,17 @@ fn progress_bar(percent: u8) -> V {
             .radius(3.)
             .background(SURFACE_HIGH),
         [fill],
-    );
+    )
+}
+
+fn progress_bar(percent: u8) -> V {
+    let percent = percent.min(100);
     let words = format!("{percent}%");
     part(
         "osc7501-progress",
         &words,
         Style::row().gap(10.).align(Align::Center),
-        [track, text(&words, 11., ON_SURFACE_VARIANT)],
+        [bar(percent, RUNNING), text(&words, 11., ON_SURFACE_VARIANT)],
     )
 }
 
@@ -702,6 +743,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     let below_status = parts.len();
     parts.extend(task(session));
     parts.extend(subtasks(session));
+    parts.extend(crate::context_view::parts(app, session));
     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
     parts.extend(changes(app, session));
     parts.extend(resources(app, session));

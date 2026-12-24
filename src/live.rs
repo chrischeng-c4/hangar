@@ -2,10 +2,11 @@
 //! of it, and the keyboard, pointer and clipboard that drive it.
 
 use crate::names::CLI;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,11 +25,14 @@ use weave_desktop::{action, Action};
 
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
+use crate::control::Call;
+use crate::copies::Copies;
+use crate::deliver::steps;
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
 };
-use crate::transport::{InProcessTransport, SessionTransport};
+use crate::transport::{InProcessTransport, MakeSteps, Now, SentDone, SessionTransport, Steps};
 use crate::{folder, git_head, input, links, look, wake};
 
 /// The least time between two wakes for a changed status of a program.
@@ -106,6 +110,13 @@ enum PointerGesture {
     },
 }
 
+/// A command as the user saw it. It runs only while the screen still has it.
+#[derive(Clone)]
+struct SeenCommand {
+    screen: Arc<Snapshot>,
+    block: links::VisibleBangBlock,
+}
+
 /// Surface cancels a held press when its handle changes. An overlay index
 /// alone is not stable because the terminal can replace the command in place.
 struct CommandActions {
@@ -117,7 +128,7 @@ struct CommandActions {
 impl CommandActions {
     fn new(live: &Rc<Live>, index: usize, block: &links::VisibleBangBlock) -> Self {
         let expected = Rc::new(block.clone());
-        let bind = |invoke: fn(&Live, &str)| {
+        let bind = |invoke: fn(&Live, &SeenCommand)| {
             // Shown owns the handles. A strong reference would keep the PTY alive.
             let live = Rc::downgrade(live);
             let expected = Rc::clone(&expected);
@@ -126,18 +137,22 @@ impl CommandActions {
                 let now = live.transport.snapshot();
                 let current = {
                     let shown = live.shown.borrow();
-                    shown.bang_blocks.get(index) == Some(expected.as_ref())
-                        && links::still_shown(&now, &shown.snapshot, &expected)
+                    let same = shown.bang_blocks.get(index) == Some(expected.as_ref())
+                        && links::still_shown(&now, &shown.snapshot, &expected);
+                    same.then(|| SeenCommand {
+                        screen: Arc::clone(&shown.snapshot),
+                        block: expected.as_ref().clone(),
+                    })
                 };
-                if current {
-                    invoke(&live, &expected.command);
+                if let Some(current) = current {
+                    invoke(&live, &current);
                 }
             }))
         };
         Self {
-            run: bind(Live::run_bang_command),
-            tty: bind(Live::run_tty_command),
-            copy: bind(Live::copy_bang_command),
+            run: bind(|live, seen| live.run_shown(&seen.block.command, Some(seen))),
+            tty: bind(|live, seen| live.run_tty_command(&seen.block.command, Some(seen))),
+            copy: bind(|live, seen| live.copy_bang_command(&seen.block.command)),
         }
     }
 }
@@ -208,6 +223,9 @@ struct Shown {
     /// Visible `! <cmd>` blocks in `snapshot`, cached across frames.
     bang_blocks: Vec<links::VisibleBangBlock>,
     bang_actions: Vec<OnceCell<CommandActions>>,
+    /// The pointer of a selection past the edge. The view scrolls later in a
+    /// tab of `rustermd`, and the selection then goes on to this place.
+    past_edge: Option<PointerInput>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
 }
@@ -236,6 +254,7 @@ impl Shown {
             wheel: 0.,
             bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
             bang_blocks,
+            past_edge: None,
             redraws: 0,
         }
     }
@@ -281,9 +300,21 @@ struct SearchSlot {
     cost: Duration,
     /// When a thread will wake the window for a search that has to wait.
     timer: Option<Instant>,
+    /// Counts the lists of matches that were shown.
+    list: u64,
+    /// Matches of this list that a scroll went to, and where each was then.
+    followed: Vec<(SearchMatch, SearchMatch)>,
+    /// The scrollback is gone, and the window has not shown it.
+    cleared: bool,
 }
 
 impl SearchSlot {
+    /// What a scroll finds of the list before this one says nothing now.
+    fn new_list(&mut self) {
+        self.list += 1;
+        self.followed.clear();
+    }
+
     /// A search holds the screen of its tab, so a long one leaves twice its
     /// own time to the program before the next.
     fn due(&self) -> Option<Instant> {
@@ -324,10 +355,51 @@ pub(crate) struct Live {
     open_failure: Arc<Mutex<OpenFailure>>,
     search_slot: Arc<Mutex<SearchSlot>>,
     waker: RefCell<Option<Waker>>,
+    /// The copies of all tabs of the window.
+    copies: RefCell<Copies>,
+    /// The view was moved since the user typed. The screen that shows it can
+    /// be late.
+    moved: Cell<bool>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
     (color.0, color.1, color.2)
+}
+
+/// One write, or none for no bytes.
+fn at_once(bytes: Vec<u8>) -> Steps {
+    if bytes.is_empty() {
+        return Steps::new();
+    }
+    vec![(Duration::ZERO, bytes)]
+}
+
+/// Whether a paste may have it. Refused before it is copied again: the
+/// terminal cannot take more.
+fn fits(text: &str) -> bool {
+    let fits = text.len() <= INPUT_LIMIT - PASTE_MARKS;
+    if !fits {
+        eprintln!(
+            "{CLI}: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
+            text.len()
+        );
+    }
+    fits && !text.is_empty()
+}
+
+fn paste_steps(text: &str, now: &Now) -> Steps {
+    let bracketed = now.screen.bracketed_paste;
+    at_once(input::paste_for_app(text, bracketed, now.is_claude_code()))
+}
+
+/// What becomes of a text on its way into a tab, in this order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// The program has an input box, so nothing was typed.
+    HandedBack,
+    Typing,
+    /// Whether all of it was written. Also after [`Fate::HandedBack`].
+    Done(bool),
 }
 
 impl Live {
@@ -483,6 +555,8 @@ impl Live {
             open_failure: Arc::default(),
             search_slot: Arc::default(),
             waker: RefCell::new(None),
+            copies: RefCell::default(),
+            moved: Cell::new(false),
         })
     }
 
@@ -495,6 +569,11 @@ impl Live {
     /// thread, other than the screen.
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
         *self.waker.borrow_mut() = Some(Arc::new(wake));
+    }
+
+    /// The copies of the window, which this tab shares.
+    pub(crate) fn set_copies(&self, copies: &Copies) {
+        *self.copies.borrow_mut() = copies.clone();
     }
 
     /// Opens an address or a file. A failure shows a bar that closes itself.
@@ -543,6 +622,7 @@ impl Live {
     /// Says whether the window shows this session. A session that comes into
     /// view takes the output that arrived while it was hidden.
     pub fn set_visible(&self, visible: bool) {
+        self.transport.set_shown(visible);
         if !self.visible.swap(visible, Ordering::SeqCst) && visible {
             self.refresh();
         }
@@ -562,12 +642,6 @@ impl Live {
     /// Reads both exit status and OSC 7501 program status in one transport call.
     pub fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
         self.transport.program_status()
-    }
-
-    /// Updates cached folder and git branch (used when backed by `rustermd`).
-    pub fn update_location(&self, folder: PathBuf, branch: Option<String>) {
-        *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = folder;
-        *self.branch.lock().unwrap_or_else(PoisonError::into_inner) = branch;
     }
 
     #[cfg(test)]
@@ -633,75 +707,90 @@ impl Live {
             .and_then(|info| info.name.clone())
     }
 
-    /// Writes raw bytes directly to the session's PTY input queue.
-    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+    /// Puts a line into the queue of the tab, as `tab open --cmd` types it,
+    /// and says where to hear whether it was written.
+    pub(crate) fn type_line(&self, line: String) -> Result<Receiver<bool>, String> {
+        let (tell, written) = channel();
+        let bytes = line.into_bytes();
         self.transport.acknowledge_status();
         self.transport
-            .write_user(bytes)
-            .map_err(|err| format!("failed to write to terminal: {err}"))
+            .write_checked(
+                bytes.len(),
+                Box::new(move |_| at_once(bytes)),
+                Box::new(move |typed| {
+                    let _ = tell.send(typed);
+                }),
+            )
+            .map_err(|err| format!("failed to write to terminal: {err}"))?;
+        Ok(written)
     }
 
-    /// Sends text (and optional Enter) from the Control Plane (`tab.send`).
+    /// Sends text (and optional Enter) from the Control Plane (`tab.send`), and
+    /// says how many bytes and where to hear what becomes of it.
     ///
     /// For non-empty messages with `enter = true` sent to TUI agents (such as
     /// Claude Code) or long/pasted bursts, the trailing `\r` is written as a
     /// separate PTY write after a brief delay so TUI input parsers (e.g. Ink)
     /// do not swallow Enter as part of the paste burst.
-    pub fn send_control_input(
+    ///
+    /// A text with Enter is only for a program that reports nothing as far as
+    /// the window knows. When it turns out to be another one, nothing is typed
+    /// and the text is handed back: the message must be
+    /// [delivered](crate::deliver::deliver).
+    pub(crate) fn send_control_input(
         &self,
         text: &str,
         enter: bool,
         paste: bool,
-    ) -> Result<usize, String> {
-        let claude = self.is_claude_code();
-        let bracketed_active = self.shown.borrow().snapshot.bracketed_paste;
-        let use_bracketed =
-            paste || (claude && bracketed_active && (text.contains('\n') || text.len() > 32));
-        let payload = if text.is_empty() {
-            Vec::new()
-        } else if use_bracketed {
-            input::paste(text, true)
-        } else {
-            text.as_bytes().to_vec()
+        call: &Call,
+    ) -> Result<(usize, Receiver<Fate>), String> {
+        let typed = move |text: &str, now: &Now| match (text.is_empty(), enter) {
+            (true, true) => at_once(b"\r".to_vec()),
+            (true, false) => Steps::new(),
+            _ => steps(text, paste, enter, now),
         };
-
-        let total = payload.len() + usize::from(enter);
-        if payload.is_empty() {
-            if enter {
-                self.write_bytes(b"\r")?;
-            }
-            return Ok(total);
+        // For the answer. What is typed goes by the program as it is then.
+        let shown = Now {
+            screen: Arc::clone(&self.shown.borrow().snapshot),
+            exit: None,
+            status: self.status(),
+            typed: 0,
+        };
+        let total = typed(text, &shown).iter().map(|(_, b)| b.len()).sum();
+        let (tell, fate) = channel();
+        if total == 0 {
+            let _ = tell.send(Fate::Done(true));
+            return Ok((0, fate));
         }
-
-        self.write_bytes(&payload)?;
-        if enter {
-            if claude || paste || payload.len() > 32 {
-                let delay = if payload.len() > 256 {
-                    Duration::from_millis(80)
-                } else {
-                    Duration::from_millis(50)
-                };
-                let transport = Arc::clone(&self.transport);
-                let spawned = std::thread::Builder::new()
-                    .name("rusterm-send-enter".to_owned())
-                    .spawn(move || {
-                        std::thread::sleep(delay);
-                        let _ = transport.write_user(b"\r");
-                    });
-                if spawned.is_err() {
-                    let _ = self.transport.write_user(b"\r");
-                }
-            } else {
-                self.write_bytes(b"\r")?;
-            }
-        }
-        Ok(total)
+        let (text, call, told) = (text.to_owned(), call.clone(), tell.clone());
+        let make: MakeSteps = Box::new(move |now| {
+            let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
+            let fate = match () {
+                () if enter && !text.is_empty() && reports => Fate::HandedBack,
+                () if call.begin() => Fate::Typing,
+                () => return Steps::new(),
+            };
+            let steps = match fate {
+                Fate::Typing => typed(&text, now),
+                _ => Steps::new(),
+            };
+            let _ = told.send(fate);
+            steps
+        });
+        let done = Box::new(move |written| {
+            let _ = tell.send(Fate::Done(written));
+        });
+        self.transport.acknowledge_status();
+        self.transport
+            .write_checked(total, make, done)
+            .map_err(|err| format!("failed to write to terminal: {err}"))?;
+        Ok((total, fate))
     }
 
-    /// Returns up to the last `limit` lines of terminal output (scrollback + screen),
-    /// with trailing blank lines trimmed.
-    pub fn tail_lines(&self, limit: usize) -> Vec<String> {
-        self.transport.tail_lines(limit)
+    /// Whether the program says what it does. A message for it is
+    /// [delivered](crate::deliver::deliver), and not only typed.
+    pub(crate) fn reports(&self) -> bool {
+        self.status().is_some_and(|status| status.app.is_some())
     }
 
     /// The columns and rows of the terminal.
@@ -727,6 +816,13 @@ impl Live {
         }
     }
 
+    /// Whether the program has put anything on the screen.
+    pub(crate) fn has_written(&self) -> bool {
+        let screen = self.transport.snapshot();
+        screen.cursor_cell.is_some_and(|cell| cell != (0, 0))
+            || screen.cells.iter().any(|cell| cell.character != ' ')
+    }
+
     pub fn grid_id(&self) -> &str {
         &self.ids.grid
     }
@@ -734,11 +830,19 @@ impl Live {
     /// Takes the screen as it is now, and the answer of a search that has
     /// arrived.
     pub fn refresh(&self) {
+        self.take_cleared();
+        self.take_followed();
         self.take_answer();
         let changed = self.take_snapshot();
         self.search_again();
         if !self.take_answer() && changed {
             self.shown.borrow_mut().redraw();
+        }
+        let past_edge = self.shown.borrow_mut().past_edge.take();
+        if let Some(input) = past_edge.filter(|_| changed) {
+            self.extend_selection(input, false);
+        } else {
+            self.shown.borrow_mut().past_edge = past_edge;
         }
     }
 
@@ -755,6 +859,11 @@ impl Live {
         let mut shown = self.shown.borrow_mut();
         if Arc::ptr_eq(&snapshot, &shown.snapshot) {
             return false;
+        }
+        if snapshot.size != shown.snapshot.size {
+            // Its lines are wrapped at other places now.
+            shown.selection = None;
+            shown.gesture = None;
         }
         shown.snapshot = snapshot;
         if !shown.search_query.is_empty() {
@@ -842,15 +951,9 @@ impl Live {
         if matches.is_none() && !jump {
             return false;
         }
-        let mut matches = matches.unwrap_or_default();
-        if let Some(&latest) = matches.last().filter(|_| jump) {
-            self.take_snapshot();
-            let query = self.shown.borrow().search_query.clone();
-            if let Some(now) = self.transport.scroll_to_match(&query, latest) {
-                follow(&mut matches, latest, now);
-            }
-            self.take_snapshot();
-        }
+        let matches = matches.unwrap_or_default();
+        let latest = matches.last().copied().filter(|_| jump);
+        self.slot().new_list();
         let last = matches.len().checked_sub(1);
         let mut shown = self.shown.borrow_mut();
         shown.search_current = match (jump, shown.search_current) {
@@ -859,7 +962,57 @@ impl Live {
         };
         shown.search_matches = matches;
         shown.redraw();
+        drop(shown);
+        if let Some(latest) = latest {
+            self.go_to(latest);
+        }
         true
+    }
+
+    /// Scrolls to a match. Where it is by then can come later.
+    fn go_to(&self, found: SearchMatch) {
+        let query = self.shown.borrow().search_query.clone();
+        let slot = Arc::clone(&self.search_slot);
+        let list = self.slot().list;
+        let wake = self.wake_from_elsewhere();
+        self.moved.set(true);
+        self.transport.follow_match(
+            &query,
+            found,
+            Box::new(move |now| {
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.list == list {
+                    slot.followed.extend(now.map(|now| (found, now)));
+                }
+                drop(slot);
+                wake();
+            }),
+        );
+        self.take_followed();
+        self.take_snapshot();
+        self.shown.borrow_mut().redraw();
+    }
+
+    /// Wakes the window, unless it is called on this thread.
+    fn wake_from_elsewhere(&self) -> impl Fn() + Send + 'static {
+        let waker = self.waker.borrow().clone();
+        let asker = std::thread::current().id();
+        move || {
+            if std::thread::current().id() != asker {
+                waker.iter().for_each(|wake| wake());
+            }
+        }
+    }
+
+    /// Moves the matches to where a scroll has found them.
+    fn take_followed(&self) {
+        let followed = std::mem::take(&mut self.slot().followed);
+        for (found, now) in followed {
+            let mut shown = self.shown.borrow_mut();
+            let gone = follow(&mut shown.search_matches, found, now);
+            shown.search_current = shown.search_current.map(|i| i.saturating_sub(gone));
+            shown.redraw();
+        }
     }
 
     /// What was asked for and not yet shown is no longer wanted.
@@ -870,6 +1023,7 @@ impl Live {
             .unwrap_or_else(PoisonError::into_inner);
         slot.query += 1;
         slot.answer = None;
+        slot.new_list();
         slot.running = false;
         slot.stale = false;
     }
@@ -930,7 +1084,7 @@ impl Live {
     /// `(current_1based, total)`.
     pub fn step_search(&self, forward: bool) -> (usize, usize) {
         self.refresh();
-        let (query, found) = {
+        let found = {
             let mut shown = self.shown.borrow_mut();
             let total = shown.search_matches.len();
             if total == 0 {
@@ -943,15 +1097,9 @@ impl Live {
                 (None, false) => total - 1,
             };
             shown.search_current = Some(next);
-            (shown.search_query.clone(), shown.search_matches[next])
+            shown.search_matches[next]
         };
-        if let Some(now) = self.transport.scroll_to_match(&query, found) {
-            let mut shown = self.shown.borrow_mut();
-            let gone = follow(&mut shown.search_matches, found, now);
-            shown.search_current = shown.search_current.map(|i| i.saturating_sub(gone));
-        }
-        self.take_snapshot();
-        self.shown.borrow_mut().redraw();
+        self.go_to(found);
         self.search_count()
     }
 
@@ -973,8 +1121,27 @@ impl Live {
 
     /// Clears saved scrollback history and redraws at the bottom of the screen.
     /// The selection and the matches name lines that are gone.
+    /// For a tab of `rustermd` that is when it has answered.
     pub fn clear_scrollback(&self) {
-        if !self.transport.clear_scrollback() {
+        self.drop_selection();
+        let slot = Arc::clone(&self.search_slot);
+        let wake = self.wake_from_elsewhere();
+        self.transport.clear_later(Box::new(move |cleared| {
+            slot.lock().unwrap_or_else(PoisonError::into_inner).cleared |= cleared;
+            wake();
+        }));
+        self.take_cleared();
+    }
+
+    /// The lines are about to be at other places, and the screen that says
+    /// where can be late.
+    fn drop_selection(&self) {
+        self.shown.borrow_mut().gesture = None;
+        self.clear_selection();
+    }
+
+    fn take_cleared(&self) {
+        if !std::mem::take(&mut self.slot().cleared) {
             return;
         }
         self.drop_answers();
@@ -1012,6 +1179,9 @@ impl Live {
         let px = |value: f32| value.round().clamp(0.0, f32::from(u16::MAX)) as u16;
         self.shown.borrow_mut().cell = fit.cell;
         let before = self.shown.borrow().snapshot.size;
+        if (side(fit.columns), side(fit.rows)) != (before.columns, before.rows) {
+            self.drop_selection();
+        }
         if let Err(error) = self.transport.resize(
             side(fit.columns),
             side(fit.rows),
@@ -1024,8 +1194,6 @@ impl Live {
         let changed = self.shown.borrow().snapshot.size != before;
         if changed {
             let mut shown = self.shown.borrow_mut();
-            shown.selection = None;
-            shown.gesture = None;
             shown.redraw();
         }
         changed
@@ -1039,6 +1207,39 @@ impl Live {
         if self.transport.write_user(bytes).is_err() {
             return false;
         }
+        if self.moved.take() || self.shown.borrow().snapshot.scroll_offset > 0 {
+            self.transport.scroll_to_bottom();
+        }
+        self.typed();
+        true
+    }
+
+    /// [`Self::send`] of what depends on the program as it is then.
+    fn send_checked(&self, size: usize, make: MakeSteps) -> bool {
+        self.transport.acknowledge_status();
+        let sent = self.transport.write_checked(size, make, Box::new(|_| {}));
+        if sent.is_ok() {
+            self.typed();
+        }
+        sent.is_ok()
+    }
+
+    /// Types `line` when the user has typed nothing since `seq`. `done` hears
+    /// whether it was typed.
+    pub(crate) fn type_untouched(&self, line: String, seq: u64, done: SentDone) {
+        self.transport.acknowledge_status();
+        let size = line.len();
+        let make: MakeSteps = Box::new(move |now| {
+            if now.typed == seq && now.exit.is_none() {
+                at_once(line.into_bytes())
+            } else {
+                Steps::new()
+            }
+        });
+        let _ = self.transport.write_checked(size, make, done);
+    }
+
+    fn typed(&self) {
         let (scrolled, selected) = {
             let shown = self.shown.borrow();
             (shown.snapshot.scroll_offset > 0, shown.selection.is_some())
@@ -1049,19 +1250,23 @@ impl Live {
             shown.redraw();
         }
         if scrolled {
-            self.transport.scroll_to_bottom();
             self.refresh();
         }
-        true
     }
 
     /// Runs an extracted `! <cmd>` shell command in the active terminal.
+    #[cfg(test)]
+    pub fn run_bang_command(&self, cmd: &str) {
+        self.run_shown(cmd, None);
+    }
+
+    /// Runs a command, when the screen still has what the user `seen`.
     ///
     /// Inside Claude Code, sends a standalone `b"!"` immediately so Ink enters
     /// native Bash Mode, waits 35ms off the UI thread before pasting `cmd`, and
     /// waits 20ms before sending `b"\r"` to execute. Outside Claude Code, writes
-    /// `paste(cmd, bracketed)` + `b"\r"` synchronously.
-    pub fn run_bang_command(&self, cmd: &str) {
+    /// `paste(cmd, bracketed)` + `b"\r"` at once.
+    fn run_shown(&self, cmd: &str, seen: Option<&SeenCommand>) {
         if cmd.trim().is_empty() {
             self.focus();
             return;
@@ -1074,30 +1279,59 @@ impl Live {
             self.focus();
             return;
         }
-        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-        if self.is_claude_code() {
-            if self.send(b"!") {
-                let transport = Arc::clone(&self.transport);
-                let payload = input::paste(cmd, bracketed);
-                let _ = std::thread::Builder::new()
-                    .name("rusterm-bang-run".to_owned())
-                    .spawn(move || {
-                        std::thread::sleep(Duration::from_millis(35));
-                        if transport.write_user(&payload).is_ok() {
-                            std::thread::sleep(Duration::from_millis(20));
-                            let _ = transport.write_user(b"\r");
-                        }
-                    });
-            }
-        } else {
-            let mut bytes = input::paste(cmd, bracketed);
-            bytes.push(b'\r');
-            self.send(&bytes);
-        }
+        let (cmd, seen) = (cmd.to_owned(), seen.cloned());
+        self.send_checked(
+            cmd.len(),
+            Box::new(move |now| {
+                let gone = |seen: &SeenCommand| {
+                    !links::still_shown(&now.screen, &seen.screen, &seen.block)
+                };
+                if seen.as_ref().is_some_and(gone) {
+                    return Steps::new();
+                }
+                let mut bytes = input::paste(&cmd, now.screen.bracketed_paste);
+                if now.is_claude_code() {
+                    return vec![
+                        (Duration::ZERO, b"!".to_vec()),
+                        (Duration::from_millis(35), bytes),
+                        (Duration::from_millis(20), b"\r".to_vec()),
+                    ];
+                }
+                bytes.push(b'\r');
+                at_once(bytes)
+            }),
+        );
         self.focus();
     }
 
-    fn run_tty_command(&self, cmd: &str) {
+    /// Types a command that was clicked, without its Enter.
+    fn type_shown(&self, cmd: String) {
+        let screen = Arc::clone(&self.shown.borrow().snapshot);
+        self.send_checked(
+            cmd.len(),
+            Box::new(move |now| {
+                let has = |screen: &Snapshot| {
+                    let mut blocks = links::visible_bang_blocks(screen).into_iter();
+                    blocks.find(|block| block.command == cmd)
+                };
+                // One that left between the press and the release is typed as
+                // it was seen at the press.
+                let still = has(&screen)
+                    .is_none_or(|block| links::still_shown(&now.screen, &screen, &block));
+                if !still {
+                    return Steps::new();
+                }
+                let bracketed = now.screen.bracketed_paste;
+                at_once(input::encode_bang_command(
+                    &cmd,
+                    bracketed,
+                    now.is_claude_code(),
+                ))
+            }),
+        );
+    }
+
+    fn run_tty_command(&self, cmd: &str, seen: Option<&SeenCommand>) {
         if cmd.trim().is_empty() || cmd.chars().any(char::is_control) {
             return;
         }
@@ -1111,27 +1345,29 @@ impl Live {
                 .trim_start()
                 .strip_prefix(crate::names::CLI)
                 .unwrap_or(cmd);
-            self.run_bang_command(&format!("{}{args}", crate::instance_name()));
+            self.run_shown(&format!("{}{args}", crate::instance_name()), seen);
             return;
         }
         // Quote once for the caller. Run expansions, redirections and
         // pipelines only in the shell connected to the temporary PTY.
         let quoted = cmd.replace('\'', "'\\''");
-        self.run_bang_command(&format!(
-            "{} tty -- /bin/sh -c '{quoted}'",
-            crate::instance_name()
-        ));
+        let line = format!("{} tty -- /bin/sh -c '{quoted}'", crate::instance_name());
+        self.run_shown(&line, seen);
     }
 
     /// Copies an extracted `! <cmd>` shell command to the clipboard and restores
     /// keyboard focus to the terminal.
     pub fn copy_bang_command(&self, cmd: &str) {
         if !cmd.is_empty() {
-            if let Err(error) = self.clipboard.set_text(&links::visible_copy(cmd)) {
-                eprintln!("{CLI}: {error}");
-            }
+            self.copy_text(&links::visible_copy(cmd));
         }
         self.focus();
+    }
+
+    fn copy_text(&self, text: &str) {
+        if let Err(error) = self.copies.borrow().put(&self.clipboard, text) {
+            eprintln!("{CLI}: {error}");
+        }
     }
 
     pub fn copy(&self) {
@@ -1140,32 +1376,41 @@ impl Live {
             return;
         };
         let (start, end) = selection.ordered();
-        let text = self.transport.text_between(start, end);
-        if text.is_empty() {
-            return;
-        }
-        if let Err(error) = self.clipboard.set_text(&text) {
-            eprintln!("{CLI}: {error}");
-        }
+        let copying = self.copies.borrow().start();
+        let clipboard = self.clipboard.clone();
+        let done = Box::new(move |text| copying.finish(&clipboard, text));
+        self.transport.copy_between(start, end, done);
     }
 
     pub fn paste(&self) {
-        match self.clipboard.get_text() {
-            // Refused before it is copied again: the terminal cannot take it.
-            Ok(Some(text)) if text.len() > INPUT_LIMIT - PASTE_MARKS => {
-                eprintln!(
-                    "{CLI}: not pasted: {} bytes are more than the {INPUT_LIMIT} a paste takes",
-                    text.len()
-                );
+        // Asked before the clipboard is read: a copy that ends between the two
+        // is in the clipboard then.
+        let late = self.copies.borrow().late();
+        let text = match self.clipboard.get_text() {
+            Ok(text) => text.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("{CLI}: {error}");
+                String::new()
             }
-            Ok(Some(text)) if !text.is_empty() => {
-                let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-                let claude_code = self.is_claude_code();
-                self.send(&input::paste_for_app(&text, bracketed, claude_code));
+        };
+        let Some(late) = late else {
+            if fits(&text) {
+                self.send_checked(text.len(), Box::new(move |now| paste_steps(&text, now)));
             }
-            Ok(_) => {}
-            Err(error) => eprintln!("{CLI}: {error}"),
-        }
+            return;
+        };
+        // The text of ⌘C is on its way, and ⌘V means that text. What is typed
+        // after it stays behind it.
+        let copied = Arc::clone(&late);
+        self.transport
+            .hold_input(Box::new(move |stop| late.wait(stop)));
+        self.send_checked(
+            0,
+            Box::new(move |now| {
+                let text = copied.or(text).filter(|text| fits(text));
+                text.map_or_else(Steps::new, |text| paste_steps(&text, now))
+            }),
+        );
     }
 
     /// What a key press does, or `None` when it is not for the terminal.
@@ -1194,8 +1439,22 @@ impl Live {
             )
         };
         let bytes = input::encode(press, application_cursor, keyboard_flags)?;
+        let press = press.clone();
         Some(action(move || {
-            live.send(&bytes);
+            if live.transport.is_current() {
+                live.send(&bytes);
+                return;
+            }
+            // The modes of the program are not known here.
+            let press = press.clone();
+            live.send_checked(
+                bytes.len(),
+                Box::new(move |now| {
+                    let (cursor, flags) =
+                        (now.screen.application_cursor, now.screen.keyboard_flags);
+                    at_once(input::encode(&press, cursor, flags).unwrap_or_default())
+                }),
+            );
         }))
     }
 
@@ -1252,6 +1511,7 @@ impl Live {
     }
 
     fn pointer_down(&self, input: PointerInput) {
+        self.shown.borrow_mut().past_edge = None;
         let (screen, pos, col, row, mouse_mode, sgr_mouse) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
@@ -1276,6 +1536,13 @@ impl Live {
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
             let found =
                 links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
+            // A command is looked for again right before it runs. What else is
+            // in the place may be gone.
+            let runs = matches!(found, Some(links::LinkTarget::BangCommand(_)));
+            if !runs && !self.transport.is_current() {
+                self.focus();
+                return;
+            }
             if let Some(target) = found {
                 let mut shown = self.shown.borrow_mut();
                 shown.gesture = Some(PointerGesture::CmdClick {
@@ -1292,6 +1559,11 @@ impl Live {
         // TUI mouse reporting (unless Alt or Shift is held to bypass for local selection).
         let bypass = input.modifiers.alt || input.modifiers.shift;
         if mouse_mode != MouseMode::None && !bypass {
+            // The program that wanted it may have ended.
+            if !self.transport.is_current() {
+                self.focus();
+                return;
+            }
             let prefer_local_drag = input.button == Some(PointerButton::Primary)
                 && (self.is_claude_code() || mouse_mode == MouseMode::Click);
             if prefer_local_drag {
@@ -1469,7 +1741,8 @@ impl Live {
             None => {
                 // Hover motion in DEC ?1003h (`MouseMode::Motion`) with no button pressed.
                 let bypass = input.modifiers.alt || input.modifiers.shift;
-                if bypass {
+                // The program that wanted it may have ended.
+                if bypass || !self.transport.is_current() {
                     return;
                 }
                 let packet = {
@@ -1524,15 +1797,34 @@ impl Live {
             0
         };
         if scroll_lines != 0 {
+            self.moved.set(true);
             self.transport.scroll(scroll_lines);
-            let snapshot = self.transport.snapshot();
-            let mut shown = self.shown.borrow_mut();
-            if !Arc::ptr_eq(&snapshot, &shown.snapshot) {
-                shown.snapshot = snapshot;
-                shown.redraw();
+            if self.take_snapshot() {
+                self.shown.borrow_mut().redraw();
             }
         }
+        // Set first: the size of the new screen can have ended the gesture.
+        let mut shown = self.shown.borrow_mut();
+        shown.gesture = Some(PointerGesture::Select {
+            mode,
+            anchor_span,
+            dragged: dragged || scroll_lines != 0,
+        });
+        shown.past_edge = (scroll_lines != 0).then_some(input);
+        drop(shown);
+        self.extend_selection(input, true);
+    }
 
+    /// Selects from the start of the drag to the pointer in the shown screen.
+    fn extend_selection(&self, input: PointerInput, moved: bool) {
+        let Some(PointerGesture::Select {
+            mode,
+            anchor_span,
+            dragged,
+        }) = self.shown.borrow().gesture
+        else {
+            return;
+        };
         let (snapshot, pos) = {
             let shown = self.shown.borrow();
             let (row, col) = cells::cell_at(
@@ -1553,7 +1845,7 @@ impl Live {
         };
         let next_selection = extend_span(anchor_span, head_span);
         let now_dragged =
-            dragged || mode != SelectionMode::Char || scroll_lines != 0 || pos != anchor_span.0;
+            dragged || (moved && (mode != SelectionMode::Char || pos != anchor_span.0));
         let mut shown = self.shown.borrow_mut();
         shown.gesture = Some(PointerGesture::Select {
             mode,
@@ -1568,16 +1860,14 @@ impl Live {
     }
 
     fn pointer_up(&self, input: PointerInput) {
+        self.shown.borrow_mut().past_edge = None;
         let gesture = self.shown.borrow_mut().gesture.take();
         match gesture {
             Some(PointerGesture::CmdClick { .. }) => {
                 let target = self.shown.borrow_mut().pressed_link.take();
                 match target {
                     Some(links::LinkTarget::BangCommand(cmd)) => {
-                        let bracketed = self.shown.borrow().snapshot.bracketed_paste;
-                        let claude_code = self.is_claude_code();
-                        let bytes = input::encode_bang_command(&cmd, bracketed, claude_code);
-                        self.send(&bytes);
+                        self.type_shown(cmd);
                     }
                     Some(other) => self.open(&other),
                     None => {}
@@ -1725,6 +2015,11 @@ impl Live {
     /// Handles trackpad/mouse wheel input: routes to PTY mouse wheel reporting,
     /// alternate-screen cursor scroll (`?1007h`), or local scrollback history.
     pub fn scroll_input(&self, input: ScrollInput) {
+        if !self.transport.is_current() {
+            // The program that wanted the wheel may have ended.
+            self.shown.borrow_mut().wheel = 0.;
+            return;
+        }
         let (lines, snapshot, cell) = {
             let mut shown = self.shown.borrow_mut();
             shown.wheel -= input.delta.1;
@@ -1752,8 +2047,9 @@ impl Live {
             let _ = self.transport.write_user(&bytes);
         } else if snapshot.alternate_screen && snapshot.alternate_scroll && !input.modifiers.alt {
             let bytes = input::encode_alternate_scroll(lines, snapshot.application_cursor);
-            let _ = self.transport.write_user(&bytes);
+            let _ = self.transport.write_wheel(&bytes);
         } else {
+            self.moved.set(true);
             self.transport.scroll(lines);
             self.refresh();
         }
@@ -2021,9 +2317,7 @@ impl Live {
             format!("link-failed-copy-{session}"),
             10.,
             action(move || {
-                if let Err(error) = live.clipboard.set_text(&text) {
-                    eprintln!("{CLI}: {error}");
-                }
+                live.copy_text(&text);
                 live.focus();
             }),
         )
@@ -2941,6 +3235,9 @@ mod tests {
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
             self.inner.send_control_input(text, submit)
         }
+        fn deliver(&self, message: crate::deliver::Message) -> crate::deliver::Answer {
+            self.inner.deliver(message)
+        }
         fn resize(&self, c: u16, r: u16, w: u16, h: u16) -> std::io::Result<()> {
             self.inner.resize(c, r, w, h)
         }
@@ -2958,6 +3255,9 @@ mod tests {
         }
         fn text_between(&self, start: Position, end: Position) -> String {
             self.inner.text_between(start, end)
+        }
+        fn copy_between(&self, start: Position, end: Position, done: crate::transport::CopyDone) {
+            self.inner.copy_between(start, end, done);
         }
         fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
             self.inner.program_status()
@@ -2992,8 +3292,45 @@ mod tests {
         fn clear_scrollback(&self) -> bool {
             self.inner.clear_scrollback()
         }
+        fn follow_match(
+            &self,
+            query: &str,
+            found: SearchMatch,
+            done: crate::transport::FollowDone,
+        ) {
+            self.inner.follow_match(query, found, done);
+        }
+        fn clear_later(&self, done: crate::transport::ClearDone) {
+            self.inner.clear_later(done);
+        }
+        fn write_checked(
+            &self,
+            size: usize,
+            make: MakeSteps,
+            done: SentDone,
+        ) -> std::io::Result<()> {
+            self.inner.write_checked(size, make, done)
+        }
+        fn hold_input(&self, until: crate::transport::Hold) {
+            self.inner.hold_input(until);
+        }
+        fn drop_input(&self) {
+            self.inner.drop_input();
+        }
+        fn flush(&self, end: Instant) -> bool {
+            self.inner.flush(end)
+        }
         fn logical_line(&self, line: usize) -> Option<LogicalLine> {
             self.inner.logical_line(line)
+        }
+        fn set_shown(&self, shown: bool) {
+            self.inner.set_shown(shown);
+        }
+        fn sync_state(&self) -> std::io::Result<()> {
+            self.inner.sync_state()
+        }
+        fn is_current(&self) -> bool {
+            self.inner.is_current()
         }
     }
 
@@ -3480,7 +3817,8 @@ mod tests {
         live.wheel(40.0);
 
         // `send_control_input` with empty text + enter=true writes `\r`.
-        live.send_control_input("", true, false).unwrap();
+        live.send_control_input("", true, false, &Call::default())
+            .unwrap();
 
         // Search edge cases: 0 matches, `step_search` when current is None (forward & backward),
         // `clear_scrollback` while search is active, and `clear_search` when already empty.

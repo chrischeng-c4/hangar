@@ -110,8 +110,16 @@ fn a_new_tab_gets_the_plugin_when_on_and_nothing_when_off() {
         .expect("no plugin folder");
     assert!(dirs.ends_with(&plugin), "{dirs}");
 
+    // The status line of Claude is connected with the same switch.
+    let settings = concat!(names::var!("CLAUDE_SETTINGS"), "=");
+    let line = on.lines().find_map(|line| line.strip_prefix(settings));
+    let json: serde_json::Value = serde_json::from_str(line.expect("no settings")).unwrap();
+    let command = json["statusLine"]["command"].as_str().unwrap();
+    assert!(command.ends_with("' statusline-tap"), "{command}");
+
     let off = environment_of_a_new_tab(true, &data.join("off"));
     assert!(!off.contains(&plugin));
+    assert!(!off.contains(settings));
     let context = format!("{}=0", names::var!("AGENT_CONTEXT"));
     assert!(off.lines().any(|line| line == context));
     restart_window::set_test_dir(None);

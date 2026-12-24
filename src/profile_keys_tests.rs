@@ -338,7 +338,7 @@ fn nothing_goes_on_behind_the_restart_question() {
     window.draw();
     // From the command line.
     let to = serde_json::json!({"profile": "Work"});
-    let answer = dispatch_control(state, &sessions, "profile.select", &to);
+    let answer = answer_control(state, &sessions, "profile.select", &to);
     assert!(answer.is_err(), "{answer:?}");
     assert_eq!(selected(state), 0);
     // Escape is for the question, not for the panel under it.

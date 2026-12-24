@@ -43,6 +43,8 @@ use crate::{
 };
 
 const SIDEBAR_WIDTH: f32 = 264.;
+/// The width of the sidebar without the space at its sides.
+pub(crate) const SIDEBAR_CONTENT: f32 = SIDEBAR_WIDTH - 2. * 12.;
 const TOP_BAR_HEIGHT: f32 = 48.;
 const TAB_BAR_HEIGHT: f32 = 40.;
 const TAB_HEIGHT: f32 = 36.;
@@ -112,11 +114,31 @@ pub(crate) fn status_look(status: Status) -> (&'static VectorIcon, Color) {
     }
 }
 
+/// What a screen reader calls a tab: `usual`, or that it has not started.
+pub(crate) fn spoken(session: &Session, usual: String) -> String {
+    if session.not_started() {
+        return format!("{}, Claude, Not started", session.display_name());
+    }
+    usual
+}
+
+/// The color of a tab's name: dimmer while the tab has not started.
+pub(crate) fn name_ink(session: &Session, ink: Color) -> Color {
+    if session.not_started() {
+        return ON_SURFACE_VARIANT;
+    }
+    ink
+}
+
 /// The icon, color and words for what a session does now.
 pub(crate) fn state_of(
     session: &Session,
     tab: Option<&Tab>,
 ) -> (&'static VectorIcon, Color, String) {
+    if session.not_started() {
+        let moon = MaterialSymbol::DarkMode.icon();
+        return (moon, OUTLINE, "Not started".to_owned());
+    }
     let error = MaterialSymbol::Error.icon();
     if matches!(tab, Some(Tab::Failed(_))) {
         return (error, ERROR, "Failed to start".to_owned());
@@ -313,7 +335,7 @@ fn dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         return crate::dialog::workspace_dialog(form, app.window, state, ui);
     }
     if let Some(picker) = app.quick_tab_picker.as_ref() {
-        return crate::dialog::quick_tab_picker(picker, app.window, state, ui);
+        return crate::dialog::quick_tab_picker(picker, app, state, ui);
     }
     if let Some(index) = app.close_confirm {
         let workspace = app.workspaces.get(index)?;
@@ -501,6 +523,7 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let input = View::new(
         Node::new(Role::TextInput, "Filter workspaces")
             .id("workspace-filter")
+            .shrink_to_fit_width()
             .text(app.filter.as_str())
             .styled(
                 type_style(13., ON_SURFACE, UI_FONT_FAMILY)
@@ -519,8 +542,7 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     })
     .text_input_placeholder("Filter workspaces", ON_SURFACE_VARIANT)
     .center_single_line_text();
-    let search = group(
-        "",
+    let search = Node::new(Role::Group, "").shrink_to_fit_width().styled(
         Style::row()
             .grow(1.)
             .height(Length::Px(36.))
@@ -529,13 +551,13 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
             .align(Align::Center)
             .background(SURFACE_HIGH)
             .clip(true),
-        [
-            pad(4.),
-            symbol("filter-symbol", MaterialSymbol::Search, ON_SURFACE_VARIANT),
-            input,
-            pad(4.),
-        ],
     );
+    let search = View::new(search).children([
+        pad(4.),
+        symbol("filter-symbol", MaterialSymbol::Search, ON_SURFACE_VARIANT),
+        input,
+        pad(4.),
+    ]);
 
     let sort_btn = icon_button_colored(
         "workspace-sort",
@@ -663,7 +685,11 @@ fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         rows.push(pipelines);
     }
     rows.extend([settings_btn, gap(8.)]);
-    let column = group("", Style::column().grow(1.).clip(true), rows);
+    // Without the shrink, one row that is too wide would widen all of them.
+    let column = Node::new(Role::Group, "")
+        .shrink_to_fit_width()
+        .styled(Style::column().grow(1.).clip(true));
+    let column = View::new(column).children(rows);
     View::new(
         Node::new(Role::Navigation, "Workspaces")
             .id("sidebar")
@@ -690,6 +716,14 @@ fn pinned_workspaces_divider() -> V {
     )
 }
 
+/// The states that a workspace row counts, in its order.
+const STATES: [Status; 4] = [
+    Status::Failed,
+    Status::Waiting,
+    Status::Running,
+    Status::Done,
+];
+
 fn workspace_row(
     compact: bool,
     index: usize,
@@ -703,78 +737,79 @@ fn workspace_row(
     } else {
         (ON_SURFACE, ON_SURFACE_VARIANT)
     };
-    let title_row = if workspace.pinned {
-        let pin_color = if selected {
+    let sessions = workspace.sessions.len();
+    // What the row has beside the names: the space at its ends and the gaps,
+    // then the numbers, which are always complete. A digit is less than 7px.
+    let digits = |count: usize| 7. * count.to_string().len() as f32;
+    let counts = STATES
+        .map(|status| workspace.count(status))
+        .into_iter()
+        .filter(|count| *count > 0);
+    let taken = counts
+        .map(|count| 16. + digits(count))
+        .reduce(|sum, one| sum + 8. + one)
+        .unwrap_or(20.);
+    let mut room = SIDEBAR_CONTENT - 2. * 8. - 3. * 8. - taken;
+    if compact {
+        room -= digits(sessions) + 6.;
+    }
+    let pin = workspace.pinned.then(|| {
+        let color = if selected {
             ON_SECONDARY_CONTAINER
         } else {
             PRIMARY
         };
-        inline(
-            4.,
-            [
-                symbol(
-                    &format!("workspace-{index}-pin"),
-                    MaterialSymbol::Bookmark,
-                    pin_color,
-                ),
-                medium(&workspace.name, 13., name_color),
-            ],
-        )
-    } else {
-        medium(&workspace.name, 13., name_color)
+        let id = format!("workspace-{index}-pin");
+        symbol(&id, MaterialSymbol::Bookmark, color)
+    });
+    let name_room = room - if pin.is_some() { 16. + 4. } else { 0. };
+    let name = medium(
+        &inspector::fitted(&workspace.name, name_room, 13.),
+        13.,
+        name_color,
+    );
+    let title_row = match pin {
+        Some(pin) => inline(4., [pin, name]),
+        None => name,
     };
-    let names = if compact {
-        View::new(
-            Node::new(Role::Group, &workspace.name)
-                .shrink_to_fit_width()
-                .styled(Style::row().grow(1.).align(Align::Center).clip(true)),
-        )
-        .children([title_row])
+    let (label, style, lines) = if compact {
+        let style = Style::row().align(Align::Center);
+        (workspace.name.as_str(), style, vec![title_row])
     } else {
-        group(
-            "",
-            Style::column().grow(1.).justify(Align::Center).clip(true),
-            [
-                title_row,
-                text(&sessions_label(workspace.sessions.len()), 11., count_color),
-            ],
-        )
+        let count = inspector::fitted(&sessions_label(sessions), room, 11.);
+        let lines = vec![title_row, text(&count, 11., count_color)];
+        ("", Style::column().justify(Align::Center), lines)
     };
-    let counters: Vec<V> = [
-        Status::Failed,
-        Status::Waiting,
-        Status::Running,
-        Status::Done,
-    ]
-    .into_iter()
-    .filter_map(|status| {
-        let count = workspace.count(status);
-        let (art, color) = status_look(status);
-        let id = format!("workspace-{index}-{}", status.label());
-        (count > 0).then(|| {
-            inline(
-                0.,
-                [
-                    icon(&id, art, color),
-                    medium(&count.to_string(), 11., color),
-                ],
-            )
+    let names = View::new(
+        Node::new(Role::Group, label)
+            .shrink_to_fit_width()
+            .styled(style.grow(1.).clip(true)),
+    )
+    .children(lines);
+    let counters: Vec<V> = STATES
+        .into_iter()
+        .filter_map(|status| {
+            let count = workspace.count(status);
+            let (art, color) = status_look(status);
+            let id = format!("workspace-{index}-{}", status.label());
+            (count > 0).then(|| {
+                inline(
+                    0.,
+                    [
+                        icon(&id, art, color),
+                        medium(&count.to_string(), 11., color),
+                    ],
+                )
+            })
         })
-    })
-    .collect();
+        .collect();
     let summary = if counters.is_empty() {
         text("idle", 11., OUTLINE)
     } else {
         inline(8., counters)
     };
     let summary = if compact {
-        inline(
-            6.,
-            [
-                mono(&workspace.sessions.len().to_string(), 11., count_color),
-                summary,
-            ],
-        )
+        inline(6., [mono(&sessions.to_string(), 11., count_color), summary])
     } else {
         summary
     };
@@ -1080,13 +1115,16 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
         let style = Style::row().grow(1.).clip(true);
         [inset(style, child), gap(4.)]
     };
+    if session.starting.is_some() {
+        return pane(starting(session)).into();
+    }
     match tab_of(session, ui) {
         Some(Tab::Running { live, fallback }) => {
             let mut parts = Vec::new();
             let id = session.live;
             if let (Some(shell), Some(id), false) = (fallback, id, session.fallback_dismissed) {
                 let message = format!(
-                    "rush was not found at ~/.local/bin/rush or on PATH. This tab uses {}.",
+                    "rush was not found in the app, at ~/.local/bin/rush or on PATH. This tab uses {}.",
                     shell.display()
                 );
                 let banner = BannerView::new("shell-fallback", &message)
@@ -1254,6 +1292,23 @@ fn failed(
     .children([middle])
 }
 
+/// Stands in the terminal area until the first screen of a tab that starts.
+fn starting(session: &Session) -> V {
+    let mut lines = vec![text("Starting this tab…", 14., ON_SURFACE)];
+    if session.claude_session_id.is_some() {
+        let what = "Its saved Claude conversation is resumed.";
+        lines.push(text(what, 12., ON_SURFACE_VARIANT));
+    }
+    let middle = Style::column().gap(4.).align(Align::Center);
+    let pane = pane_style().align(Align::Center).justify(Align::Center);
+    View::new(
+        Node::new(Role::Group, "Terminal")
+            .id("terminal")
+            .styled(pane),
+    )
+    .children([group("", middle, lines)])
+}
+
 /// Stands where a sample session has no terminal.
 fn placeholder(session: &Session) -> V {
     let command = format!("{} in {}", session.program.label(), session.folder);
@@ -1278,7 +1333,7 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let unpinned_count = count.saturating_sub(pinned_count);
     let mut children = vec![pad(2.)];
     if pinned_count > 0 {
-        children.push(pinned_tab_strip(workspace, pinned_count, state, ui));
+        children.push(pinned_tab_strip(app, workspace, pinned_count, state, ui));
         if unpinned_count > 0 {
             children.push(pinned_divider());
         }
@@ -1317,7 +1372,13 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
 }
 
 /// Pinned tabs fixed to the left of `#tabs`, outside the horizontal scroll container.
-fn pinned_tab_strip(workspace: &Workspace, pinned_count: usize, state: Shared, ui: &Ui) -> V {
+fn pinned_tab_strip(
+    app: &Rusterm,
+    workspace: &Workspace,
+    pinned_count: usize,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let tabs = workspace
         .sessions
         .iter()
@@ -1325,7 +1386,7 @@ fn pinned_tab_strip(workspace: &Workspace, pinned_count: usize, state: Shared, u
         .take(pinned_count)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
-            tab(index, session, selected, state, ui)
+            tab(app, index, session, selected, state, ui)
         });
     let node = Node::new(Role::TabList, "Pinned sessions")
         .id("pinned-tabs")
@@ -1365,7 +1426,7 @@ fn tab_strip(
         .skip(pinned_count)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
-            tab(index, session, selected, state, ui)
+            tab(app, index, session, selected, state, ui)
         });
     let row = Style::row().height(Length::Px(TAB_HEIGHT)).gap(GAP);
     let (left, right) = app.strip_fade;
@@ -1611,7 +1672,7 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
         style = style.background(SECONDARY_CONTAINER);
         ON_SECONDARY_CONTAINER
     } else {
-        ON_SURFACE
+        name_ink(session, ON_SURFACE)
     };
     let sub_ink = if selected {
         ON_SECONDARY_CONTAINER
@@ -1659,6 +1720,7 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
     };
     parts.extend([body, text(session.program.label(), 11., OUTLINE), pad(2.)]);
     let label = format!("{}, {}", session.display_name(), session.program.label());
+    let label = spoken(session, label);
     let id = format!("tab-row-{index}");
     // The row does not clip: a clip with an ID would take the wheel from the
     // list around it.
@@ -1752,7 +1814,14 @@ fn title_max(name: &str, max_cols: usize) -> String {
     name.to_owned()
 }
 
-fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
+fn tab(
+    app: &Rusterm,
+    index: usize,
+    session: &Session,
+    selected: bool,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let (agent_sym, agent_color) = agent_look(session.program);
     let display = session.display_name();
@@ -1771,14 +1840,14 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
                 pin_color,
             ),
             symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
-            medium(&title_max(display, 14), 12.5, ON_SURFACE),
+            medium(&title_max(display, 14), 12.5, name_ink(session, ON_SURFACE)),
         ]
     } else {
         vec![
             pad(8.),
             icon(&format!("session-{index}-status"), art, color),
             symbol(&format!("session-{index}-agent"), agent_sym, agent_color),
-            medium(&title(display), 12.5, ON_SURFACE),
+            medium(&title(display), 12.5, name_ink(session, ON_SURFACE)),
         ]
     };
     if session.status == Status::Failed {
@@ -1796,6 +1865,7 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
         .children([pad(6.), medium("Failed", 11., ERROR), pad(6.)]);
         parts.push(badge);
     }
+    parts.extend(crate::context_view::chip(app, index, session));
     let mut style = Style::row()
         .height(Length::Px(TAB_HEIGHT))
         .radius(8.)
@@ -1841,7 +1911,8 @@ fn tab(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) 
             ));
         }
     }
-    let node = Node::new(Role::Tab, display)
+    let label = spoken(session, display.to_owned());
+    let node = Node::new(Role::Tab, &label)
         .id(format!("session-{index}"))
         .styled(style.clip(true));
     let set_state = state.1;

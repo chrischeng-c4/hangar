@@ -4,12 +4,16 @@
 
 use crate::names::CLI;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Free, Guard, Places, Why, WATCH};
 use crate::resume_notice::State;
 use crate::sessions::Sessions;
+use crate::terminal::Prompt;
+use crate::transport::SessionTransport;
 use crate::{Program, Rusterm, Session, Status};
 
 /// A tab whose conversation is asked about off the thread that draws.
@@ -28,11 +32,23 @@ pub(crate) struct Pending {
 /// What is left to ask.
 pub(crate) enum Look {
     /// It was free; it is watched and looked at again.
-    Again { saved: String, free: Free },
+    Again {
+        saved: String,
+        free: Free,
+        /// The waiting id that the tab gets with it.
+        waiting: Option<String>,
+        /// As in [`Look::First`]; its prompt is looked at again.
+        left: Option<Arc<dyn SessionTransport>>,
+    },
     /// Nothing was asked yet: the tab, and the ids that other tabs hold.
     First {
         tab: Box<Session>,
         held: HashSet<String>,
+        /// For the move: when the recorded holders ended.
+        gone: Option<SystemTime>,
+        /// A shell that an earlier window left. Its line must be empty: what
+        /// came over the control socket is not counted as typed.
+        left: Option<Arc<dyn SessionTransport>>,
     },
 }
 
@@ -44,24 +60,61 @@ pub(crate) enum Found {
         /// The waiting id that the tab has with it.
         waiting: Option<String>,
     },
+    /// The holder of the terminal looked, and typed it or not.
+    Sent {
+        saved: String,
+        end: String,
+        waiting: Option<String>,
+        typed: bool,
+    },
     Kept(String, State),
     /// Another tab has it; the waiting id that stays.
     Left(Option<String>),
+    /// The shell is in use, so nothing is typed into it.
+    InUse,
+}
+
+/// How long a shell that an earlier window left may take to its prompt.
+const PROMPT_WAITS: Duration = Duration::from_secs(5);
+
+/// Whether the shell shows an empty prompt. May wait.
+fn at_prompt(transport: &dyn SessionTransport) -> bool {
+    let start = Instant::now();
+    loop {
+        match transport.prompt() {
+            Prompt::Ready => return true,
+            Prompt::Typed => return false,
+            _ if start.elapsed() > PROMPT_WAITS => return false,
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 /// Asks the guards, and waits once when something was written lately.
 pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
-    let mut guards: HashMap<String, Guard> = HashMap::new();
+    let mut guards: HashMap<(String, Option<SystemTime>), Guard> = HashMap::new();
     let mut ready: Vec<(Pending, Found)> = Vec::new();
     let mut again = Vec::new();
     for mut wait in pending {
         let found = match &mut wait.look {
             Look::Again { .. } => None,
-            Look::First { tab, held } => {
+            Look::First { left, .. } if left.as_deref().is_some_and(|left| !at_prompt(left)) => {
+                Some(Found::InUse)
+            }
+            Look::First {
+                tab,
+                held,
+                gone,
+                left,
+            } => {
                 let profile = &wait.binding.profile_id;
-                let guard = guards
-                    .entry(profile.clone())
-                    .or_insert_with(|| Guard::of(&wait.places, profile));
+                let guard = guards.entry((profile.clone(), *gone)).or_insert_with(|| {
+                    let guard = Guard::of(&wait.places, profile);
+                    match *gone {
+                        Some(at) => guard.holders_gone(at),
+                        None => guard,
+                    }
+                });
                 match decide(tab, guard, |end| held.contains(end)) {
                     Ok((saved, free)) if !bring(guard, &wait.places, &wait.binding, &free) => {
                         Some(Found::Kept(saved, State::Unknown))
@@ -72,7 +125,13 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                         waiting: tab.waiting_claude_session_id.clone(),
                     }),
                     Ok((saved, free)) => {
-                        wait.look = Look::Again { saved, free };
+                        let waiting = tab.waiting_claude_session_id.clone();
+                        wait.look = Look::Again {
+                            saved,
+                            free,
+                            waiting,
+                            left: left.take(),
+                        };
                         None
                     }
                     Err(Some((saved, why))) => Some(Found::Kept(saved, guard.why(why))),
@@ -94,7 +153,13 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
     // All asked before any line is typed, so none is among the processes.
     let mut guards: HashMap<String, Guard> = HashMap::new();
     for wait in again {
-        let Look::Again { saved, free } = &wait.look else {
+        let Look::Again {
+            saved,
+            free,
+            waiting,
+            left,
+        } = &wait.look
+        else {
             continue;
         };
         let profile = &wait.binding.profile_id;
@@ -103,11 +168,12 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
             .or_insert_with(|| Guard::of(&wait.places, profile));
         let answer = guard.confirm(saved, free);
         let found = match answer {
+            // A text may have been sent meanwhile; the line would follow it.
+            Answer::Free(_) if left.as_deref().is_some_and(|left| !at_prompt(left)) => Found::InUse,
             Answer::Free(_) => Found::Free {
                 saved: saved.clone(),
                 end: free.end.clone(),
-                // As the tab has it when the line is typed.
-                waiting: None,
+                waiting: waiting.clone(),
             },
             _ => Found::Kept(saved.clone(), guard.state(&answer)),
         };
@@ -116,12 +182,59 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
     ready
 }
 
+/// Whether nobody has typed into the tab since `seq`. The holder of the
+/// terminal is asked, and without its answer it is `false`. May wait.
+pub(crate) fn untouched(transport: &dyn SessionTransport, seq: u64) -> bool {
+    transport.sync_state().is_ok() && transport.user_input_seq() == seq
+}
+
 /// Runs [`look`] off this thread, and hands what it found on.
 pub(crate) fn watch(
     pending: Vec<Pending>,
     done: impl FnOnce(Vec<(Pending, Found)>) + Send + 'static,
 ) {
-    std::thread::spawn(move || done(look(pending)));
+    std::thread::spawn(move || {
+        done(look(pending));
+    });
+}
+
+/// What a terminal in this process said at once, and whether a later answer
+/// goes to the window.
+type Told = Arc<Mutex<(Option<(Pending, Found)>, bool)>>;
+
+/// Brings the answer of a line that is on its way. Dropped with a tab that
+/// closed, it says that nothing was typed.
+struct Telling {
+    what: Option<(Pending, String, String, Option<String>)>,
+    told: Told,
+    tx: Option<weave_desktop::Sender<Vec<(Pending, Found)>>>,
+}
+
+impl Telling {
+    fn tell(&mut self, typed: bool) {
+        let Some((wait, saved, end, waiting)) = self.what.take() else {
+            return;
+        };
+        let found = Found::Sent {
+            saved,
+            end,
+            waiting,
+            typed,
+        };
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        match &self.tx {
+            Some(tx) if told.1 => {
+                tx.send(vec![(wait, found)]);
+            }
+            _ => told.0 = Some((wait, found)),
+        }
+    }
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        self.tell(false);
+    }
 }
 
 /// The saved id and the waiting id of `tab`, as far as they are safe.
@@ -133,13 +246,16 @@ fn ids(tab: &Session) -> (Option<String>, Option<String>) {
     )
 }
 
-/// Makes `tab` a plain shell that waits for the conversation `id`, which was
-/// not resumed. A tab with two ids keeps both as they are.
-pub(crate) fn keep(tab: &mut Session, id: &str) {
+fn say_kept(tab: &Session, id: &str) {
     eprintln!(
         "{CLI}: the tab {} does not resume {id}: it may still run",
         tab.session_name.as_deref().unwrap_or(&tab.tab_id),
     );
+}
+
+/// Makes `tab` a plain shell that waits for the conversation `id`, which was
+/// not resumed. A tab with two ids keeps both as they are.
+pub(crate) fn keep(tab: &mut Session, id: &str) {
     match ids(tab) {
         // As a resume that was asked and not done: a plain shell clears
         // nothing then.
@@ -158,13 +274,15 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
 /// Asks the guard for the conversation of `tab`, of two the newer one. When it
 /// is free, its end is the tab's saved id; else the tab is a plain shell that
 /// keeps the id, and the reason is returned. `taken` says that another tab gets
-/// the end.
+/// the end. When the newer one is one that the tab waits for, and it is held or
+/// taken, the tab's own is resumed, if that is free, and the other one waits.
 pub(crate) fn decide(
     tab: &mut Session,
     guard: &mut Guard,
-    taken: impl FnOnce(&str) -> bool,
+    taken: impl Fn(&str) -> bool,
 ) -> Result<(String, Free), Option<(String, Why)>> {
     let (claude, waiting) = ids(tab);
+    let shown = claude.clone();
     let had_waiting = waiting.is_some();
     let (first, other) = match (claude, waiting) {
         (Some(claude), Some(waiting)) if claude != waiting => {
@@ -176,21 +294,37 @@ pub(crate) fn decide(
         }
         (claude, waiting) => (claude.or(waiting).ok_or(None)?, None),
     };
+    // Its own conversation, when the one asked first is only waited for.
+    let own = shown.clone().filter(|own| *own != first);
     let why = match guard.ask(&first) {
-        Answer::Free(free) => {
-            if taken(&free.end) {
-                leave_the_conversation(tab);
-                tab.waiting_claude_session_id = other;
-                return Err(None);
-            }
+        Answer::Free(free) if !taken(&free.end) => {
             tab.claude_session_id = Some(free.end.clone());
             tab.waiting_claude_session_id = other.or_else(|| had_waiting.then(|| free.end.clone()));
             tab.program = Program::Claude;
             return Ok((first, free));
         }
-        Answer::Held => Why::Held,
+        Answer::Free(_) if shown.as_ref() == Some(&first) => {
+            leave_the_conversation(tab);
+            tab.waiting_claude_session_id = other;
+            return Err(None);
+        }
+        Answer::Free(_) | Answer::Held => Why::Held,
         Answer::Unknown => Why::Unknown,
     };
+    if let Some(own) = own.filter(|_| why == Why::Held) {
+        // What holds the first one is named in the notice, so it stays when
+        // the own one is not free either.
+        let job = guard.job.take();
+        if let Answer::Free(free) = guard.ask(&own) {
+            if !taken(&free.end) {
+                tab.claude_session_id = Some(free.end.clone());
+                tab.waiting_claude_session_id = Some(first);
+                tab.program = Program::Claude;
+                return Ok((own, free));
+            }
+        }
+        guard.job = job;
+    }
     keep(tab, &first);
     Err(Some((first, why)))
 }
@@ -237,7 +371,8 @@ impl Rusterm {
         self.losers(false)
     }
 
-    /// The tabs that wait for a conversation which another tab gets.
+    /// The tabs that wait for a conversation for which another tab waits
+    /// before them. One that another tab shows can be waited for.
     pub(crate) fn waiting_for_another(&self) -> Vec<Place> {
         self.losers(true)
     }
@@ -267,7 +402,10 @@ impl Rusterm {
             .into_values()
             .flat_map(|mut ranks| {
                 ranks.sort_unstable();
-                ranks.into_iter().skip(1)
+                // While one tab shows it, the others can wait: it can close.
+                let shown = ranks.first().is_some_and(|first| !first.0);
+                let ranks = ranks.into_iter().skip(1);
+                ranks.filter(move |rank| !(shown && rank.0))
             })
             .filter(|rank| rank.0 == waiting)
             .map(|rank| rank.3)
@@ -292,7 +430,14 @@ impl Rusterm {
     /// Types what was found free, into a tab that the user has not used since.
     /// The others keep their id.
     pub(crate) fn resume_confirmed(&mut self, found: Vec<(Pending, Found)>, sessions: &Sessions) {
+        let mut sent = Vec::new();
         for (wait, found) in found {
+            if let Found::Sent {
+                typed: false, end, ..
+            } = &found
+            {
+                self.typed.release(end);
+            }
             let elsewhere = |end: &str| {
                 self.profiles.iter().flat_map(|p| &p.workspaces).any(|w| {
                     w.sessions.iter().any(|tab| {
@@ -313,15 +458,44 @@ impl Rusterm {
             let Some(live) = sessions.live(wait.live) else {
                 continue;
             };
-            // Another Claude was seen in the tab: its id stays.
-            let again = match &wait.look {
-                Look::Again { saved, .. } => Some(saved),
-                Look::First { .. } => None,
-            };
-            if tab.claude_session_id != wait.seen {
-                if let Some(saved) = again {
-                    tab.waiting_claude_session_id = Some(saved.clone());
+            // A tab that does not resume is a plain shell, and shown at once.
+            match (&found, &mut tab.starting) {
+                (Found::Sent { typed: true, .. }, Some(start)) => start.checked = true,
+                (Found::Free { .. }, _) => {}
+                _ => tab.starting = None,
+            }
+            // It is typed, and was seen in the tab before this came.
+            let seen = matches!(&found, Found::Sent { typed: true, end, .. }
+                if tab.claude_session_id.as_ref() == Some(end));
+            // Another Claude was seen in the tab: its id stays, and the saved
+            // one waits.
+            if tab.claude_session_id != wait.seen && !seen {
+                tab.starting = None;
+                if tab.waiting_claude_session_id.is_none() {
+                    tab.waiting_claude_session_id.clone_from(&wait.seen);
                 }
+                continue;
+            }
+            // It runs in the tab by now, for example because the user has
+            // resumed it by hand: nothing is typed, and it stays.
+            let running = live.claude_session();
+            let runs = |saved: &str, end: &str| {
+                let running = running.as_ref();
+                running.is_some_and(|info| took_up(info, saved, end))
+            };
+            let runs = match &found {
+                Found::Free { saved, end, .. }
+                | Found::Sent {
+                    saved,
+                    end,
+                    typed: false,
+                    ..
+                } => runs(saved, end),
+                Found::Kept(saved, _) => runs(saved, saved),
+                _ => false,
+            };
+            if runs {
+                tab.starting = None;
                 continue;
             }
             let used = live.transport().user_input_seq() != wait.input_seq
@@ -334,54 +508,81 @@ impl Rusterm {
                     waiting,
                 } => {
                     // Or another tab has just typed it.
-                    let reserved = if taken {
+                    let new = if taken {
                         None
                     } else {
                         self.typed.reserve(&end, &wait.tab_id)
                     };
-                    let taken = reserved.is_none();
-                    let typed = !used && !taken && {
-                        if let Look::First { .. } = wait.look {
-                            tab.waiting_claude_session_id = waiting;
-                        }
+                    if !used && new.is_some() {
+                        // The holder of the terminal looks once more whether
+                        // the user typed, right before it types.
                         let line = Self::resume_command(&wait.binding, &end);
-                        live.write_bytes(line.as_bytes()).is_ok()
+                        let (seq, tx) = (wait.input_seq, self.resume_tx.clone());
+                        let told = Told::default();
+                        let telling = Telling {
+                            what: Some((wait, saved, end, waiting)),
+                            told: Arc::clone(&told),
+                            tx,
+                        };
+                        let done = Box::new(move |typed| {
+                            let mut telling = telling;
+                            telling.tell(typed);
+                        });
+                        live.type_untouched(line, seq, done);
+                        let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+                        sent.extend(told.0.take());
+                        told.1 = true;
+                        continue;
+                    }
+                    tab.starting = None;
+                    if new == Some(true) {
+                        self.typed.release(&end);
+                    }
+                    say_kept(tab, &saved);
+                    keep(tab, &saved);
+                    // The user was in the tab first, or another tab was.
+                    let state = if new.is_none() {
+                        State::Elsewhere
+                    } else {
+                        State::Free
                     };
+                    self.note(&wait.tab_id, &saved, state, &wait.binding);
+                }
+                Found::Sent {
+                    saved,
+                    end,
+                    waiting,
+                    typed,
+                } => {
+                    let running = live
+                        .claude_session()
+                        .is_some_and(|info| took_up(&info, &saved, &end));
+                    tab.waiting_claude_session_id = waiting;
                     if typed {
                         tab.claude_session_id = Some(end);
                         tab.program = Program::Claude;
-                        tab.resume_pending = true;
+                        tab.resume_pending = !running;
                         self.notices.remove(&wait.tab_id);
-                    } else {
-                        if reserved == Some(true) {
-                            self.typed.release(&end);
-                        }
-                        if again.is_some() {
-                            tab.claude_session_id = Some(saved.clone());
-                        }
-                        keep(tab, &saved);
-                        // The user has just resumed it here by hand.
-                        let running = live.claude_session();
-                        if running.is_some_and(|info| took_up(&info, &saved, &end)) {
-                            continue;
-                        }
-                        // The user was in the tab first, or another tab was.
-                        let state = if taken { State::Elsewhere } else { State::Free };
-                        self.note(&wait.tab_id, &saved, state, &wait.binding);
+                        continue;
                     }
+                    say_kept(tab, &saved);
+                    keep(tab, &saved);
+                    self.note(&wait.tab_id, &saved, State::Free, &wait.binding);
                 }
                 Found::Kept(saved, state) => {
-                    if again.is_some() {
-                        tab.claude_session_id = Some(saved.clone());
-                    }
+                    say_kept(tab, &saved);
                     keep(tab, &saved);
                     self.note(&wait.tab_id, &saved, state, &wait.binding);
                 }
+                Found::InUse => {}
                 Found::Left(waiting) => {
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
                 }
             }
+        }
+        if !sent.is_empty() {
+            self.resume_confirmed(sent, sessions);
         }
     }
 
@@ -413,6 +614,7 @@ pub(crate) fn leave_the_conversation(tab: &mut Session) {
     );
     tab.claude_session_id = None;
     tab.waiting_claude_session_id = None;
+    tab.parked_status = None;
     tab.program = Program::Shell;
     tab.status = Status::Idle;
     tab.resume_pending = false;

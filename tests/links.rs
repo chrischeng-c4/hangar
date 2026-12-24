@@ -8,7 +8,7 @@ mod support;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusterm::daemon::DaemonServer;
 use rusterm::Launch;
@@ -66,6 +66,9 @@ fn cmd_click_reaches_the_text_of_a_tab_of_rustermd() {
         )
     });
     see(&mut harness, "READY");
+    // The screen in the size of the window comes a moment later. Until it is
+    // drawn, a click on the one before it does nothing.
+    harness.settle(Duration::from_millis(300), PATIENCE);
 
     let dom = harness.runtime().dom();
     let grid = dom.by_id("terminal-grid-0").expect("a terminal is shown");

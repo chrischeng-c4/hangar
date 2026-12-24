@@ -1,14 +1,16 @@
 //! Zero-spawn workspace structure discovery and sibling git worktree helpers.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::git_head;
+use crate::git_run::{self, Limit};
 
 /// Maximum bytes read from `.git`, `commondir`, or `gitdir` metadata files.
 const READ_LIMIT: u64 = 4096;
@@ -23,6 +25,9 @@ const GUARDED: [&str; 7] = [
     "music",
     "pictures",
 ];
+
+/// How long git may work for one command.
+pub(crate) const GIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Structural discovery result for a workspace root directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +50,9 @@ pub struct WorktreeEntry {
     pub branch: Option<String>,
     pub is_main: bool,
     pub open_session_ids: Vec<u64>,
+    /// The saved Claude tabs there that have not started, by tab id.
+    #[serde(default)]
+    pub not_started_tab_ids: Vec<String>,
 }
 
 /// One direct child git repository inside a group workspace.
@@ -54,10 +62,31 @@ pub struct RepoEntry {
     pub path: PathBuf,
     pub branch: Option<String>,
     pub open_session_ids: Vec<u64>,
+    /// The saved Claude tabs there that have not started, by tab id.
+    #[serde(default)]
+    pub not_started_tab_ids: Vec<String>,
+}
+
+thread_local! {
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has looked at a folder in a build with debug
+/// assertions. The thread that draws the window must not: a disk can be late.
+#[doc(hidden)]
+pub fn looks_of_this_thread() -> usize {
+    LOOKS.get()
+}
+
+fn note_look() {
+    if cfg!(debug_assertions) {
+        LOOKS.set(LOOKS.get() + 1);
+    }
 }
 
 /// Fast zero-spawn classification of `root` as `"repo"`, `"group"`, or `"folder"`.
 pub fn workspace_kind(root: &Path) -> &'static str {
+    note_look();
     let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if has_dot_git(&root_canon) {
         return "repo";
@@ -91,6 +120,7 @@ pub fn workspace_kind(root: &Path) -> &'static str {
 ///   `kind = "group"`, listing each child repo with its path and branch.
 /// - Else: `kind = "folder"`.
 pub fn discover_workspace(root: &Path) -> Discovery {
+    note_look();
     let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if let Some((main_checkout, common_git_dir)) = resolve_repo_dirs(&root_canon) {
         let worktrees = discover_worktrees(&root_canon, main_checkout.as_deref(), &common_git_dir);
@@ -123,6 +153,7 @@ pub fn discover_workspace(root: &Path) -> Discovery {
                     path: canon,
                     branch,
                     open_session_ids: Vec::new(),
+                    not_started_tab_ids: Vec::new(),
                 });
             }
         }
@@ -165,6 +196,65 @@ impl WorktreeLayout {
     }
 }
 
+/// The name of the folder above, for a folder that is named `main`.
+fn above_main(folder: &Path) -> Option<&OsStr> {
+    (folder.file_name()? == "main").then(|| folder.parent()?.file_name())?
+}
+
+/// The name of a workspace on `folder` that the user gave none
+/// (`docs/worktree-layout.md`). It reads only the path.
+pub fn default_name(folder: Option<&Path>) -> String {
+    let name = folder.map_or_else(String::new, |folder| {
+        above_main(folder)
+            .or(folder.file_name())
+            .unwrap_or(folder.as_os_str())
+            .to_string_lossy()
+            .replace(char::is_control, "?")
+    });
+    if name.is_empty() {
+        "~".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The layout that a new workspace on `folder` starts with: that of its main
+/// checkout, which it looks for on the disk.
+pub fn default_layout(folder: &Path) -> WorktreeLayout {
+    match main_checkout(folder) {
+        Ok(main) => layout_of_main(&main),
+        Err(_) => layout_of_main(folder),
+    }
+}
+
+/// [`default_layout`] for a folder that is its own main checkout. It reads
+/// only the path.
+pub(crate) fn layout_of_main(main: &Path) -> WorktreeLayout {
+    match above_main(main) {
+        Some(_) => WorktreeLayout::Alongside,
+        None => WorktreeLayout::Grouped,
+    }
+}
+
+/// The main checkout of the repository that holds `folder`. For a worktree of
+/// a bare repository it is that worktree.
+pub(crate) fn main_checkout(folder: &Path) -> Result<PathBuf, String> {
+    note_look();
+    let canon_input = fs::canonicalize(folder).map_err(|err| {
+        format!(
+            "repository path {} is not accessible: {err}",
+            folder.display()
+        )
+    })?;
+    let checkout_root = find_checkout_root(&canon_input)
+        .ok_or_else(|| format!("{} is not inside a git repository", canon_input.display()))?;
+    match resolve_repo_dirs(&checkout_root) {
+        Some((Some(main), _)) => Ok(main),
+        Some((None, _)) => Ok(checkout_root),
+        None => Err(format!("{} is not a git repository", canon_input.display())),
+    }
+}
+
 /// The preview and creation paths must agree even from a linked checkout.
 pub fn worktree_target(
     repo_root: &Path,
@@ -172,36 +262,23 @@ pub fn worktree_target(
     layout: WorktreeLayout,
 ) -> Result<(PathBuf, PathBuf), String> {
     validate_worktree_name(name)?;
-    let canon_input = fs::canonicalize(repo_root).map_err(|err| {
-        format!(
-            "repository path {} is not accessible: {err}",
-            repo_root.display()
-        )
-    })?;
-    let checkout_root = find_checkout_root(&canon_input)
-        .ok_or_else(|| format!("{} is not inside a git repository", canon_input.display()))?;
-    let base_repo = match resolve_repo_dirs(&checkout_root) {
-        Some((Some(main), _)) => main,
-        Some((None, _)) => checkout_root,
-        None => {
-            return Err(format!("{} is not a git repository", canon_input.display()));
-        }
-    };
+    let base_repo = main_checkout(repo_root)?;
+    let place = worktree_place(&base_repo, name, layout)
+        .ok_or_else(|| format!("invalid repository directory: {}", base_repo.display()))?;
+    Ok((base_repo, place))
+}
 
-    let parent = base_repo
-        .parent()
-        .ok_or_else(|| format!("repository {} has no parent directory", base_repo.display()))?;
-    let repo_name = base_repo
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid repository directory name: {}", base_repo.display()))?;
-
+/// Where the worktree `name` of the main checkout `main` goes. It does not look
+/// at the disk, so the thread of the window can ask.
+pub(crate) fn worktree_place(main: &Path, name: &str, layout: WorktreeLayout) -> Option<PathBuf> {
+    validate_worktree_name(name).ok()?;
+    let parent = main.parent()?;
+    let repo_name = main.file_name()?.to_str().filter(|s| !s.is_empty())?;
     let root = match layout {
         WorktreeLayout::Grouped => parent.join(format!("{repo_name}-wt")),
         WorktreeLayout::Alongside => parent.to_owned(),
     };
-    Ok((base_repo, root.join(name)))
+    Some(root.join(name))
 }
 
 pub fn ensure_sibling_worktree(
@@ -220,6 +297,20 @@ pub fn ensure_worktree(
     base: Option<&str>,
     layout: WorktreeLayout,
 ) -> Result<PathBuf, String> {
+    ensure_worktree_within(GIT_LIMIT, repo_root, name, branch, base, layout)
+}
+
+/// [`ensure_worktree`] with `limit` for all that git does and for the wait
+/// until it may begin.
+pub fn ensure_worktree_within(
+    limit: Duration,
+    repo_root: &Path,
+    name: &str,
+    branch: Option<&str>,
+    base: Option<&str>,
+    layout: WorktreeLayout,
+) -> Result<PathBuf, String> {
+    let limit = Limit::of(limit);
     if let Some(br) = branch {
         validate_git_ref("branch", br)?;
     }
@@ -227,29 +318,18 @@ pub fn ensure_worktree(
         validate_git_ref("base", b)?;
     }
     let (base_repo, wt_path) = worktree_target(repo_root, name, layout)?;
-    let wt_parent = wt_path.parent().expect("a worktree has a parent");
-    if wt_parent.is_symlink() || wt_path.is_symlink() {
-        return Err("Refusing to follow a symlink at the worktree destination".into());
+    // One that is there does not wait for another one that is being made.
+    if let Ok(Some(there)) = existing_worktree(&base_repo, &wt_path, branch) {
+        return Ok(there);
     }
-    if wt_path.try_exists().map_err(|e| e.to_string())? {
-        let valid = discover_workspace(&base_repo)
-            .worktrees
-            .into_iter()
-            .any(|w| {
-                !w.is_main
-                    && w.path == wt_path
-                    && branch.is_none_or(|b| w.branch.as_deref() == Some(b))
-            });
-        if valid
-            && resolve_repo_dirs(&wt_path).is_some_and(|(_, common)| {
-                Some(common) == resolve_repo_dirs(&base_repo).map(|(_, c)| c)
-            })
-        {
-            return Ok(wt_path);
-        }
-        return Err(format!("target path {} already exists and is not a git worktree of this repository with the requested branch",wt_path.display()));
+    let common = common_git_dir(&base_repo)
+        .ok_or_else(|| format!("{} is not a git repository", base_repo.display()))?;
+    let _making = git_run::one_worktree_at_a_time(&common, limit)?;
+    if let Some(there) = existing_worktree(&base_repo, &wt_path, branch)? {
+        return Ok(there);
     }
 
+    let wt_parent = wt_path.parent().expect("a worktree has a parent");
     fs::create_dir_all(wt_parent).map_err(|err| {
         format!(
             "failed to create worktree directory {}: {err}",
@@ -258,49 +338,90 @@ pub fn ensure_worktree(
     })?;
 
     let target_branch = branch.unwrap_or(name);
-    let local_branch_exists = Command::new("git")
-        .arg("-C")
-        .arg(&base_repo)
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{target_branch}"),
-        ])
-        .status()
-        .map_err(|err| format!("failed to run git show-ref: {err}"))?
-        .success();
+    let git = |args: &[&OsStr], limit| git_run::git(&[], &base_repo, args, Some(limit));
+    let full = format!("refs/heads/{target_branch}");
+    let show = ["show-ref", "--verify", "--quiet", &full].map(OsStr::new);
+    let had_branch = git(&show, limit).is_ok();
 
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&base_repo).args(["worktree", "add"]);
-    if local_branch_exists {
-        cmd.arg("--").arg(&wt_path).arg(target_branch);
+    let mut args = ["worktree", "add"].map(OsStr::new).to_vec();
+    if had_branch {
+        args.extend([
+            OsStr::new("--"),
+            wt_path.as_os_str(),
+            OsStr::new(target_branch),
+        ]);
     } else {
-        cmd.arg("-b").arg(target_branch).arg("--").arg(&wt_path);
-        if let Some(base_ref) = base {
-            cmd.arg(base_ref);
+        args.extend(["-b", target_branch, "--"].map(OsStr::new));
+        args.push(wt_path.as_os_str());
+        args.extend(base.map(OsStr::new));
+    }
+    git(&args, limit).map_err(|why| {
+        let mut error = format!("git worktree add failed: {why}");
+        if wt_path.exists() {
+            error.push_str(&format!("\nLeft in place: {}.", wt_path.display()));
         }
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to run git worktree add: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
-        return Err(format!("git worktree add failed: {detail}"));
-    }
+        // The limit is over, and this takes no time.
+        if !had_branch && git(&show, Limit::of(Duration::from_secs(5))).is_ok() {
+            error.push_str(&format!("\nLeft in place: branch {target_branch}."));
+        }
+        error
+    })?;
 
     fs::canonicalize(&wt_path).map_err(|err| {
         format!(
             "worktree created at {} but could not be canonicalized: {err}",
             wt_path.display()
         )
+    })
+}
+
+/// The worktree at `wt_path`, `None` when nothing is there, and an error when
+/// it cannot be used.
+fn existing_worktree(
+    base_repo: &Path,
+    wt_path: &Path,
+    branch: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let wt_parent = wt_path.parent().expect("a worktree has a parent");
+    if wt_parent.is_symlink() || wt_path.is_symlink() {
+        return Err("Refusing to follow a symlink at the worktree destination".into());
+    }
+    if !wt_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let valid = discover_workspace(base_repo)
+        .worktrees
+        .into_iter()
+        .any(|w| {
+            !w.is_main && w.path == wt_path && branch.is_none_or(|b| w.branch.as_deref() == Some(b))
+        });
+    let common = common_git_dir(wt_path);
+    if !valid || common.is_none() || common != common_git_dir(base_repo) {
+        return Err(format!("target path {} already exists and is not a git worktree of this repository with the requested branch",wt_path.display()));
+    }
+    if is_unfinished(wt_path) {
+        return Err(format!(
+            "the worktree {} is not complete: it is locked and has no index, so git may not have finished it. Nothing was changed. Look into the folder before you remove it: what somebody put there goes with it.",
+            wt_path.display()
+        ));
+    }
+    Ok(Some(wt_path.to_path_buf()))
+}
+
+/// The git folder that all checkouts of the repository at `checkout` share.
+pub(crate) fn common_git_dir(checkout: &Path) -> Option<PathBuf> {
+    resolve_repo_dirs(checkout).map(|(_, common)| common)
+}
+
+/// git locks a worktree with a reason while it makes it, and writes its index
+/// when the files are there. The words of the reason are translated, so they
+/// are not looked at. A lock of a user is on a worktree that has its index.
+fn is_unfinished(worktree: &Path) -> bool {
+    let own = read_small(&worktree.join(".git"))
+        .and_then(|text| Some(worktree.join(text.lines().next()?.strip_prefix("gitdir:")?.trim())));
+    own.is_some_and(|own| {
+        !own.join("index").exists()
+            && read_small(&own.join("locked")).is_some_and(|why| !why.trim().is_empty())
     })
 }
 
@@ -444,6 +565,7 @@ fn discover_worktrees(
                 branch,
                 is_main: true,
                 open_session_ids: Vec::new(),
+                not_started_tab_ids: Vec::new(),
             });
         }
     }
@@ -485,6 +607,7 @@ fn discover_worktrees(
                 branch,
                 is_main: false,
                 open_session_ids: Vec::new(),
+                not_started_tab_ids: Vec::new(),
             });
         }
     }
@@ -501,6 +624,7 @@ fn discover_worktrees(
             branch,
             is_main: main_checkout.is_none(),
             open_session_ids: Vec::new(),
+            not_started_tab_ids: Vec::new(),
         });
     }
 
@@ -582,7 +706,7 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = std::process::Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-C")
             .arg(dir)

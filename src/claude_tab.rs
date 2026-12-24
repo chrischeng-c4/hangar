@@ -199,6 +199,19 @@ pub(crate) fn apply(
     }
 }
 
+/// The settings that Rush gives a Claude launch as `--settings`
+/// (`docs/context-usage.md`, 2.2).
+const SETTINGS: &str = var!("CLAUDE_SETTINGS");
+
+/// Connects the status line of Claude Code in a new tab, or keeps what this
+/// process inherited away from it.
+pub(crate) fn connect(options: &mut SpawnOptions, settings: Option<String>, on: bool) {
+    match settings.filter(|_| on) {
+        Some(settings) => options.env.push((SETTINGS.into(), settings.into())),
+        None => options.env_remove.push(SETTINGS.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -288,6 +301,23 @@ mod tests {
             .filter_map(|line| line.split_once('='))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn settings_argument_on_off() {
+        let set = |on, settings: Option<&str>| {
+            let mut options = SpawnOptions::new("/bin/sh", "/");
+            connect(&mut options, settings.map(str::to_owned), on);
+            (options.env, options.env_remove)
+        };
+        let name = || OsString::from("RUSTERM_CLAUDE_SETTINGS");
+        assert_eq!(
+            set(true, Some("{}")),
+            (vec![(name(), "{}".into())], Vec::new())
+        );
+        // Nothing of the tab that this app was started from stays.
+        assert_eq!(set(false, Some("{}")), (Vec::new(), vec![name()]));
+        assert_eq!(set(true, None), (Vec::new(), vec![name()]));
     }
 
     const PREVIEW: &str = "/Users/a/Library/Application Support/rusterm-preview/claude-plugin";

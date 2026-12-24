@@ -4,12 +4,12 @@
 
 Rusterm 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 
-    tag=v0.7.1
-    commit=5890618e1fb2d7e28111c982e9f234eac0a18b2f
+    tag=v0.8.1
+    commit=f74effda17ee3d00f963d30d1181c064699d6286
 
 - `tag` 是 Rush 的發行標籤，`commit` 是該標籤指向的完整 commit id。比對的是標籤指向的 commit，不是標籤物件，所以輕量標籤與附註標籤都能用（`git rev-parse <tag>^{commit}` 的結果）。
 - 改配對是一般的 pull request。升版的 PR 必須同時更新 `rush.pair`，而且 Rush 自己的 Cargo 版本也要是同一個號碼。
-- **從 0.7.0 起，兩者使用同一個版本號。** Rusterm `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Rusterm 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤。目前的配對是 `v0.7.1`。
+- **從 0.7.0 起，兩者使用同一個版本號。** Rusterm `0.X.Y` 對應 Rush `v0.X.Y`，`tag` 必須等於 `v` 加上 Rusterm 的版本，腳本不符時拒絕安裝。在 0.7.0 之前，`tag` 直接寫出 Rush 標籤。目前的配對是 `v0.8.1`。
 - 兩個 repo 都以同一個號發行，即使其中一方沒有其他改動。順序是先為 Rush 打標籤（在 Rush 的 `main` CI 通過後），再在 Rusterm 記錄 commit 並發行。
 - 已發布的標籤不移動。Rush 需要修正時，兩邊一起發下一個版本號。
 - 通訊協定版本（`protocol_version`）獨立於版本號，只在通訊協定改變時增加。
@@ -30,6 +30,8 @@ Rusterm 與 Rush 的配對記錄在根目錄的 `rush.pair`，只有兩行：
 以上任一步失敗時，腳本在替換任何執行檔之前停止，並印出原因。已經抓取並核對過的 commit 不需要網路，直接使用；若網路不通又沒有已核對的 commit，安裝停止。
 
 用 `./scripts/bundle-app.sh --prepare-rush` 只執行第 1 至 4 步並印出資料夾路徑，不建置。
+
+Rush 也在 app 內（`Contents/Helpers/rush`，見 [bundled-rush.md](bundled-rush.md)）。`--app-only`、`--preview` 與 `--stage-dir` 都會建置並核對配對的 Rush 放進 app，只是不安裝 `~/.local/bin/rush`；這時也需要 Rush 的原始碼（快取中已有核對過的 commit 時不需要網路）。
 
 開發用的覆寫仍然有效，輸出會說明配對已被覆寫：
 

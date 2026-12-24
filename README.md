@@ -7,6 +7,7 @@
 - [Hive 本機工作流](docs/hive.md)（試用功能，預設關閉。Agent Profiles、平行派工、交叉審查和本機驗收）
 - [Control Plane, CLI & MCP Server](docs/control-plane.md)（`rusterm` CLI、`/tmp/rusterm-ctl-<uid>.sock` JSON-RPC、`rusterm mcp`）
 - [Terminal Input, Selection & Font Rendering](docs/terminal-input-and-rendering.md)（滑鼠與選取、`Shift+Enter`／IME／`!` 智慧貼上、系統 fallback 字型與彩色 emoji）
+- [The window never waits for rustermd](docs/window-and-rustermd.md)（視窗的主執行緒不等 `rustermd`：背景讀畫面、每個分頁依序送出輸入、控制指令移出主執行緒；#174 的設計）
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
 - [Ember bridge](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計；2026-12-20 核准，排在 0.7.0 之後實作）
@@ -79,13 +80,14 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
   讀同一份位元組（見下面的「Agent 狀態」）。
 - shell 依序取用：
   1. `RUSTERM_SHELL`（路徑或 `PATH` 上的名稱）。指到不是可執行檔的東西就是錯誤，不會改用別的。
-  2. `~/.local/bin/rush`（rush 的安裝位置）。
-  3. `PATH` 上的 `rush`。
-  4. `$SHELL`，分頁裡會提示找不到 rush。
-  四者都沒有時，分頁顯示錯誤。
+  2. App 內附的 rush（`Contents/Helpers/rush`；實際執行的是它在 Application Support 的穩定副本，見 [docs/bundled-rush.md](docs/bundled-rush.md)）。
+  3. `~/.local/bin/rush`（rush 的安裝位置）。
+  4. `PATH` 上的 `rush`（不含分頁的 shim 資料夾）。
+  5. `$SHELL`，分頁裡會提示找不到 rush。
+  全部都沒有時，分頁顯示錯誤。
 - 啟動 `rush` 時會以 login shell（`-l`）啟動，確保直接取得完整開發環境 `PATH` 與 locale。
 - 子行程的環境：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=rusterm`；
-  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.7.1`），
+  `TERM_PROGRAM_VERSION` 是 Rusterm 版本（`rusterm --version` 開頭的版本號，例如 `0.8.1`），
   `LC_TERMINAL=rusterm` 與 `LC_TERMINAL_VERSION`（同一版本號）可透過 ssh 的 `SendEnv LC_*` 帶到遠端。
   每個分頁有 `RUSTERM_TAB_ID`：建立分頁時產生的 UUID，隨 workspace 一起保存；重新啟動、
   重新連上 `rustermd`、移動、釘選、排序與 `tab reopen` 都不會改變它。舊版保存的分頁在第一次載入時取得 id。
@@ -133,7 +135,7 @@ shell 結束時分頁會顯示結束代碼或 signal，按「Start again」在�
 workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Profile 內的 workspace 排序模式與篩選文字）、它們的分頁（順序、目前所在資料夾、釘選狀態、最後狀態 `last_status` 與任務摘要 `task_summary`，以及進行中的 Claude Code `claude_session_id`），以及選取的 workspace 與分頁，關掉 rusterm 再開仍在。輸出、捲動紀錄與視窗大小不保存。
 
 - **一般分頁**：在原本的資料夾開一個新的 shell，到第一次顯示時才啟動；在那之前分頁會先顯示上次儲存的資料夾名稱與狀態（待重啟後的即時回報更新）。資料夾不見了的分頁會顯示「shell 沒有啟動」的畫面，可以重試。
-- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，所有含有有效 `claude_session_id` 的分頁（包含背景分頁）都會在背景啟動 shell 並直接送出 `claude --resume <id>` 自動續接對話；背景分頁維持靜默不觸發非必要重繪，並先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
+- **Claude Code 分頁背景自動恢復**：rusterm 會在不啟動子行程的前提下，透過 `libproc` 偵測每個分頁程序樹對應的 `<claude-dir>/sessions/<pid>.json` 並記錄 `claude_session_id`（離開 Claude 回到 shell 時會自動清除）。重新啟動時，只有正在顯示的分頁和釘選的分頁會啟動 shell 並送出 `claude --resume <id>`；釘選分頁每次啟動 4 個。仍在 `rustermd` 執行的分頁照常接回。其他 Claude 分頁顯示月亮圖示（Not started），保留名稱、資料夾、釘選和對話 id，第一次顯示時才啟動並續接（見 [docs/restart-window.md](docs/restart-window.md)）。啟動後先還原上次的 `claude` 標記與狀態／任務摘要，直到恢復後的 session 送出即時 OSC 7501 回報。
   - 存的是分頁終端正在顯示的對話。對話移到背景（`←`）時，依前景 transcript 結尾的 `continued-in` 紀錄存背景 session 的 id（之後又在前景對話就存前景的；紀錄與 `parkedJobId` 不一致或讀不出時不改）；`claude attach` 或 `claude --resume` 接上執行中的背景 session 時，從啟動參數辨認。只掛在分頁程序樹底下的背景 job、`claude -p` 與 SDK 的執行不算該分頁的對話。無法判斷時保留原本的 id。舊版 Hangar 的 `hangard` 沒有分頁 id 或版面資訊時，不以資料夾猜分頁。同一個 id 寫入 `workspaces.json` 時只留在顯示它的分頁。
   - 這些欄位是 Claude Code 未公開的格式（以 2.1.353 查證）。欄位不見時，存分頁自己的 session id。
 
@@ -160,7 +162,7 @@ workspace（名稱、資料夾、順序、釘選狀態、分頁排序模式與Pr
 
 側欄只有工作區清單會上下捲動。Profile、搜尋、排序與底部工具列保持可見。需要更多列時，到 **Manage profiles… → Compact** 切換為單行。隱藏 Profile 的通知僅顯示 Profile 與狀態。
 
-在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。原本的 **Grouped** 仍為預設，路徑是 `spec-platform/main-wt/wt-probe`。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
+在 **Workspace settings** 選 **Alongside** 後，從 `spec-platform/main` 建立 `wt-probe` 會放在 `spec-platform/wt-probe`。**Grouped** 的路徑則是 `spec-platform/main-wt/wt-probe`。主 checkout 在名為 `main` 的資料夾時，新 workspace 預設用 **Alongside**，其他用 **Grouped**。從 `spec-platform/main` 建立且沒有取名的 workspace 叫 `spec-platform`。既有 workspace 的名稱與設定不變，規則見 [docs/worktree-layout.md](docs/worktree-layout.md)。既有 worktree 保持原位。快速開啟、CLI 與 MCP 共用這項設定。
 
 ```sh
 rusterm ws update --worktree-layout alongside
@@ -227,7 +229,7 @@ App 設定的 **Rusterm Skills and Startup Text**（預設 On）讓 Rusterm 分�
 
 ## Rush 加速與遙測面板
 
-當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
+當分頁使用 `rush` 作為 shell 時，rusterm 會自動在 `~/Library/Application Support/rusterm/rush`（權限 `0700`）啟動 `rush --daemon`、建立 `shims/`（`rush-agent`、`rush`、`sh`、`bash`、`zsh`），並為每個分頁注入 `RUSTERM_SESSION_ID`、`RUSH_DAEMON_DIR`、`CLAUDE_CODE_SHELL_PREFIX`、`RUSH_LOGIN_SHELL`、`SHELL`、`RUSH_SHIM_DIR` 與前置 `PATH`。
 
 - 這些檔案不放在 `/tmp`：啟動分頁前和之後每 2 秒檢查一次，缺少或指向舊執行檔的 shim 會重建，沒回應的 daemon 會重啟。
 - shims 建不起來時，分頁照常啟動但不注入 `CLAUDE_CODE_SHELL_PREFIX` 與 shim `PATH`，原因寫到 stderr。
@@ -282,7 +284,7 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | **浮動 `▷`／`❐` 按鈕** | 只在 `! <cmd>` 指令建議右側顯示。滑鼠移到執行（`▷`）或複製（`❐`）按鈕時，整條指令連同續行會淡淡反白，移開就恢復。按住期間若指令或位置變動，放開時會取消點擊。操作後焦點留在終端機。已送出、執行中及排隊中的指令列不顯示按鈕。 |
 | **雙指捏合** | 動態調整終端機字體大小（`9.0`–`28.0` px） |
 
-設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
+設計稿在 Claude Design 畫布「Rusterm Design」：https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-inspector （匯出檔為 `design/main-window.html`，截圖 `design/main-window.png`）。此畫面移植自 Stitch 專案「Hangar Design」（`projects/1243902359836146073`），該專案只作參考，不再更新。
 
 ## 字型
 
@@ -316,9 +318,10 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | 正式版 | `~/Applications/Rusterm.app` | `rusterm` | `com.faberline.rusterm` |
 | 測試版 | `~/Applications/Rusterm Preview.app` | `rusterm-preview` | `com.faberline.rusterm.preview` |
 
-- 執行 `./scripts/bundle-app.sh --app-only` 更新正式版，保留本機 Rush。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
+- 執行 `./scripts/bundle-app.sh --app-only` 更新正式版；App 內附配對的 Rush，不改 `~/.local/bin/rush`。需要測試版本時，執行 `./scripts/bundle-app.sh --preview`。重複建置同一版本會更新相同位置。
 - 兩個版本各自使用 `~/Library/Application Support/` 下的 `rusterm/` 和 `rusterm-preview/`，以及各自的控制 socket、PTY 服務和 Rush 執行目錄。兩邊的 Default 都沿用本機的 `~/.claude/`。
-- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 會放在 `target/release/`，只包含 App 和 Applications 捷徑。安裝到其他 Mac 時，需要另備 CLI。
+- 發行用的 DMG 由 GitHub Actions 建置：推送標籤 `v<版本>` 後，workflow `dmg` 會打包、檢查，並放到草稿 release，由使用者發佈。App 是 ad-hoc 簽章且未經公證，所以下載後第一次開啟會被 Gatekeeper 擋下，更新後 macOS 也可能重新詢問隱私權限。發行用的簽章設定在 `.github/workflows/dmg.yml` 開頭的 `RUSTERM_SIGN_IDENTITY`。步驟見[在 GitHub 上打包 DMG](docs/release-dmg.md)。以下是在本機打包的方式。
+- 執行 `./scripts/package-dmg.sh` 封裝已安裝的正式版，或加上 `--preview` 封裝測試版。DMG 和它的 `.sha256` 會放在 `target/release/`（可用 `RUSTERM_DMG_DIR` 改變），只包含 App 和 Applications 捷徑；App 內有配對的 Rush 與授權文字，沒有的舊 App 不會被打包。`rusterm` 指令不在 DMG 裡（#213）。
 - 只想打包、不想安裝時，可用 `./scripts/bundle-app.sh --stage-dir <暫存目錄>`，再將 App 路徑傳給 `./scripts/package-dmg.sh`。測試版兩步都加上 `--preview`。備份建議保存為 ZIP，避免 macOS 把每份備份當成可啟動的 App。
 
 建立 DMG 和本機簽章（固定身分或 ad hoc）不需要加入 Apple Developer Program。透過網路下載時，macOS 可能阻擋未經公證的程式。若要對外發行並通過 Gatekeeper 的標準檢查，需用 Developer ID Application 憑證簽署並完成 Apple 公證。
@@ -403,7 +406,8 @@ CARGO_TARGET_DIR=/tmp/cargo-target/rusterm-<worktree 或 main 名稱> cargo doc
 
 `.github/workflows/ci.yml` 在每個 pull request 和 `main` 的每次 push 執行 `lint` → `test-workspace` → `gate`，
 依照 [CI standard](https://github.com/faberline/aw/blob/main/docs/standards/ci.md)。
-`lint` 跑 fmt 和 clippy，`test-workspace` 跑 `cargo test --workspace --locked`；沒有覆蓋率門檻。
+`lint` 跑 fmt 和 clippy，`test-workspace` 分兩組同時跑全部測試（`scripts/test-part.sh 1` 和 `2`，合起來等於 `cargo test --workspace --locked`）；沒有覆蓋率門檻。
+新的測試檔自動歸到第二組。兩組的時間差很多時，調整腳本裡第一組的清單。
 
 - 工具鏈版本固定在 `rust-toolchain.toml`，和 `ci.yml` 裡的 `toolchain:` 要一致。只有 rustup 的 `cargo` 會讀這個檔案；
   `PATH` 上先找到別的 `cargo`（例如 Homebrew）時，版本會不同，而且不會有任何提示。

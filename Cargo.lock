@@ -432,7 +432,7 @@ dependencies = [
 [[package]]
 name = "cosmic-text"
 version = "0.12.1"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "bitflags 2.13.2",
  "fontdb",
@@ -440,7 +440,7 @@ dependencies = [
  "rangemap",
  "rayon",
  "rustc-hash 1.1.0",
- "rustybuzz 0.14.1 (git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5)",
+ "rustybuzz 0.14.1 (git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa)",
  "self_cell",
  "swash",
  "sys-locale",
@@ -835,9 +835,9 @@ dependencies = [
 [[package]]
 name = "glyphon"
 version = "0.8.0"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
- "cosmic-text 0.12.1 (git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5)",
+ "cosmic-text 0.12.1 (git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa)",
  "etagere",
  "glyphon 0.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "lru",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "rusterm"
-version = "0.7.1"
+version = "0.8.1"
 dependencies = [
  "alacritty_terminal",
  "base64",
@@ -2067,7 +2067,7 @@ dependencies = [
 [[package]]
 name = "rustybuzz"
 version = "0.14.1"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2360,8 +2360,8 @@ dependencies = [
 
 [[package]]
 name = "surface"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "serde",
  "taffy",
@@ -2370,8 +2370,8 @@ dependencies = [
 
 [[package]]
 name = "surface-app"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "jet-bridge-protocol",
  "log",
@@ -2385,8 +2385,8 @@ dependencies = [
 
 [[package]]
 name = "surface-devtools-protocol"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "serde",
  "serde_json",
@@ -2394,8 +2394,8 @@ dependencies = [
 
 [[package]]
 name = "surface-material"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "material-colors",
  "surface",
@@ -2406,16 +2406,16 @@ dependencies = [
 
 [[package]]
 name = "surface-material-tokens"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "material-colors",
 ]
 
 [[package]]
 name = "surface-platform"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "arboard",
  "base64",
@@ -2445,11 +2445,11 @@ dependencies = [
 
 [[package]]
 name = "surface-wgpu"
-version = "0.1.139"
-source = "git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5#905d876d4531fa86897ed37e33eb602aadc3a5f5"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa#5b832595c5f05555f8cf82327fed8574102295aa"
 dependencies = [
  "bytemuck",
- "glyphon 0.8.0 (git+https://github.com/chrischeng-c4/surface?rev=905d876d4531fa86897ed37e33eb602aadc3a5f5)",
+ "glyphon 0.8.0 (git+https://github.com/chrischeng-c4/surface?rev=5b832595c5f05555f8cf82327fed8574102295aa)",
  "surface",
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -2950,24 +2950,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "weave-async"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=44203bbacac4b59b06f3ce09a64a3d89c031265e#44203bbacac4b59b06f3ce09a64a3d89c031265e"
+dependencies = [
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "weave-reactive",
+ "web-sys",
+]
+
+[[package]]
 name = "weave-desktop"
-version = "0.10.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=2565f7f19c298f04aa9904b86474681ea99013ef#2565f7f19c298f04aa9904b86474681ea99013ef"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=44203bbacac4b59b06f3ce09a64a3d89c031265e#44203bbacac4b59b06f3ce09a64a3d89c031265e"
 dependencies = [
  "surface",
  "surface-app",
+ "weave-async",
  "weave-reactive",
 ]
 
 [[package]]
 name = "weave-reactive"
-version = "0.10.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=2565f7f19c298f04aa9904b86474681ea99013ef#2565f7f19c298f04aa9904b86474681ea99013ef"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=44203bbacac4b59b06f3ce09a64a3d89c031265e#44203bbacac4b59b06f3ce09a64a3d89c031265e"
 
 [[package]]
 name = "weave-surface"
-version = "0.10.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=2565f7f19c298f04aa9904b86474681ea99013ef#2565f7f19c298f04aa9904b86474681ea99013ef"
+version = "0.20.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=44203bbacac4b59b06f3ce09a64a3d89c031265e#44203bbacac4b59b06f3ce09a64a3d89c031265e"
 dependencies = [
  "surface",
  "surface-app",

@@ -3,9 +3,11 @@
 use super::*;
 use crate::auth::Job;
 use crate::hive_view::{button, short};
+use crate::inspector::{fitted, width_of};
 use crate::look::*;
 use crate::names::CLI;
 use crate::view::{group, inline, medium, mono, pad, spacer, text, V};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
 use surface_app::{CursorStyle, ModalDismissal, Roving, View};
@@ -42,12 +44,16 @@ pub(crate) struct Panel {
     busy: Option<(String, AuthSource)>,
     pub tx: Option<Sender<Reply>>,
     pub login: Option<SessionId>,
+    /// The profile whose removal waits for `rustermd`, and the number of the
+    /// question. It is gone when the user leaves the page.
+    removing: Option<(String, u64)>,
 }
 pub(crate) struct Reply(String, AuthSource, bool, Result<&'static str, String>);
 
 fn go(h: &mut Rusterm, page: Page) {
     let p = &mut h.panel;
     p.page = page;
+    p.removing = None;
     p.note.clear();
     p.error = false;
     match page {
@@ -111,14 +117,18 @@ fn key_mark(index: usize, count: usize) -> Option<String> {
     (count > 1 && index < 9).then(|| format!("⌃⌘{}", index + 1))
 }
 
-/// The text of the switcher button. `hidden` counts the tabs of the other
-/// profiles that wait.
+/// The text of the switcher button, as wide as its room. `hidden` counts the
+/// tabs of the other profiles that wait; it is always complete.
 fn button_label(name: &str, hidden: usize) -> String {
-    if hidden > 0 {
-        format!("{} · others: {hidden} waiting", short(name, 8))
+    // The button without its icons and the space around them.
+    const ROOM: f32 = view::SIDEBAR_CONTENT - 64.;
+    let others = if hidden > 0 {
+        format!(" · others: {hidden} waiting")
     } else {
-        short(name, 25)
-    }
+        String::new()
+    };
+    let name = fitted(name, ROOM - width_of(&others, 13.), 13.);
+    format!("{name}{others}")
 }
 
 /// The Claude folder of a custom profile, short enough for one line.
@@ -1009,15 +1019,38 @@ fn settings(h: &Rusterm, s: Shared, ui: &Ui) -> Vec<V> {
     rows
 }
 fn remove_profile(state: Shared, ui: &Ui) -> Action {
+    remove_when_idle(state, ui, false)
+}
+
+/// The answer to the question whether the profile may be removed.
+pub(crate) fn idle_answered(state: Shared, ui: &Ui, number: u64, idle: Result<(), String>) {
+    let asked = state.0.with(|h| {
+        let of = h.panel.removing.as_ref();
+        of.is_some_and(|(id, n)| *n == number && *id == h.profile.id)
+    });
+    // The user has left the question, or removes another profile.
+    if !asked {
+        return;
+    }
+    state.1.update(|h| h.panel.removing = None);
+    match idle {
+        Ok(()) => remove_when_idle(state, ui, true)(),
+        Err(error) => state.1.update(|h| fail(h, error)),
+    }
+}
+
+/// `idle`: `rustermd` says that no agent of the profile works. Otherwise it is
+/// asked. The tabs are looked at both times.
+fn remove_when_idle(state: Shared, ui: &Ui, idle: bool) -> Action {
     let ui = ui.clone();
     action(move || {
+        if state.0.with(|h| h.panel.removing.is_some()) {
+            return;
+        }
         let busy = state.0.with(|h| {
             h.profile.native()
                 || h.panel.busy.is_some()
-                || h.workspaces
-                    .iter()
-                    .flat_map(|w| &w.sessions)
-                    .any(|t| t.live.is_some() && t.exit.is_none())
+                || h.has_tabs_in_use()
                 || h.closed_tabs
                     .iter()
                     .filter_map(|t| t.session.live)
@@ -1032,12 +1065,14 @@ fn remove_profile(state: Shared, ui: &Ui) -> Action {
             });
             return;
         }
-        if let Some(s) = &ui {
+        if let Some(s) = ui.as_ref().filter(|_| !idle) {
+            static NUMBER: AtomicU64 = AtomicU64::new(0);
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
             let id = state.0.with(|h| h.profile.id.clone());
-            if let Err(e) = s.check_profile_idle(&id) {
-                state.1.update(|h| fail(h, e));
-                return;
-            }
+            state
+                .1
+                .update(|h| h.panel.removing = Some((id.clone(), number)));
+            return s.check_profile_idle(&id, number);
         }
         show(state.1, &ui, |h| {
             let index = h.profile_index;
@@ -1278,6 +1313,13 @@ mod tests {
     fn the_count_on_the_switcher_says_whose_it_is() {
         assert_eq!(super::button_label("Work", 0), "Work");
         assert_eq!(super::button_label("Work", 1), "Work · others: 1 waiting");
+        for hidden in [0, 1, 99] {
+            let label = super::button_label(&"W".repeat(40), hidden);
+            assert!(crate::inspector::width_of(&label, 13.) <= 176., "{label}");
+            assert!(label.starts_with('W') && label.contains('…'), "{label}");
+            let whole = hidden == 0 || label.ends_with(&format!("{hidden} waiting"));
+            assert!(whole, "{label}");
+        }
     }
 
     #[test]
@@ -1305,15 +1347,16 @@ mod tests {
         let repo = root.join("checkout-platform/main");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let main = crate::discover::main_checkout(&repo).unwrap();
         assert_eq!(
-            crate::dialog::worktree_preview(&repo, Grouped).as_deref(),
+            crate::dialog::worktree_preview(&main, Grouped).as_deref(),
             Some("checkout-platform/main-wt/<name>")
         );
         assert_eq!(
-            crate::dialog::worktree_preview(&repo, Alongside).as_deref(),
+            crate::dialog::worktree_preview(&main, Alongside).as_deref(),
             Some("checkout-platform/<name>")
         );
-        assert_eq!(crate::dialog::worktree_preview(&root, Grouped), None);
+        assert!(crate::discover::main_checkout(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -547,6 +547,13 @@ pub(crate) fn snapshot_from_vt(columns: u16, rows: u16, bytes: &[u8]) -> Snapsho
     (*screen.snapshot()).clone()
 }
 
+#[cfg(test)]
+pub(crate) fn program_status_from_vt(bytes: &[u8]) -> Option<ProgramStatus> {
+    let mut screen = screen::Screen::new(clamp(80, 24), 0, None);
+    screen.advance(&mut screen::Parser::default(), bytes, || None, || (0, true));
+    screen.status()
+}
+
 impl fmt::Debug for Terminal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Terminal")

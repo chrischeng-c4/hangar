@@ -38,6 +38,7 @@ Every panel has one status line at the top, in the same place for every state, w
 | Overview: subtasks | Count of active sub-task records | `Session.subtasks` | **Today** |
 | Overview: changes | `5 files +120 -34` | `worktree_diff::inspect` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | **Today**: `ChangesWorker` (`src/inspector.rs:223`) counts it on its own thread, and `changes` (`src/inspector.rs:573`) draws the line |
 | Overview: resources | Processes, CPU, memory of the tab | `SessionMetrics` (`src/sys_metrics.rs:54`) | Totals **today** (`telemetry_view.rs` shows them). Inspector line **today** (`resources`, `src/inspector.rs:603`) |
+| Overview: model, context, cost | Claude Code only: the model and effort, how full the context is, and the cost or the tokens of the conversation. Between sub-tasks and changes | `src/context_usage.rs`, described in [context-usage.md](context-usage.md) | #209, in 0.8.0. The percentage and the cost come with 0.8.1 |
 | Status line | The state of the agent, one line at the top. Every state is shown in `Main-status-line` | `Session.status` | see 1.3 |
 | Overview: pull request | PR or MR of the branch: number, title, review and checks, in words. Placed last in the Overview, below Resources. Its heading shows only when a line exists | `src/pull_line.rs` (`section`), lookup in `src/pull_request.rs` | **Today** for agent tabs (#65, section 3.2). Not for shell tabs |
 | Processes page | Commands, time, CPU, memory, ports | `src/process_page.rs`, rows from `Sessions::processes` | **Today** (#64, section 3.1) |
@@ -62,7 +63,7 @@ A shell tab changes to the agent content when an agent starts in it (#63, criter
 | **waiting** | Agent blocked: `State::Blocked` in `src/terminal/status.rs:34` becomes `Status::Waiting`. Block kind `Permission`, `Question` or `Auth` (`BlockKind`, `src/terminal/status.rs:52`) | Amber status line: `Waiting for permission`, `Waiting for reply` (question) or `Waiting for sign-in`, with elapsed time | `Main-status-line`, `Main-inspector` | Today, with elapsed time. The label for `Auth` is `Waiting for sign-in` (section 9) |
 | **running** | `State::Working` becomes `Status::Running` | Status line "Running", with elapsed time | `Main-status-line` | Today, with elapsed time |
 | **done** | `State::Done` becomes `Status::Done` | Status line "Done", with elapsed time | `Main-status-line` | Today, with elapsed time |
-| **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed`, `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
+| **failed** | `State::Error` becomes `Status::Failed` | Red label with the task message | `Main-status-line`, `Main-agents-failed` (now on Archive), `Shell/Failed-agent` (title "Failed agent state") | Today. Inspector content of these two artboards not checked line by line |
 | **idle** | `State::Idle` becomes `Status::Idle` | Status line "Idle", no elapsed time | `Main-status-line` | Today for the state |
 | **no report** | The tab has no OSC 7501 report. Decided: no status line and no invented state. The panel shows the shell content, and a process that ended is shown by the terminal area as today | No status line | `Main-status-line` (state 8) | **Change**: today `shown_state` (`src/lib.rs:165`) gives `Status::Idle`, or `Status::Done` after a successful exit. The code must stop that |
 | **narrow window** | Decided: the terminal would get fewer than 60 columns at the current font size. The panel hides and the terminal keeps the width. No fixed window width is used. At 1280 px with the default font the panel is visible | Panel hidden. Context row with path, branch and the Inspector button, which is shown as not available | `Main-narrow` | Hiding **today** (`MIN_COLUMNS` = 60, `src/inspector.rs:45`). The button state: not checked |
@@ -437,7 +438,7 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 
 - Profiles and the sign-in method (PR #66). The Overview bottom row in #63 that holds the profile, the sign-in method and Auto-Ask is left out until #66 is merged.
 - Reading agent transcripts.
-- Model and context usage (Claude Code and agy status line command, later).
+- Model and context usage of agy. The rows MODEL, CONTEXT and COST of Claude Code are described in [context-usage.md](context-usage.md) (#209).
 - Full diff, the conversation, host-wide CPU or rush statistics.
 - Stopping a process from the Inspector (#64).
 - Creating, merging or commenting on a pull request (#65).
@@ -484,7 +485,7 @@ Existing artboards used by this document:
 
 - Overview of the approved panel: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-inspector (port of Stitch screen `08027c0193664472bbdcceb4a710eb7c`)
 - Failed agent: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Failed-agent
-- Failed agent in the main window: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-agents-failed
+- Failed agent in the main window, on Archive since 2026-12-22 (#191): https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Main-agents-failed
 - Shell fallback notice: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-fallback
 - Shell failed to start: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-failed
 - Shell exited: https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy#artboard-Shell-Shell-exited

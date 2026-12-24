@@ -1,5 +1,6 @@
 // Runs on the single RushBridge polling thread, never on the UI or PTY threads.
 use super::*;
+use crate::build_info::revision;
 use serde_json::{json, Value};
 
 #[derive(Default)]
@@ -8,11 +9,6 @@ pub(super) struct Supervisor {
     check: Option<Instant>,
     state: String,
     failed: bool,
-}
-fn revision(path: &Path) -> Option<String> {
-    crate::build_info::probe(path)?
-        .split_once('@')
-        .map(|(_, id)| id.to_string())
 }
 fn rpc(dir: &Path, op: &str, pid: u32) -> bool {
     rpc_roundtrip(dir, &json!({"op":op,"pid":pid}))
@@ -186,30 +182,85 @@ fn real_upgrade_and_rollback() {
 fn protocol_handoff_and_rollback() {
     let dir = PathBuf::from(format!("/tmp/hv1-bin-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    check_handoff(&stand_in(&dir, "a"), &stand_in(&dir, "b"), Duration::ZERO);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A program below `dir` that answers as the Rush of the commit `name` * 40.
+#[cfg(test)]
+fn stand_in(dir: &Path, name: &str) -> PathBuf {
     let fixture = dir.join("daemon.py");
     fs::write(&fixture, include_str!("../tests/fixtures/rush_daemon.py")).unwrap();
-    let make = |name: &str| {
-        let exe = dir.join(name);
-        let sha = name.repeat(40);
-        let info = json!({"git_sha":sha,"version":"0.2.0","dirty":false});
-        fs::write(
-            &exe,
-            format!(
-                r#"#!/bin/sh
+    let exe = dir.join(name);
+    let sha = name.repeat(40);
+    let info = json!({"git_sha":sha,"version":"0.2.0","dirty":false});
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo '{info}'
   exit 0
 fi
 exec /usr/bin/python3 -I '{}' {sha} "$@"
 "#,
-                fixture.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
-        exe
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    exe
+}
+
+/// The copies that the app makes (docs/bundled-rush.md) hand the daemon over:
+/// to a new version, and back to the one before.
+#[cfg(test)]
+#[test]
+fn the_copies_of_the_app_hand_the_daemon_over_and_back() {
+    let dir = PathBuf::from(format!("/tmp/hv1-copies-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let runtime = dir.join("run");
+    DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    let copy = |name: &str| {
+        let bytes = fs::read(stand_in(&dir, name)).unwrap();
+        let commit = name.repeat(40);
+        let bin = dir.join("bin");
+        crate::app_rush::install_bytes(&bytes, &bin, &commit, None, &revision).unwrap()
     };
-    check_handoff(&make("a"), &make("b"), Duration::ZERO);
+    // A busy machine can take longer than one request waits.
+    let status = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match fetch_status(&runtime) {
+                Ok(status) => return status,
+                Err(error) => assert!(Instant::now() < until, "{error}"),
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert!(start(&runtime, &copy("a"), &"a".repeat(40), false));
+    for name in ["b", "a"] {
+        let program = copy(name);
+        let before = status();
+        let mut supervisor = Supervisor::default();
+        // The stand-in is busy when it is asked the first time.
+        assert_eq!(
+            supervisor.tick(&runtime, &program, &before),
+            "Update pending",
+            "to {name}"
+        );
+        supervisor.check = None;
+        assert_eq!(
+            supervisor.tick(&runtime, &program, &before),
+            "Synced",
+            "to {name}"
+        );
+        assert_eq!(status().build["build_id"], name.repeat(40));
+    }
+    // This private runtime is created exclusively by the test.
+    unsafe {
+        libc::kill(status().daemon_pid as _, libc::SIGTERM);
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

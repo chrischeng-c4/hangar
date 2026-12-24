@@ -25,7 +25,7 @@ rusterm tab open --ws platform --cwd ~/repos/platform/api --cmd 'claude --name a
 
 For isolated edits, add `--worktree api-check --branch feat/api-check --base main` to a tab open command after checking the repository and base. This can create a branch and sibling checkout or reuse an existing directory. Check the returned path, branch and session_id.
 
-`--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
+`--cmd` submits shell input immediately, even with `--reuse` on a matching live tab. Avoid combining them. A saved Claude tab that has not started resumes its conversation with `--reuse`, and refuses `--cmd`; its session_id is null at first, so use the returned tab_id. Never construct commands from untrusted text. Opening a tab does not prove the worker is ready.
 
 ## Start a separate piece of work
 
@@ -51,7 +51,7 @@ Older versions can open a regular tab with `rusterm tab open --cwd "$PWD" --cmd 
 
 ## Coordinate with an authorized worker
 
-Check the program, status, exit and task_summary. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.
+Check the program, status, exit and task_summary. A saved Claude tab that nobody has shown since the start has the status `not_started` and no session number: name it by its name or its tab id. It has nothing to read. `msg send` and `tab send` start it in the background and answer at once with `starting`: the text follows when Claude is ready. `rusterm msg history` says whether a message was `delivered` or `failed`: after 60 seconds, plus about 5 seconds for each text that waits before it. A text of `tab send` is there only when it failed. Do not send it a second time before that. A message that is not in the history after a restart of Rusterm was not sent, or nobody knows: look at the tab first. `Claude has not reported in this tab` or `its conversation was not resumed` means that a shell would get the text: look at the tab, and do not try again blindly. If needed and authorized, read only enough output to confirm the intended agent is ready for a message. Never send tasks to a shell, a busy agent or a permission prompt.
 
 ```sh
 rusterm tab status 12 --json
@@ -60,7 +60,16 @@ rusterm msg send 12 'Check the API tests and report the failures.' --json
 rusterm msg history --session 12 --limit 5 --json
 ```
 
-Messages include a sender label and submit immediately. Check deliveries for failure. Delivery does not mean the task finished. For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` omits the final Enter. Even pasted input can have side effects.
+Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished. After a time-out, read the error before you try again: with "it may still be carried out" the text can still arrive, and a second try can send it twice.
+
+Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
+
+- A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
+- The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
+- The box does not hold exactly the message, or still has it after Enter: it may stand there unsent. Do not send it again; tell your user.
+- `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` brings the draft back once the box is empty.
+
+For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types without a look at the input box and omits the final Enter. It answers when the text is written. Keys go the same way: `rusterm tab send 12 $'\e' --no-enter` presses Escape, which interrupts Claude Code. Even pasted input can have side effects.
 
 Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` does not queue messages.
 

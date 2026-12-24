@@ -98,6 +98,18 @@ impl Shell {
         self.window.wait(&wanted, |w| w.name(BUTTON) == wanted);
     }
 
+    /// Waits until the shell has read `text`, and no more. It reads a byte at a
+    /// time, so the window can show a change before the log has all of it.
+    #[track_caller]
+    fn has_read(&self, text: &str) {
+        let wanted = hex(text);
+        let deadline = Instant::now() + PATIENCE;
+        while self.read().len() < wanted.len() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(self.read(), wanted);
+    }
+
     /// What the shell read, when it has read a whole line.
     fn line(&self) -> String {
         let deadline = Instant::now() + PATIENCE;
@@ -141,7 +153,7 @@ fn typed_text_disables_the_button_and_says_why() {
     shell.ready();
     shell.window.type_text("ls");
     shell.disabled("something is typed at the prompt; press Enter or Ctrl+C");
-    assert_eq!(shell.read(), hex("ls"));
+    shell.has_read("ls");
 }
 
 #[test]
@@ -180,6 +192,44 @@ fn an_empty_name_types_plain_claude() {
     assert_eq!(shell.command(), "claude");
     shell.window.press(BUTTON);
     assert_eq!(shell.line(), hex("claude\r"));
+}
+
+/// The window of these tests has a font of its own, so the text is measured
+/// with that of the app.
+#[test]
+fn a_long_command_is_cut_inside_the_card_with_an_ellipsis() {
+    use surface::TextMeasurer as _;
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+    let mut shell = open("long", true);
+    shell.ready();
+    let long = "customer-checkout-platform-".repeat(3);
+    for name in [
+        "refactor the billing service tests",
+        "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii",
+        &long,
+        "長長長長長長長長長長長長長長長長長長長長",
+    ] {
+        shell.window.press(FIELD);
+        select_all(&mut shell.window);
+        shell.window.type_text(name);
+        shell.window.draw();
+        assert!(shell.command().starts_with("claude --name="));
+        let dom = shell.window.runtime().dom();
+        let preview = dom.by_id(PREVIEW).unwrap();
+        let line = dom.children(preview).next().unwrap();
+        let line = dom.get(line).unwrap();
+        let shown = line.text_value().unwrap();
+        let (width, _) = fonts.measure_text(shown, &line.style().text_style(), None);
+        assert!(shown.ends_with('…'), "{name}: {shown}");
+        // The panel less its padding and that of the card.
+        assert!(width <= 260., "{shown}: {width}");
+        // A Chinese character takes two columns and is narrower than them.
+        let least = if name.is_ascii() { 230. } else { 200. };
+        assert!(width >= least, "{shown} is cut too early: {width}");
+    }
 }
 
 #[test]
@@ -262,6 +312,12 @@ exec cat >>'{log}'"#,
     });
     // The list is read with the first facts.
     thread::sleep(Duration::from_millis(600));
+    window.draw();
+    assert!(!window.has("inspector-resume-0"), "{}", window.texts());
+    // Its shell runs once it was shown (#217).
+    window.press("session-1");
+    window.wait("its terminal", |w| w.has("terminal-grid-1"));
+    window.press("session-0");
     window.draw();
     assert!(!window.has("inspector-resume-0"), "{}", window.texts());
     std::fs::write(&flag, "").unwrap();

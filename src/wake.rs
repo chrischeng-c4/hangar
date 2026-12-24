@@ -1,11 +1,12 @@
 //! Passes on the wakes of a terminal, at most one in each frame time.
 //!
 //! Surface holds our wakes too (`wake_on_redraw`): at most one run before
-//! each frame, or about 60 in a second while the window cannot draw. That
-//! bounds the work of the app, but not the events that a program which
-//! writes without a pause puts into the event loop, so this limit stays.
-//! The first wake after a quiet time goes on at once: the echo of a key is
-//! not held.
+//! each frame. While the display has no room for a frame they wait with the
+//! redraw, 100 ms at most; after that, while the GPU is late and while the
+//! window cannot draw, about 60 run in a second. That bounds the work of the
+//! app, but not the events that a program which writes without a pause puts
+//! into the event loop, so this limit stays. This limit does not hold the
+//! first wake after a quiet time, so it does not delay the echo of a key.
 //!
 //! All [`Limiter`] instances share a single background timer thread
 //! ([`SharedWaker`]) so opening hundreds of tabs uses one timer thread total

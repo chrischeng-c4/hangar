@@ -24,6 +24,14 @@ extern "C" fn handle_daemon_signal(_sig: libc::c_int) {
 }
 
 fn main() -> ExitCode {
+    // First of all, and with the environment as Claude Code made it: the
+    // status line wrapper ends with the user's own command (#209).
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "statusline-tap")
+    {
+        return ExitCode::from(rusterm::statusline_tap::run() as u8);
+    }
     // First, before there is a thread: a tab of the old app hands them on.
     let names = std::env::vars_os().map(|(name, _)| name);
     for name in old_install::inherited(names, &rusterm::names::CURRENT, &rusterm::names::OLD) {
@@ -237,6 +245,11 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
     if let Begin::End(code) = begun {
         return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
     }
+    // The rush of the app is taken now: a later update of the app must not change
+    // what the tabs of this window run. The tabs report an error themselves.
+    if !sample && !smoke {
+        let _ = rusterm::terminal::default_shell();
+    }
     let pty_socket = default_pty_socket_path();
     let mut config = HostConfig::new(options).with_left_option_as_meta();
     for font in rusterm::fonts() {
@@ -274,6 +287,9 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
                 std::sync::Arc::new(rusterm::notify::MacOsNotifier),
             )
         } else {
+            if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+                rusterm::use_context_folders(std::path::Path::new(&home));
+            }
             rusterm::live_app_after_move(
                 wake,
                 launch,

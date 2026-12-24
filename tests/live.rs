@@ -431,7 +431,7 @@ fn a_fallback_shell_is_announced_in_its_tab() {
     });
     assert_eq!(
         window.name("shell-fallback"),
-        "rush was not found at ~/.local/bin/rush or on PATH. This tab uses /bin/sh."
+        "rush was not found in the app, at ~/.local/bin/rush or on PATH. This tab uses /bin/sh."
     );
 }
 
@@ -1929,6 +1929,10 @@ fn reopen_closed_tab_tier1_expiry_reaps_pid_and_tier2_resumes_claude_session() {
     // Initial Claude tab started and received auto-resume on launch.
     let expected_resume = format!("got:claude --resume {claude_id}");
     window.wait("initial claude tab", |w| {
+        // "Starting this tab…" stands there first (#217).
+        if !w.has("terminal-grid-0") {
+            return false;
+        }
         let t = w.grid_of(0).text();
         t.contains("pid:") && t.contains(&expected_resume)
     });

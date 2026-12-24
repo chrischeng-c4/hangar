@@ -1,0 +1,352 @@
+//! A message to a tab leaves the draft of the user alone (#238). The real
+//! window, control socket and `rustermd`, with a stand-in for Claude Code.
+
+mod support;
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use rusterm::daemon::SpawnSessionRequest;
+use rusterm::terminal::SpawnOptions;
+use serde_json::{json, Value};
+use support::fake_claude::FakeClaude;
+use support::slow_app::{empty_home, App, ECHO};
+use support::{sh, PATIENCE};
+use surface_app::Event;
+use surface_platform::Clipboard;
+
+/// Runs in a tab: `FAKE` says how it starts.
+#[test]
+#[ignore = "the stand-in for Claude Code"]
+fn stand_in() {
+    let Ok(setup) = std::env::var("FAKE") else {
+        return;
+    };
+    let (mut claude, mut lag) = (FakeClaude::default(), 0);
+    for part in setup.split(';').filter(|part| !part.is_empty()) {
+        match part.split_once('=') {
+            Some(("draft", text)) => claude.paste(text),
+            Some(("stash", text)) => claude.stash = Some((text.into(), false)),
+            _ if part == "question" => claude.question = true,
+            Some(("lag", text)) => lag = text.parse().expect("ms"),
+            _ if part == "working" => claude.working = true,
+            _ if part == "inline" => claude.inline = true,
+            _ => panic!("{part}"),
+        }
+    }
+    let (send, keys) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 65536];
+        while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
+            let _ = send.send(bytes[..n].to_vec());
+        }
+    });
+    loop {
+        // SAFETY: the call fills a plain struct that is ours.
+        let size = unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            libc::ioctl(0, libc::TIOCGWINSZ, &mut size);
+            size
+        };
+        let size = (usize::from(size.ws_col), usize::from(size.ws_row));
+        let mut out = std::io::stdout();
+        if size != (claude.columns, claude.rows) || claude.columns > 0 {
+            (claude.columns, claude.rows) = size;
+            let _ = out.write_all(claude.screen().as_bytes());
+            let _ = out.flush();
+        }
+        match keys.recv_timeout(Duration::from_millis(100)) {
+            Ok(bytes) => {
+                claude.key(&bytes);
+                std::thread::sleep(Duration::from_millis(lag));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn claude(setup: &str) -> SpawnOptions {
+    let me = std::env::current_exe().expect("this test");
+    sh(&format!(
+        "stty raw -echo; exec '{}' --exact stand_in --ignored --nocapture",
+        me.display()
+    ))
+    .env("FAKE", setup)
+}
+
+/// A shell (tab 0) and one tab for each stand-in, from 1 on.
+fn open(tag: &str, setups: &[&str]) -> App {
+    empty_home();
+    let app = App::with(tag, Clipboard::memory(), |client| {
+        let all = std::iter::once(sh(ECHO)).chain(setups.iter().map(|s| claude(s)));
+        for options in all {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    for id in 1..=setups.len() as u64 {
+        until(&app, id, "Claude Code", |text| {
+            text.contains("auto mode") || text.contains("proceed?")
+        });
+    }
+    app
+}
+
+fn screen(app: &App, id: u64) -> String {
+    app.direct.tail_lines(id, 100).expect("tail").join("\n")
+}
+
+fn until(app: &App, id: u64, what: &str, done: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done(&screen(app, id)) {
+        assert!(Instant::now() < deadline, "no {what}: {}", screen(app, id));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Asks on a thread of its own.
+fn ask(app: &App, method: &'static str, params: Value) -> mpsc::Receiver<Result<Value, String>> {
+    let (send, answer) = mpsc::channel();
+    let control = app.control.clone();
+    std::thread::spawn(move || {
+        let _ = send.send(rusterm::control::send_request(&control, method, params));
+    });
+    answer
+}
+
+fn answer(app: &mut App, from: &mpsc::Receiver<Result<Value, String>>) -> Result<Value, String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        app.harness.take_wake(Duration::from_millis(5));
+        if let Ok(answer) = from.try_recv() {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "no answer");
+    }
+}
+
+/// The user goes to the tab.
+fn show(app: &mut App, id: u64) {
+    support::slow_app::command(&mut app.harness, "]", true);
+    support::slow_app::wait(&mut app.harness, "the tab", |h| {
+        !support::slow_app::grid(h, id).trim().is_empty()
+    });
+}
+
+/// The user types in the tab that is shown.
+fn key(app: &mut App, text: &str) {
+    let runtime = app.harness.runtime_mut();
+    runtime.dispatch(Event::Text(text.into())).expect("a key");
+}
+
+fn send(app: &mut App, id: u64, text: &str) -> Result<Value, String> {
+    let asked = ask(app, "tab.send", json!({"session_id": id, "text": text}));
+    answer(app, &asked)
+}
+
+#[test]
+fn a_draft_stays_and_the_message_is_sent_alone_also_while_claude_works() {
+    let mut app = open(
+        "draft",
+        &["draft=my draft", "draft=my draft;working;inline", ""],
+    );
+    for (id, draft) in [
+        (1, json!("restored")),
+        (2, json!("restored")),
+        (3, json!(null)),
+    ] {
+        let sent = send(&mut app, id, "the message").expect("sent");
+        assert_eq!(sent["sent"], true);
+        assert_eq!(sent["session_id"], id);
+        assert_eq!(sent["draft"], draft, "{sent}");
+        let screen = screen(&app, id);
+        assert!(screen.contains("SENT<the message>"), "{screen}");
+        assert_eq!(screen.matches("SENT<").count(), 1, "{screen}");
+        assert_eq!(screen.contains("❯ my draft"), id < 3, "{screen}");
+        assert!(!screen.contains("draft stashed"), "{screen}");
+    }
+}
+
+/// What is typed meanwhile goes on with the draft.
+#[test]
+fn keys_of_the_user_stay_behind_the_message() {
+    let mut app = open("keys", &["draft=my draft"]);
+    app.daemon.hold(&["snapshot"], Duration::from_millis(200));
+    show(&mut app, 1);
+    let asked = ask(
+        &app,
+        "tab.send",
+        json!({"session_id": 1, "text": "the message"}),
+    );
+    // The window has taken the message when it looks at the tab.
+    let before = app.daemon.asked("write_user", Some(1));
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(1)) == before {
+        assert!(Instant::now() < deadline, "nothing is typed");
+        app.harness.take_wake(Duration::from_millis(5));
+    }
+    for letter in [" ", "g", "o", "e", "s"] {
+        key(&mut app, letter);
+    }
+    let sent = answer(&mut app, &asked).expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    until(&app, 1, "the whole draft", |s| {
+        s.contains("❯ my draft goes")
+    });
+    assert!(screen(&app, 1).contains("SENT<the message>"));
+}
+
+/// Claude Code has not drawn them yet when the message gets its turn.
+#[test]
+fn letters_typed_right_before_the_message_are_a_draft() {
+    let mut app = open("letters", &["lag=100"]);
+    show(&mut app, 1);
+    // So the message is in the queue when the letters are written.
+    app.daemon.hold(&["write_user"], Duration::from_millis(300));
+    key(&mut app, "ok");
+    let sent = send(&mut app, 1, "a\nb\nc\nd\ne\nf").expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<a|b|c|d|e|f>"), "{screen}");
+    assert!(screen.contains("❯ ok"), "{screen}");
+}
+
+#[test]
+fn with_a_stash_of_the_user_nothing_is_touched_and_the_sender_hears_why() {
+    let mut app = open("stash", &["draft=newer;stash=older"]);
+    let start = Instant::now();
+    let error = send(&mut app, 1, "the message").expect_err("not sent");
+    assert!(error.starts_with("not sent: "), "{error}");
+    assert!(error.contains("stashed"), "{error}");
+    let took = start.elapsed();
+    assert!(took > Duration::from_secs(4), "it did not wait: {took:?}");
+    assert!(took < Duration::from_secs(13), "too late: {took:?}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("❯ newer"), "{screen}");
+    assert!(screen.contains("draft stashed"), "{screen}");
+    assert!(!screen.contains("the message"), "{screen}");
+}
+
+/// The user answers in the same tab while the message waits, and other
+/// commands go on.
+#[test]
+fn a_message_waits_for_a_question_and_blocks_nobody() {
+    let mut app = open("question", &["question"]);
+    show(&mut app, 1);
+    let asked = ask(
+        &app,
+        "tab.send",
+        json!({"session_id": 1, "text": "the message"}),
+    );
+    let end = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < end {
+        app.harness.take_wake(Duration::from_millis(5));
+    }
+    assert!(asked.try_recv().is_err(), "it waits");
+    app.ask("tab.list");
+    assert!(asked.try_recv().is_err(), "the list came first");
+    assert!(!screen(&app, 1).contains("ANSWER"), "{}", screen(&app, 1));
+
+    key(&mut app, "1");
+    answer(&mut app, &asked).expect("sent");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<ANSWER '1'>"), "{screen}");
+    assert!(screen.contains("SENT<the message>"), "{screen}");
+}
+
+#[test]
+fn a_message_to_all_has_one_result_for_each_tab() {
+    let mut app = open("all", &["draft=my draft", "draft=newer;stash=older"]);
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "@all", "message": "hello", "from_label": "me"}),
+    );
+    let sent = answer(&mut app, &asked).expect("an answer");
+    let all = sent["deliveries"].as_array().expect("deliveries");
+    let of = |id: u64| {
+        all.iter()
+            .find(|one| one["session_id"] == id)
+            .unwrap_or_else(|| panic!("no tab {id}: {sent}"))
+    };
+    assert_eq!(all.len(), 3, "{sent}");
+    assert_eq!(of(0)["status"], "delivered");
+    assert_eq!(of(1)["status"], "delivered");
+    assert_eq!(of(1)["draft"], "restored");
+    assert_eq!(of(2)["status"], "failed");
+    assert!(of(2)["reason"].as_str().unwrap().contains("stashed"));
+    assert!(screen(&app, 1).contains("SENT<[Message from me] hello>"));
+
+    let history = app.call("msg.history", json!({"session_id": 2}));
+    assert_eq!(history["messages"][0]["status"], "failed", "{history}");
+}
+
+/// It types on purpose what it is told, as before.
+#[test]
+fn without_enter_the_text_goes_into_the_box() {
+    let mut app = open("no-enter", &["draft=my draft"]);
+    let asked = ask(
+        &app,
+        "tab.send",
+        json!({"session_id": 1, "text": " and more", "enter": false}),
+    );
+    answer(&mut app, &asked).expect("typed");
+    until(&app, 1, "the longer draft", |s| {
+        s.contains("❯ my draft and more")
+    });
+    // An Enter alone submits what is there.
+    send(&mut app, 1, "").expect("typed");
+    until(&app, 1, "the draft as a message", |s| {
+        s.contains("SENT<my draft and more>")
+    });
+}
+
+#[test]
+fn a_sender_that_goes_away_takes_its_message_with_it() {
+    let mut app = open("gone", &["question"]);
+    show(&mut app, 1);
+    let mut stream = UnixStream::connect(&app.control).expect("connect");
+    let request = json!({
+        "id": 1, "method": "tab.send",
+        "params": {"session_id": 1, "text": "the message"},
+    });
+    writeln!(stream, "{request}").expect("write");
+    let serve = |app: &mut App, span: u64| {
+        let end = Instant::now() + Duration::from_millis(span);
+        while Instant::now() < end {
+            app.harness.take_wake(Duration::from_millis(5));
+        }
+    };
+    serve(&mut app, 500);
+    drop(stream);
+    serve(&mut app, 800);
+    key(&mut app, "1");
+    until(&app, 1, "the answer", |s| s.contains("SENT<ANSWER '1'>"));
+    serve(&mut app, 1000);
+    assert!(!screen(&app, 1).contains("the message"));
+}
+
+/// The message waits behind a key that `rustermd` does not answer. It is not
+/// typed later, so the sender can send it again.
+#[test]
+fn a_message_that_never_had_its_turn_is_said_to_be_not_typed() {
+    let mut app = open("no-turn", &[""]);
+    show(&mut app, 1);
+    let before = app.daemon.asked("write_user", Some(1));
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
+    key(&mut app, "x");
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(1)) == before {
+        assert!(Instant::now() < deadline, "no key");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let error = send(&mut app, 1, "the message").expect_err("a time-out");
+    assert!(error.contains("nothing was typed"), "{error}");
+    app.daemon.release();
+    until(&app, 1, "the key", |s| s.contains('x'));
+    app.serve(Duration::from_millis(1500));
+    assert!(!screen(&app, 1).contains("the message"));
+}

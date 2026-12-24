@@ -40,6 +40,14 @@ The folder and the branch must not exist. The command looks first, then claims t
 
 The place is the worktree layout of the workspace, as for `tab open`.
 
+One worktree at a time is made in each repository, also together with `tab open --worktree` ([window-and-rustermd.md](window-and-rustermd.md#commands-that-start-a-shell-or-make-a-worktree)).
+
+### A worktree that is not complete
+
+git that was killed while it made a worktree leaves the folder, and `tab open --worktree` and the tab picker do not use it. It is known by the state of the worktree's own git folder (`.git/worktrees/<name>`): it has a `locked` file with a reason, and no `index`. git locks a worktree while it makes it and writes the index when all files are there. The words of the reason are not read, because git translates them.
+
+A worktree that somebody locked (`git worktree lock`, with or without a reason) has its index and is used. One case is refused that is complete in its own way: a worktree made with `git worktree add --no-checkout --lock --reason <text>` has no index either.
+
 ## Where the work happens
 
 git runs in the command process, not in the app: a fetch can take long and the app answers the control socket on the thread that draws. The app only lists workspaces and tabs, opens the tab and reports it.
@@ -86,6 +94,7 @@ Decided by the owner on 2026-12-22: **one switch** controls both the Rusterm ski
 |---|---|---|
 | `CLAUDE_CODE_PLUGIN_DIRS` | the user's folders, then Rusterm's | the user's folders only |
 | Startup text (`RUSTERM_AGENT_BRIEF`) | as before | not set; `RUSTERM_AGENT_CONTEXT=0`, so neither rush nor `wt new` adds it |
+| Status line of Claude (`RUSTERM_CLAUDE_SETTINGS`, [context-usage.md](context-usage.md)) | `--settings` for Claude, with the wrapper of Rusterm | not set |
 
 - **An older `rustermd` (0.7.1 from before this change) does not know the new `env_remove` field** and adds the startup text itself. Off is still plain there: the window also sends `RUSTERM_AGENT_CONTEXT=0`, which Rush honours, and an empty `CLAUDE_CODE_PLUGIN_DIRS` where it has no folder of the user's to keep. The variable `RUSTERM_AGENT_BRIEF` may then be in the tab, but nothing reads it. A restart of `rustermd` is not needed.
 - Off also wins when the environment of Rusterm itself has these variables, for example when it was started from a Rusterm tab. A `RUSTERM_AGENT_CONTEXT=0` that the user set stays when the switch is on.

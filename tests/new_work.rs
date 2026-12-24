@@ -449,10 +449,40 @@ fn the_brief_is_added_once_and_can_be_turned_off() {
     assert!(!line.starts_with("claude"), "{line}");
 
     let off = World::new();
-    off.app
-        .set(|s| s.tab_env = vec![("RUSTERM_AGENT_CONTEXT".into(), "0".into())]);
+    off.app.set(|s| {
+        s.tab_env = vec![
+            ("RUSTERM_AGENT_CONTEXT".into(), "0".into()),
+            ("RUSTERM_CLAUDE_SETTINGS".into(), "{}".into()),
+        ];
+    });
     off.run(&request("fix")).expect("started");
     assert_eq!(off.args(), ["--name=ws:fix"]);
+}
+
+/// Rush passes the settings to a `claude` that it runs. It does not run this one.
+#[test]
+fn the_settings_of_the_tab_reach_claude() {
+    let world = World::new();
+    let settings = r#"{"statusLine":{"type":"command","command":"tap"}}"#;
+    world
+        .app
+        .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), settings.into())]);
+    let mut wanted = request("fix");
+    wanted.prompt = Some("a task".into());
+    world.run(&wanted).expect("started");
+    let args = world.args();
+    let at = args.iter().position(|a| a == "--settings");
+    let at = at.unwrap_or_else(|| panic!("no --settings: {args:?}"));
+    assert_eq!(args[at + 1], settings);
+    let end = args.iter().position(|a| a == "--").expect("a task");
+    assert!(at < end, "{args:?}");
+
+    let empty = World::new();
+    empty
+        .app
+        .set(|s| s.tab_env = vec![("RUSTERM_CLAUDE_SETTINGS".into(), "".into())]);
+    empty.run(&request("fix")).expect("started");
+    assert!(!empty.args().iter().any(|a| a == "--settings"));
 }
 
 #[test]
@@ -478,6 +508,21 @@ fn alongside_puts_the_worktree_beside_the_main_checkout() {
     let ws = workspace("ws", &world.main, "alongside");
     world.app.set(|s| s.workspaces = vec![ws]);
     let done = world.run(&request("fix")).expect("started");
+    assert_eq!(done.worktree, world.dir.join("repo/fix"));
+}
+
+#[test]
+fn alongside_from_a_linked_worktree_goes_beside_the_main_checkout() {
+    let world = World::new();
+    let other = world.dir.join("elsewhere/other");
+    let path = other.to_str().unwrap();
+    git(&world.main, &["worktree", "add", "-q", "-b", "other", path]);
+    let ws = workspace("ws", &world.main, "alongside");
+    world.app.set(|s| s.workspaces = vec![ws]);
+    let mut env = world.env();
+    env.cwd = other;
+    let done = new_work::run(&request("fix"), &env).expect("started");
+    assert_eq!(done.repository, world.main);
     assert_eq!(done.worktree, world.dir.join("repo/fix"));
 }
 
@@ -608,6 +653,25 @@ fn a_fetch_has_a_time_limit_and_asks_for_nothing() {
     let seen = fs::read_to_string(seen).expect("ssh ran");
     assert_eq!(seen.trim(), "0 force /usr/bin/false");
     world.nothing_made();
+}
+
+/// As `tab open --worktree`, also in another process.
+#[test]
+fn another_worktree_of_the_repository_is_waited_for() {
+    let world = World::new();
+    let common = fs::File::open(world.main.join(".git")).unwrap();
+    // SAFETY: the file is open.
+    let locked = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&common), libc::LOCK_EX) };
+    assert_eq!(locked, 0);
+    let mut env = world.env();
+    env.fetch_limit = Duration::from_secs(1);
+    let mut wanted = request("fix");
+    wanted.base = Some("main".into());
+    let refused = new_work::run(&wanted, &env).expect_err("locked");
+    assert!(refused.contains("another worktree"), "{refused}");
+    world.nothing_made();
+    drop(common);
+    world.run(&wanted).expect("started");
 }
 
 #[test]
