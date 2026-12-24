@@ -347,6 +347,19 @@ fn a_message_waits_for_a_question_and_blocks_nobody() {
     assert!(screen.contains("SENT<the message>"), "{screen}");
 }
 
+/// The box never shows an answer that another tab has sent.
+#[test]
+fn an_answer_of_another_tab_does_not_stop_the_next_message() {
+    let mut app = open("answer", &["question"]);
+    let params = json!({"session_id": 1, "text": "1", "enter": false});
+    let asked = ask(&app, "tab.send", params);
+    answer(&mut app, &asked).expect("typed");
+    until(&app, 1, "the answer", |s| s.contains("SENT<ANSWER '1'>"));
+    send(&mut app, 1, "the message").expect("sent");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<the message>"), "{screen}");
+}
+
 #[test]
 fn a_message_to_all_has_one_result_for_each_tab() {
     let mut app = open("all", &["draft=my draft", "draft=newer;stash=older"]);

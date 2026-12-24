@@ -887,12 +887,28 @@ mod tests {
         }
 
         fn send(&mut self, text: &str) -> Answer {
-            let came = self.time;
+            self.try_since(text, self.time)
+        }
+
+        fn try_since(&mut self, text: &str, came: Instant) -> Answer {
             let message = Message {
                 came,
                 ..message(text)
             };
             try_now(self, &message)
+        }
+
+        /// With all tries, as [`deliver_until`] does it.
+        fn deliver(&mut self, text: &str) -> Answer {
+            let came = self.time;
+            loop {
+                let answer = self.try_since(text, came);
+                let again = matches!(answer, Answer::Not { why, .. } if why.passes());
+                if !again || self.time >= came + WAITS {
+                    return answer;
+                }
+                self.time += NEXT_TRY;
+            }
         }
     }
 
@@ -1061,7 +1077,7 @@ mod tests {
                     tab.lag = ms(lag);
                     keys.iter().for_each(|key| tab.user(key));
                     let draft = tab.claude.draft();
-                    let answer = tab.send(text);
+                    let answer = tab.deliver(text);
                     let what = format!("{lag} ms, {keys:?}, {text:?}");
                     assert_eq!(answer, Answer::Sent(Draft::Restored), "{what}");
                     assert_eq!(tab.claude.sent, [text], "{what}");
@@ -1079,7 +1095,7 @@ mod tests {
                 let mut tab = Model::new(FakeClaude::default());
                 tab.lag = ms(lag);
                 tab.user(key);
-                let answer = tab.send("hi");
+                let answer = tab.deliver("hi");
                 assert_eq!(answer, Answer::Sent(Draft::Restored), "{lag} {key:?}");
                 assert_eq!(tab.claude.sent, ["hi"], "{lag} {key:?}");
                 assert_eq!(tab.claude.draft(), key);
@@ -1105,8 +1121,11 @@ mod tests {
                 reason.contains("not to be seen in the input box"),
                 "{reason}"
             );
+            assert!(reason.contains("wait 10 s and send it again"), "{reason}");
             // The keys behind it wait for so long.
-            assert!(tab.time - start < ms(1800), "{:?}", tab.time - start);
+            assert!(tab.time - start <= QUIET, "{:?}", tab.time - start);
+            assert_eq!(tab.deliver("hi"), answer);
+            assert!(tab.writes.is_empty(), "{keys:?}: {:?}", tab.writes);
         }
     }
 
@@ -1120,7 +1139,7 @@ mod tests {
             tab.time += Duration::from_secs(5);
             tab.user("\x13");
             tab.user("abc");
-            assert_eq!(tab.send("hi"), not(Why::TwoDrafts), "{lag}");
+            assert_eq!(tab.deliver("hi"), not(Why::TwoDrafts), "{lag}");
             assert_eq!(tab.claude.stash, Some(("my abc".into(), false)));
             assert_eq!(tab.claude.draft(), "abc");
             assert!(tab.writes.is_empty(), "{:?}", tab.writes);
@@ -1134,7 +1153,7 @@ mod tests {
                 let mut tab = Model::new(FakeClaude::default());
                 tab.lag = ms(lag);
                 tab.user(key);
-                assert_eq!(tab.send("ls"), not(why), "{lag} {key}");
+                assert_eq!(tab.deliver("ls"), not(why), "{lag} {key}");
                 assert!(tab.writes.is_empty(), "{:?}", tab.writes);
             }
         }
@@ -1152,7 +1171,7 @@ mod tests {
             let mut tab = Model::new(claude);
             tab.lag = ms(400);
             keys.chars().for_each(|key| tab.user(&key.to_string()));
-            assert_eq!(tab.send("hi"), Answer::Sent(Draft::Restored), "{keys}");
+            assert_eq!(tab.deliver("hi"), Answer::Sent(Draft::Restored), "{keys}");
             assert_eq!(tab.claude.sent, ["hi"], "{keys}");
             assert_eq!(tab.claude.draft(), keys);
         }
@@ -1168,9 +1187,91 @@ mod tests {
             tab.hangs_until = Some(tab.time + ms(11_500));
             tab.user(key);
             tab.time += Duration::from_secs(11);
-            assert!(matches!(tab.send(&tall), Answer::Not { .. }), "{key}");
+            assert!(matches!(tab.deliver(&tall), Answer::Not { .. }), "{key}");
             assert!(tab.claude.sent.is_empty(), "{key}: {:?}", tab.claude.sent);
         }
+    }
+
+    /// It moves the cursor, and all of the text is in view.
+    #[test]
+    fn a_click_into_a_draft_does_not_stop_a_message() {
+        let click = ["\x1b[<0;9;20M", "\x1b[<0;9;20m"];
+        for (later, text) in [(2, "hi"), (3600, "hi"), (3600, &tall())] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.user("hello world");
+            click.iter().for_each(|report| tab.user(report));
+            tab.claude.back = 6;
+            tab.other("");
+            tab.time += Duration::from_secs(later);
+            let answer = tab.send(text);
+            assert_eq!(answer, Answer::Sent(Draft::Restored), "{later} s");
+            assert_eq!(tab.claude.sent, [text]);
+            assert_eq!(tab.claude.draft(), "hello world");
+        }
+    }
+
+    /// Longer than the box is high, so that only its end is in view.
+    fn tall() -> String {
+        format!("{}\nb\nc\nd", "word ".repeat(150))
+    }
+
+    #[test]
+    fn a_command_of_vim_does_not_stop_a_tall_message_for_ever() {
+        for (later, sent) in [(30, false), (61, true)] {
+            let mut claude = FakeClaude::default();
+            claude.normal_mode = true;
+            let mut tab = Model::new(claude);
+            tab.user("j");
+            tab.time += Duration::from_secs(later);
+            let answer = tab.send(&tall());
+            assert_eq!(matches!(answer, Answer::Sent(_)), sent, "{later} s");
+            assert_eq!(tab.claude.sent.len(), usize::from(sent));
+        }
+    }
+
+    /// Of a tall message nobody sees that the box is in shell mode.
+    #[test]
+    fn a_sign_of_the_shell_mode_that_is_drawn_late_is_not_hidden_by_a_later_key() {
+        for keys in [
+            &["!\x1b[200~ls\x1b[201~"][..],
+            &["!", "\t"],
+            &["!", "\x1b[C"],
+            &["!", " "],
+            &["!", "l", "s", "\x7f"],
+        ] {
+            for stall in [1100, 1700, 2400] {
+                let mut tab = Model::new(FakeClaude::default());
+                tab.hangs_until = Some(tab.time + ms(stall));
+                keys.iter().for_each(|key| tab.user(key));
+                let draft = tab.claude.draft();
+                let answer = tab.deliver(&tall());
+                let what = format!("{keys:?}, {stall} ms: {answer:?}");
+                // Alone, or not at all.
+                let alone = tab.claude.sent.iter().all(|sent| *sent == tall());
+                assert!(alone, "{what}: {:?}", tab.claude.sent);
+                assert_eq!(tab.claude.draft(), draft, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_command_of_the_user_that_was_sent_does_not_stop_a_message() {
+        let mut tab = Model::new(FakeClaude::default());
+        ["!", "l", "s", "\r"].iter().for_each(|key| tab.user(key));
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+        assert_eq!(tab.claude.sent, ["!ls", "hi"]);
+    }
+
+    /// The `i` is a command and not in the box.
+    #[test]
+    fn a_text_behind_a_command_of_vim_is_found() {
+        let mut claude = FakeClaude::default();
+        claude.normal_mode = true;
+        let mut tab = Model::new(claude);
+        "ihello".chars().for_each(|key| tab.user(&key.to_string()));
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::Restored));
+        assert_eq!(tab.claude.sent, ["hi"]);
+        assert_eq!(tab.claude.draft(), "hello");
     }
 
     /// In the normal mode of vim they are commands.
@@ -1196,7 +1297,7 @@ mod tests {
             let mut tab = Model::new(FakeClaude::with_draft("x"));
             tab.lag = ms(lag);
             tab.user("\x7f");
-            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None), "{lag}");
+            assert_eq!(tab.deliver("hi"), Answer::Sent(Draft::None), "{lag}");
             assert_eq!(tab.claude.sent, ["hi"]);
             assert_eq!(tab.claude.stash_keys, 0);
         }
@@ -1208,7 +1309,7 @@ mod tests {
             let mut tab = Model::new(FakeClaude::with_draft("my draft"));
             tab.lag = ms(lag);
             tab.user("\r");
-            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None), "{lag}");
+            assert_eq!(tab.deliver("hi"), Answer::Sent(Draft::None), "{lag}");
             assert_eq!(tab.claude.sent, ["my draft", "hi"]);
             assert_eq!(tab.claude.stash_keys, 0);
 
@@ -1216,7 +1317,7 @@ mod tests {
             tab.lag = ms(lag);
             tab.user("\x13");
             tab.user("x");
-            assert_eq!(tab.send("hi"), not(Why::TwoDrafts), "{lag}");
+            assert_eq!(tab.deliver("hi"), not(Why::TwoDrafts), "{lag}");
             assert_eq!(tab.claude.stash, Some(("my draft".into(), false)));
             assert_eq!(tab.claude.draft(), "x");
         }

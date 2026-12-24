@@ -175,6 +175,12 @@ impl FakeClaude {
                 left.drain(..key.len());
                 continue;
             }
+            // A press or a release of the mouse. The test moves the cursor.
+            if left.starts_with("\x1b[<") {
+                let end = left.find(['M', 'm']).expect("a whole report");
+                left.drain(..=end);
+                continue;
+            }
             let key = left.remove(0);
             self.press(key);
         }
@@ -221,6 +227,8 @@ impl FakeClaude {
             '\x7f' => {
                 self.text.pop();
             }
+            '\t' => {}
+            'i' if self.normal_mode => self.normal_mode = false,
             _ if self.normal_mode => {}
             '!' if self.text.is_empty() && !self.shell => self.shell = true,
             // It opens a help, which is not drawn here.

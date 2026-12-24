@@ -201,6 +201,54 @@ mod tests {
     }
 
     #[test]
+    fn a_mouse_button_is_a_key_and_other_reports_are_not() {
+        for button in ["\x1b[<0;9;3M", "\x1b[<0;9;3m", "\x1b[<18;9;3M", "\x1b[M )#"] {
+            let last = after(&["hello world", button]);
+            assert_eq!(last.drawn("hello"), Drawn::NoProof, "{button:?}");
+        }
+        for report in [
+            "\x1b[<65;9;3M",
+            "\x1b[<35;9;3M",
+            "\x1b[<32;9;3M",
+            "\x1b[Ma)#",
+            "\x1b[O",
+        ] {
+            let last = after(&["hello world", report]);
+            assert_eq!(last.drawn("hello"), Drawn::Missing, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn a_shorter_end_is_a_proof_when_it_says_enough() {
+        assert_eq!(after(&["ihello"]).drawn("hello"), Drawn::Yes);
+        assert_eq!(after(&["ihe"]).drawn("he"), Drawn::Yes);
+        // Too little, and what may be only the first part.
+        for (keys, seen) in [("io", "o"), ("iaaa", "aaa"), ("xabcab", "xab")] {
+            assert_eq!(after(&[keys]).drawn(seen), Drawn::Missing, "{keys}");
+        }
+    }
+
+    #[test]
+    fn an_unseen_sign_of_the_shell_mode_is_not_hidden() {
+        for keys in [
+            &["!\x1b[200~ls\x1b[201~"][..],
+            &["!", "\t"],
+            &["!", "\x1b[C"],
+            &["!", " "],
+            &["!", "\r"],
+            &["!", "l", "\x7f", "\r"],
+            &["!ls\\", "\r"],
+        ] {
+            assert_eq!(after(keys).drawn(""), Drawn::Missing, "{keys:?}");
+            assert_ne!(after(keys).drawn("!ls"), Drawn::Missing, "{keys:?}");
+        }
+        for keys in [&["!ls", "\r"][..], &["!ls", "\t", "\x1b[13u"], &["!ls\r"]] {
+            assert_eq!(after(keys).drawn(""), Drawn::NoProof, "{keys:?}");
+        }
+        assert_eq!(after(&["!\x1b[200~ls\x1b[201~"]).drawn("!ls"), Drawn::Yes);
+    }
+
+    #[test]
     fn an_answer_to_a_question_is_not_looked_for() {
         let mut last = after(&["1"]);
         assert_eq!(last.drawn(""), Drawn::Missing);

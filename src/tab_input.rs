@@ -809,6 +809,27 @@ mod tests {
         server.shutdown();
     }
 
+    /// The line was typed at an empty prompt, so nothing from before is left.
+    #[test]
+    fn a_line_at_an_empty_prompt_ends_what_was_typed_before() {
+        use crate::last_keys::Drawn;
+        let path = std::path::PathBuf::from(format!("/tmp/rt-in-{}-line.sock", std::process::id()));
+        let server = DaemonServer::start(&path).unwrap();
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let script = "stty raw -echo; printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'; cat";
+        let options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
+        lock(&queue.0.last_keys).note(b"old", Instant::now());
+        while queue.type_at_prompt("claude").unwrap() != Prompt::Ready {
+            assert!(Instant::now() < end(), "no prompt");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&queue.0.last_keys).drawn(""), Drawn::Yes);
+        server.shutdown();
+    }
+
     #[test]
     fn dropped_input_is_told_and_later_input_goes_on() {
         let (server, client, told, queue, _go) = held("drops");

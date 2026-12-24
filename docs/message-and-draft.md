@@ -56,16 +56,16 @@ The queue of the tab writes all keys of this window, in their order. It remember
 
 | The last keys | When the box counts as read |
 |---|---|
-| Text, also Chinese or a text that an input method has committed, and a short paste | The text in front of the cursor ends with it. The rows of the box are joined and blanks do not count, so it does not matter where a line is broken. The `!` of the shell mode counts as a letter |
+| Text, also Chinese or a text that an input method has committed, and a short paste | The text in front of the cursor ends with it. The rows of the box are joined and blanks do not count, so it does not matter where a line is broken. The `!` of the shell mode counts as a letter, also in front of a pasted command. The last letters are enough when at least two of them are different and they were not typed before: in vim `i` and `hello` are one run, and the box shows `hello` |
 | The same, but the box cannot prove it: one letter, or one letter repeated; a text that was typed before too (`abc`, an arrow, `abc`, or a long `hahaha`), because the box may have ended with it already; a blank or an emoji at the end (they are not compared); a paste that is shown as `[Pasted text #1 +4 lines]` or `[Image #1]` | It looks right, and the last key is 1 s old |
-| Every other key: arrows, Escape, Tab, a shortcut, a deletion, Enter, a key that answers a question | The last key is 1 s old |
-| Reports of the mouse and of the focus | At once, they do not count |
+| Every other key: arrows, Escape, Tab, a shortcut, a deletion, Enter, a mouse button (it moves the cursor), a key that answers a question, also one that another tab sends with `--no-enter` | The last key is 1 s old |
+| Reports of the wheel, of a mouse that moves, and of the focus | At once, they do not count |
 
-- **Text that is not in the box** stops the message: nothing is typed. A try ends after 1.5 s and leaves the queue, so the keys that the user typed meanwhile go on. It is repeated for 5 s, as every reason that can pass by itself. A Claude Code that does not draw at all ends here, and the sender hears why.
-- **The end of this rule**: text that was written more than 10 s before the message came does not stop it. Not all letters are drawn: in the normal mode of vim they are commands, and `?` in an empty box opens a help. Nothing on the screen tells such a letter from a Claude Code that hangs: an idle one draws nothing for it, and the normal mode of vim has no sign of its own. So the time decides. When the letters are still not there and the message is taller than the box, Enter is not pressed: nobody can see then what stands in front of it. The time counts from when the message came, so one message never outlasts the wait by its own tries.
+- **Text that is not in the box** stops the message: nothing is typed. A try that does not find it in two looks, 150 ms apart, leaves the queue. So the keys that the user types meanwhile are held for that long only, once for each sender. It is repeated for 5 s, as every reason that can pass by itself. A Claude Code that does not draw at all ends here, and the sender hears why.
+- **The end of this rule**: text that was written more than 10 s before the message came does not stop it. Not all letters are drawn: in the normal mode of vim they are commands, and `?` in an empty box opens a help. Nothing on the screen tells such a letter from a Claude Code that hangs: an idle one draws nothing for it, and the normal mode of vim has no sign of its own. So the time decides. When the letters are still not there and the message is taller than the box, Enter is not pressed: nobody can see then what stands in front of it. That ends when the last key is 60 s old. A Claude Code that hangs for so long is rare, and without an end one command of vim would stop every tall message from then on. The time counts from when the message came, so one message never outlasts the wait by its own tries.
 - What was seen is not looked for again. So the next message waits only for keys that came after that.
 - Text that an input method still composes, such as Zhuyin before it is committed, is not written to the tab yet, and Rusterm does not look for it. What was committed before is the draft. When the user commits the rest, it waits in the queue like every key and goes behind the draft that is back.
-- `!` in an empty box switches to the shell mode. As long as it is not drawn, it stops the message as every letter does, and then the shell mode does. The mode is compared once more before the Enter, so a message is never run as a command, also after the 10 s.
+- `!` in an empty box switches to the shell mode. As long as it is not drawn, it stops the message as every letter does, and then the shell mode does. A later key does not change that, except an Enter behind a command, which ends the mode. So an empty box without the sign stops a message for 10 s after `!`, also when the user has deleted the `!` again. The mode is compared once more before the Enter. Of a message that is taller than the box the sign is out of view, so there the rules above are all that keeps it from running as a command (see the [limits](#limits)).
 - `/` and `@` stand in the box and open a menu. When they are drawn, the rule for the menu holds. After a Tab that completes a word the box has to wait for 1 s, as after every key that is not text.
 - Without a box there is nothing to compare, and the rules above say what happens.
 
@@ -90,7 +90,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | The input box cannot be read | yes |
 | A menu is open at the input box, so a stashed draft would not be seen | yes |
 | The input box changes all the time | yes |
-| What the user typed last is not to be seen in the input box yet | yes |
+| What the user typed last is not to be seen in the input box yet; wait 10 s and send it again | yes |
 | A line may be half written in this program; Enter or Ctrl+C there ends it | yes |
 | Too much input waits for this tab | yes |
 | The message has no text that can be pasted; keys go with `--no-enter` | no |
@@ -114,6 +114,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - After 10 s a Claude Code that hangs cannot be told from one that draws nothing for a letter. The message is typed then, and can come behind the letters when it goes on. Enter is not pressed, and the sender is told.
 - When the box ended with the same text before the user typed it again, and that text did not come through this window in the last 256 letters (an old prompt that Up has brought back, or a draft from before a restart of the window), it is taken for the new one. Then the 150 ms are the limit, as before.
 - After a letter that is not drawn, such as a command of vim, a message that comes within 10 s is not sent. The sender is told.
+- A message that is taller than the box can run as a shell command when a `!` is drawn more than 60 s late, when it came from another client or through an earlier window, or when Claude Code did not take the Enter behind the command as its end, for example because it chose a suggestion, and draws that more than 1 s late.
 - Auto-Ask types its text and its Enter through `rustermd`, some milliseconds apart. A key of the user in between is sent with it, as before.
 - A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
 - When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
