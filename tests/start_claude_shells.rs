@@ -167,7 +167,7 @@ fn the_installed_rush_is_ready_only_at_an_empty_prompt() {
     becomes(&terminal, Prompt::Ready);
 
     // Typed while a program ran.
-    send(b"/bin/sleep 1\r");
+    send(b"/bin/sleep 3\r");
     becomes(&terminal, Prompt::Busy);
     send(b"ec");
     thread::sleep(Duration::from_millis(2000));

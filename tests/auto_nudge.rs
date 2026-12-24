@@ -68,7 +68,7 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
             "-c",
             &format!(
                 "{} IFS= read -r line; echo \"NUDGED:$line\"; sleep 5",
-                turn_ends("")
+                turn_ends_read_late("")
             ),
         ])
         .env("PATH", "/usr/bin:/bin");
@@ -107,6 +107,15 @@ fn turn_ends(draft: &str) -> String {
     )
 }
 
+/// [`turn_ends`] as a reader sees it that is late: both reports at once.
+fn turn_ends_read_late(draft: &str) -> String {
+    let edge = "─".repeat(80);
+    format!(
+        "printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+         printf '\\033]7501;state=working:app=claude-code\\007\\033]7501;state=done:app=claude-code\\007';"
+    )
+}
+
 /// The user writes already, so nobody asks for them (#238).
 #[test]
 fn a_draft_in_the_input_box_is_not_nudged() {
@@ -130,7 +139,8 @@ fn a_draft_in_the_input_box_is_not_nudged() {
     let mut tabs = Vec::new();
     // The empty one shows when the nudge would have come.
     for draft in ["my draft", ""] {
-        let script = format!("stty -echo; {} exec cat", turn_ends(draft));
+        let late = if draft.is_empty() { "" } else { "sleep 1; " };
+        let script = format!("{late}stty -echo; {} exec cat", turn_ends(draft));
         let mut opts = SpawnOptions::new("/bin/sh", &cwd)
             .args(["-c", &script])
             .env("PATH", "/usr/bin:/bin");
@@ -194,7 +204,7 @@ fn user_input_during_debounce_cancels_pending_nudge() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(15));
     }
-    thread::sleep(Duration::from_millis(80));
+    thread::sleep(Duration::from_millis(600));
 
     // Human types during the 350ms debounce window -> must cancel the nudge!
     transport.write_user(b"A\r").unwrap();

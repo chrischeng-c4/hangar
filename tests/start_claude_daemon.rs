@@ -16,7 +16,7 @@ use rusterm::transport::SessionTransport;
 
 const SCRIPT: &str = "stty raw -echo
 printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'
-exec cat";
+sleep 2; exec cat";
 
 fn socket(tag: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/hg-sc-{tag}-{}.sock", std::process::id()))

@@ -179,7 +179,7 @@ fn a_forged_mark_in_output_of_a_line_reading_program_is_not_ready() {
     // The tty still reads whole lines: no line editor runs.
     let shell = start(
         "forged",
-        "printf '\\033]133;B\\007\\033[?2004h'; read line; sleep 30",
+        "sleep 2; printf '\\033]133;B\\007\\033[?2004h'; read line; sleep 30",
     );
     shell.never_ready();
     assert_eq!(shell.terminal.prompt(), Prompt::Busy);
@@ -188,7 +188,7 @@ fn a_forged_mark_in_output_of_a_line_reading_program_is_not_ready() {
 #[test]
 fn output_after_the_prompt_makes_it_unsure() {
     let script = "stty raw -echo\n\
-         printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'; printf 'noise'\n\
+         printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'; sleep 1; printf 'noise'\n\
          exec cat >/dev/null";
     let shell = start("noise", script);
     shell.becomes(Prompt::Unsure);
@@ -227,6 +227,8 @@ fn a_line_is_typed_once_with_one_enter() {
     shell.becomes(Prompt::Ready);
     let line = "claude --name='a b'";
     assert_eq!(shell.terminal.type_at_prompt(line), Prompt::Ready);
+    // The second click comes after the next prompt has settled.
+    shell.becomes(Prompt::Ready);
     // A second click right away does nothing.
     assert_ne!(shell.terminal.type_at_prompt(line), Prompt::Ready);
     wait_for(&shell.log, "0d ");
@@ -236,7 +238,9 @@ fn a_line_is_typed_once_with_one_enter() {
 
 #[test]
 fn nothing_is_typed_at_a_prompt_that_is_not_empty() {
-    let shell = editor("not-empty");
+    // The editor logs each byte late.
+    let script = EDITOR.replace("printf '%s ' ", "sleep 1; printf '%s ' ");
+    let shell = start("not-empty", &script);
     shell.becomes(Prompt::Ready);
     shell.send(b"x");
     assert_eq!(shell.terminal.type_at_prompt("claude"), Prompt::Typed);

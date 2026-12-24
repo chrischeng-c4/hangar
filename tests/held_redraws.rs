@@ -20,6 +20,10 @@ fn send(app: &App, method: &'static str, params: Value) -> Receiver<Result<Value
     let (answer, answered) = mpsc::channel();
     let control = app.control.clone();
     std::thread::spawn(move || {
+        // The first command is on its way for longer than the pause below.
+        if params["text"] == "one" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let sent = rusterm::control::send_request(&control, method, params);
         let _ = answer.send(sent.map_err(|error| error.to_string()));
     });
