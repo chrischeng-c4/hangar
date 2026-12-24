@@ -16,7 +16,7 @@ use crate::claude_session::{
     encode_project_dir, is_valid_session_id, names, opened_session, opens, Folder, Living,
     Processes, Transcripts,
 };
-use crate::profiles::DEFAULT;
+use crate::profiles::{Binding, DEFAULT};
 
 /// A transcript that was written less than this ago is watched before the
 /// conversation is resumed.
@@ -157,6 +157,10 @@ pub(crate) struct Guard {
     /// After the answer "held": the background job that has it, and its
     /// configuration folder. `None` is another process.
     pub(crate) job: Option<(String, PathBuf)>,
+    /// After the answer "unknown": see [`Self::by_hand`].
+    pub(crate) by_hand: Option<String>,
+    /// The configuration folder of a custom profile.
+    own: Option<PathBuf>,
 }
 
 /// Finds the transcripts, and says when that cannot be done.
@@ -295,10 +299,18 @@ impl Guard {
     /// The guard of the tabs of the profile `profile`. A custom profile has a
     /// folder of each name, as far as they are there.
     pub(crate) fn of(places: &Places, profile: &str) -> Self {
-        Self::new(
-            Self::configs(places, profile),
-            Arc::clone(&places.processes),
-        )
+        let home = places.home.as_deref().filter(|_| profile != DEFAULT);
+        let binding = Binding {
+            profile_id: profile.to_owned(),
+            ..Binding::default()
+        };
+        Self {
+            own: home.map(|home| binding.config(home)),
+            ..Self::new(
+                Self::configs(places, profile),
+                Arc::clone(&places.processes),
+            )
+        }
     }
 
     /// One that follows conversations only, and asks about no process: it
@@ -339,6 +351,8 @@ impl Guard {
             transcripts: Transcripts::default(),
             holders_gone: None,
             job: None,
+            by_hand: None,
+            own: None,
         }
     }
 
@@ -367,7 +381,31 @@ impl Guard {
 
     pub(crate) fn ask(&mut self, id: &str) -> Answer {
         self.job = None;
-        self.look(id).unwrap_or(Answer::Unknown)
+        let answer = self.look(id).unwrap_or(Answer::Unknown);
+        if answer == Answer::Unknown {
+            self.by_hand = self.by_hand(id);
+        }
+        answer
+    }
+
+    /// The session that the user can resume by hand when the guard does not: the
+    /// end of the chain of `id`. `None` when the end cannot be told, as an
+    /// older one hides what came after it, and when the folder of the profile
+    /// does not have all of it: a `claude` in the tab reads no other folder.
+    pub(crate) fn by_hand(&mut self, id: &str) -> Option<String> {
+        if !is_valid_session_id(id) {
+            return None;
+        }
+        let end = self.chain(id, true)?.pop()?;
+        if let Some(own) = &self.own {
+            let longest = self.lookup.all(&end).ok()?.first()?.clone();
+            let own = self.lookup.newest(own, &end).ok()??;
+            let length = |path: &Path| fs::metadata(path).map(|found| found.len()).ok();
+            if length(&own)? < length(&longest)? {
+                return None;
+            }
+        }
+        Some(end)
     }
 
     /// `None` when it cannot be told.
@@ -530,7 +568,11 @@ impl Guard {
                 Answer::Free(free)
             }
             Answer::Held => Answer::Held,
-            _ => Answer::Unknown,
+            // Also when it was free and has changed.
+            _ => {
+                self.by_hand = self.by_hand(id);
+                Answer::Unknown
+            }
         }
     }
 

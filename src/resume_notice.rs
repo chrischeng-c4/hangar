@@ -32,13 +32,12 @@ use crate::{Program, Rusterm, Session, Shared, Ui};
 pub(crate) enum State {
     /// A background job of Claude Code has it: the id of the job, and the
     /// configuration folder it was found in.
-    Job {
-        job: String,
-        config: PathBuf,
-    },
+    Job { job: String, config: PathBuf },
     /// Another process or another tab has it.
     Elsewhere,
-    Unknown,
+    /// It cannot be told whether something has it. `end` is the session that
+    /// the user can resume by hand, if there is one.
+    Unknown { end: Option<String> },
     /// Nothing has it: it can be resumed.
     Free,
 }
@@ -61,7 +60,7 @@ pub(crate) struct Notice {
 impl Notice {
     pub(crate) fn new(id: &str, state: State, binding: &Binding, home: Option<&Path>) -> Self {
         Self {
-            command: command(id, &state, binding, home),
+            command: command(&state, binding, home),
             id: id.to_owned(),
             state,
             checking: false,
@@ -75,7 +74,7 @@ impl Notice {
         match self.state {
             State::Job { .. } => "This tab’s Claude conversation still runs in the background",
             State::Elsewhere => "This tab’s Claude conversation is still open somewhere else",
-            State::Unknown => "This tab’s Claude conversation was not resumed",
+            State::Unknown { .. } => "This tab’s Claude conversation was not resumed",
             State::Free => "This tab’s Claude conversation can be resumed",
         }
     }
@@ -94,7 +93,7 @@ impl Notice {
             State::Elsewhere => {
                 "It was not opened a second time. Close it there, then check again.".to_owned()
             }
-            State::Unknown => {
+            State::Unknown { .. } => {
                 let run = command
                     .map(|line| format!(" Only if you are sure that it has ended, run: {line}"));
                 format!(
@@ -136,14 +135,18 @@ fn for_the_shell(path: &Path, home: Option<&Path>) -> String {
 }
 
 /// Nothing for an id that a shell or `claude` would take for something else.
-fn command(id: &str, state: &State, binding: &Binding, home: Option<&Path>) -> Option<String> {
+fn command(state: &State, binding: &Binding, home: Option<&Path>) -> Option<String> {
     let (line, config) = match state {
         State::Job { job, config } => {
             let safe = is_valid_session_id(job) && !job.starts_with('-');
             let line = safe.then(|| format!("claude attach {job}"))?;
             (line, Some(config.clone()))
         }
-        State::Unknown => (resume_line(id)?, home.map(|home| binding.config(home))),
+        // Not the id of the notice: an older one opens the older part.
+        State::Unknown { end } => {
+            let own = home.map(|home| binding.config(home));
+            (resume_line(end.as_deref()?)?, own)
+        }
         State::Elsewhere | State::Free => return None,
     };
     if binding.profile_id == DEFAULT {
@@ -158,7 +161,7 @@ impl Guard {
     pub(crate) fn state(&self, answer: &Answer) -> State {
         match answer {
             Answer::Free(_) => State::Free,
-            Answer::Unknown => State::Unknown,
+            Answer::Unknown => self.cannot_tell(),
             Answer::Held => self.held_by(),
         }
     }
@@ -166,7 +169,19 @@ impl Guard {
     pub(crate) fn why(&self, why: Why) -> State {
         match why {
             Why::Held => self.held_by(),
-            Why::Unknown => State::Unknown,
+            Why::Unknown => self.cannot_tell(),
+        }
+    }
+
+    /// For a conversation that is free, and cannot be resumed all the same.
+    pub(crate) fn unknown(&mut self, id: &str) -> State {
+        self.by_hand = self.by_hand(id);
+        self.cannot_tell()
+    }
+
+    fn cannot_tell(&self) -> State {
+        State::Unknown {
+            end: self.by_hand.clone(),
         }
     }
 
@@ -364,7 +379,7 @@ impl Rusterm {
         let notice = self.notice(tab_id).filter(|notice| !notice.listed)?;
         let why = match notice.state {
             State::Job { .. } | State::Elsewhere => Why::Held,
-            State::Unknown => Why::Unknown,
+            State::Unknown { .. } => Why::Unknown,
             State::Free => return None,
         };
         Some((&notice.id, why))
@@ -607,7 +622,7 @@ pub(crate) enum Button {
 pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Action) -> V {
     let theme = crate::dialog::theme();
     let colors = &theme.colors;
-    let (severity, symbol, ink, action) = if notice.state == State::Unknown {
+    let (severity, symbol, ink, action) = if matches!(notice.state, State::Unknown { .. }) {
         let ink = colors.on_tertiary_container;
         (BannerSeverity::Warning, MaterialSymbol::Warning, ink, ink)
     } else {
