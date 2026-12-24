@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -2201,7 +2204,7 @@ esac
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("fake"));
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+    let out = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
         .env("HOME", home.path())
         .env("CLAUDE_CONFIG_DIR", &dir)
         .env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")

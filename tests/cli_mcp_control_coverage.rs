@@ -11,6 +11,9 @@ use rusterm::control::{client_socket_path, ControlResponse, ControlServer};
 use rusterm::mcp;
 use serde_json::{json, Value};
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn iso_sock(tag: &str) -> PathBuf {
@@ -1055,12 +1058,12 @@ fn control_server_handles_utf8_json_oversized_disconnect_and_active_socket() {
 
     // Run the `rusterm` binary directly with `--version` and `--help` to cover `main.rs` CLI dispatch.
     let bin = env!("CARGO_BIN_EXE_rusterm");
-    let ver = std::process::Command::new(bin)
+    let ver = rusterm_bin::command(bin)
         .arg("--version")
         .output()
         .expect("run rusterm --version");
     assert!(ver.status.success());
-    let help = std::process::Command::new(bin)
+    let help = rusterm_bin::command(bin)
         .arg("--help")
         .output()
         .expect("run rusterm --help");

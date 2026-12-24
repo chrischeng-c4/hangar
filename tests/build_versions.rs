@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 fn run(args: &[&str]) -> String {
     run_with(args, &[])
 }
@@ -235,7 +238,7 @@ fn failing_noisy_or_slow_rush_does_not_break_rusterm_version() {
 
 #[test]
 fn reports_expected_rush_revision() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
+    let out = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
         .args(["--version", "--json"])
         .output()
         .unwrap();
