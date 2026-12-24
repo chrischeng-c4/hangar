@@ -1731,8 +1731,8 @@ fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
     let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
         .as_u64()
         .unwrap();
-    // The shell makes the file itself and is gone then. While it waits for a
-    // program (`touch ready`), it leaves the signal to that program, and goes on
+    // The shell makes the file itself and then becomes the program. While it waits
+    // for another one (`touch ready`), it leaves the signal to that program, and goes on
     // as if nothing had come when that one ends with 0.
     let script = "stty -echo; : > ready; exec /bin/cat";
     let child = start_tty(&win, dir.path(), caller, script);

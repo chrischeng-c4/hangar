@@ -22,7 +22,7 @@ fn send(app: &App, method: &'static str, params: Value) -> Receiver<Result<Value
     let asked = params.clone();
     let before = rusterm::control::handed_on(&asked);
     std::thread::spawn(move || {
-        // The first command is slow on its way, so a late one is always tested.
+        // The first text is slow on its way, so a late one is always tested.
         if params["text"] == "one" {
             std::thread::sleep(Duration::from_millis(100));
         }

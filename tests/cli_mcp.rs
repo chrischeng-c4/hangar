@@ -1744,7 +1744,9 @@ fn a_rusterm_started_by_a_test_gets_nothing_of_the_tab_that_runs_the_tests() {
 }
 
 /// Every start of the built `rusterm` in `tests/` either clears the environment
-/// or goes through the helper, so no test reaches a running app by accident.
+/// or goes through the helper, so none gets the variables of the tab around it.
+/// It does not see a start by way of a copy or a link. After `env_clear` a test
+/// that uses the control socket has to name one itself.
 #[test]
 fn every_test_starts_rusterm_apart_from_the_running_app() {
     // The needles are built from pieces, so that this test does not find itself.
