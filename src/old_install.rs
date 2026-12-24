@@ -170,6 +170,11 @@ pub trait Processes {
     fn args(&self, pid: u32) -> Option<Vec<String>>;
     /// The program file of `pid`.
     fn program(&self, pid: u32) -> Option<PathBuf>;
+    /// When `pid` started, in microseconds since 1970. `None` when that is not
+    /// known, also when no such process is there.
+    fn start(&self, _pid: u32) -> Option<u64> {
+        None
+    }
     /// Waits before a file is read again.
     fn pause(&self, time: Duration) {
         std::thread::sleep(time);
@@ -1110,6 +1115,8 @@ impl MacProcesses {
 
 impl Processes for MacProcesses {
     fn list(&self) -> Option<Vec<Process>> {
+        #[cfg(test)]
+        claude_session::counted::add(&claude_session::counted::TABLES);
         // All ids, also those of other users, for which `list_pid_ppid` of
         // `claude_session` has nothing.
         // SAFETY: a null buffer asks for the count only.

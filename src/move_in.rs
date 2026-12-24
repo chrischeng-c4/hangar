@@ -1873,6 +1873,8 @@ impl Mover {
                 ))
             })
         };
+        let asked = Arc::clone(&machine);
+        let start = move |pid| i64::try_from(asked.start(pid)? / 1_000_000).ok();
         let result = crate::claude_scan::save_ids_at(
             status,
             target,
@@ -1880,6 +1882,7 @@ impl Mover {
             &sessions_dir,
             Arc::new(move || table.clone()),
             &|pid| machine.args(pid).unwrap_or_default(),
+            Arc::new(start),
         );
         let (no_id, unchecked) = match result {
             Ok(missing) => (missing, None),
@@ -3662,5 +3665,23 @@ impl Planned {
             ours.insert(self.to.to_string_lossy().into_owned(), sum);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::claude_session::counted::TABLES;
+
+    #[test]
+    fn the_start_of_one_process_of_this_mac_is_asked_without_the_table() {
+        let pid = std::process::id();
+        let list = Mac.list().unwrap();
+        let listed = list.iter().find(|p| p.pid == pid).unwrap().started_us;
+        let before = TABLES.with(std::cell::Cell::get);
+        assert_eq!(Mac.start(pid), Some(listed));
+        // Above every process id of macOS.
+        assert_eq!(Mac.start(200_001), None);
+        assert_eq!(TABLES.with(std::cell::Cell::get), before);
     }
 }

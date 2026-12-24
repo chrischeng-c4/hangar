@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::Value;
 
 use crate::claude_session::{
-    self, Children, ClaudeSessionInfo, Detection, Files, Folder, Transcripts,
+    self, Children, ClaudeSessionInfo, Detection, Files, Folder, Starts, Transcripts,
 };
 use crate::daemon::{DaemonStatus, SessionInfo};
 use crate::daemon_client::DaemonClient;
@@ -558,11 +558,13 @@ fn save_ids(
         &folders,
         table,
         &claude_session::process_args,
+        claude_session::starts(),
     )
 }
 
 /// [`save_ids`] for a caller that says itself where the tab of each session is
-/// (`at`), where its session files are and what the arguments of a process are.
+/// (`at`), where its session files are, what the arguments of a process are and
+/// when it started.
 /// A Claude session without a place is among the names that come back.
 pub(crate) fn save_ids_at(
     status: &DaemonStatus,
@@ -571,6 +573,7 @@ pub(crate) fn save_ids_at(
     sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
     table: Table,
     args: &dyn Fn(u32) -> Vec<String>,
+    _starts: Starts,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
@@ -1476,6 +1479,44 @@ mod tests {
             assert_eq!(tabs(&file)[0]["claude_session_id"], "sess-kept");
             // Only ids are added or changed; none is taken away.
             assert_eq!(tabs(&file)[2]["claude_session_id"], "sess-ended");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_file_that_the_process_did_not_write_adds_no_id_and_takes_none_away() {
+            let dir = scratch("save-reused");
+            for (pid, id) in [(101, "old-a"), (201, "old-b"), (301, "sess-c")] {
+                claude(&dir, pid, id);
+            }
+            let file = write(
+                &dir,
+                json!([{ "folder": "/p", "claude_session_id": "sess-kept" },
+                       { "folder": "/q", "session_name": "fix it" },
+                       { "folder": "/r" }]),
+            );
+            let status = status(
+                vec![
+                    session(1, 100, "/p"),
+                    session(2, 200, "/q"),
+                    session(3, 300, "/r"),
+                ],
+                Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
+            );
+            let missing = save_ids_at(
+                &status,
+                &file,
+                &|desks| places(&status, desks),
+                &|_| Some(dir.clone()),
+                three_trees(),
+                &|_| Vec::new(),
+                // Only the third can be asked.
+                Arc::new(|pid| (pid == 301).then_some(0)),
+            );
+            assert_eq!(missing, Ok(vec!["fix it".to_owned()]));
+            let tabs = tabs(&file);
+            assert_eq!(tabs[0]["claude_session_id"], "sess-kept");
+            assert!(tabs[1]["claude_session_id"].is_null());
+            assert_eq!(tabs[2]["claude_session_id"], "sess-c");
             fs::remove_dir_all(&dir).unwrap();
         }
 

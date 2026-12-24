@@ -125,6 +125,8 @@ pub(crate) mod counted {
         pub(crate) static READS: Cell<usize> = const { Cell::new(0) };
         /// Maps from a process to its children built.
         pub(crate) static MAPS: Cell<usize> = const { Cell::new(0) };
+        /// Tables of all processes of this Mac read.
+        pub(crate) static TABLES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(what: &'static std::thread::LocalKey<Cell<usize>>) {
@@ -359,14 +361,24 @@ pub(crate) struct Folder {
     /// The folder is there and cannot be listed: nothing is known.
     unreadable: bool,
     /// What is asked about the start of a process once the table is read.
-    starts: fn(u32) -> Option<i64>,
+    starts: Starts,
+}
+
+/// When the process with an id started, in seconds since 1970. `None` when it
+/// cannot be asked.
+pub(crate) type Starts = Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>;
+
+/// Asks the processes of this Mac.
+#[cfg(not(test))]
+pub(crate) fn starts() -> Starts {
+    Arc::new(process_start)
 }
 
 /// The tables of tests name processes that this Mac does not have: nothing is
 /// said against these, unless a test does.
 #[cfg(test)]
-fn start_or_any(pid: u32) -> Option<i64> {
-    process_start(pid).or(Some(0))
+pub(crate) fn starts() -> Starts {
+    Arc::new(|pid| process_start(pid).or(Some(0)))
 }
 
 impl Folder {
@@ -398,10 +410,7 @@ impl Folder {
                 .join("projects"),
             files: pids.into_iter().map(|pid| (pid, read(pid))).collect(),
             unreadable,
-            #[cfg(not(test))]
-            starts: process_start,
-            #[cfg(test)]
-            starts: start_or_any,
+            starts: starts(),
         };
         files.0.insert(sessions_dir.to_owned(), kept);
         folder
@@ -1212,6 +1221,8 @@ fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<
 
 /// Lists `(pid, ppid)` for the living processes of this user.
 pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
+    #[cfg(test)]
+    counted::add(&counted::TABLES);
     list_from(process_table())
 }
 
@@ -2138,7 +2149,7 @@ mod tests {
         let by_age = r#"{"sessionId":"old","startedAt":1000000000001}"#;
         for (label, body) in [("race-start", by_start.as_str()), ("race-age", by_age)] {
             let (dir, mut folder) = loaded_while_free(label, body);
-            folder.starts = |_| Some(LATER);
+            folder.starts = Arc::new(|_| Some(LATER));
             assert_eq!(look(&folder, &[]), unknown(), "{body}");
             fs::remove_dir_all(dir.parent().unwrap()).unwrap();
         }
@@ -2148,7 +2159,7 @@ mod tests {
     fn a_process_that_cannot_be_asked_gives_no_conversation() {
         let body = r#"{"sessionId":"old","parkedJobId":"gone"}"#;
         let (dir, mut folder) = loaded_while_free("race-unasked", body);
-        folder.starts = |_| None;
+        folder.starts = Arc::new(|_| None);
         assert_eq!(look(&folder, &[]), unknown());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
@@ -2161,7 +2172,7 @@ mod tests {
         ended.wait().unwrap();
         let dir = claude_folder("race-ended", &[(pid, r#"{"sessionId":"old"}"#)], &[]);
         let mut folder = Folder::load(&dir);
-        folder.starts = process_start;
+        folder.starts = Arc::new(process_start);
         let found = detect_trees_in(
             &[pid],
             &folder,
@@ -2180,7 +2191,7 @@ mod tests {
             written_at(THEN)
         );
         let (dir, mut folder) = loaded_while_free("race-own", &body);
-        folder.starts = |_| Some(THEN);
+        folder.starts = Arc::new(|_| Some(THEN));
         let own = info("own", None);
         assert_eq!(
             look(&folder, &[]),
@@ -2209,7 +2220,7 @@ mod tests {
             &[said("user"), moved("fg-a", "bg-a")],
         );
         let mut folder = Folder::load(&dir);
-        folder.starts = |pid| (pid == TERMINAL).then_some(THEN);
+        folder.starts = Arc::new(|pid| (pid == TERMINAL).then_some(THEN));
         let job = info("bg-a", Some("job"));
         assert_eq!(
             look(&folder, &[HELPER, JOB]),
@@ -2230,7 +2241,7 @@ mod tests {
             transcript(&dir, "fg-a", &[said("user"), last]);
             let mut folder = Folder::load(&dir);
             assert_ne!(look(&folder, &[]), unknown());
-            folder.starts = |_| None;
+            folder.starts = Arc::new(|_| None);
             assert_eq!(look(&folder, &[]), unknown());
         }
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
@@ -2245,8 +2256,52 @@ mod tests {
         let own = r#"{"sessionId":"own","startedAt":1}"#;
         let dir = claude_folder("race-two", &[(TERMINAL, own), (COMMAND, &old)], &[]);
         let mut folder = Folder::load(&dir);
-        folder.starts = |_| Some(LATER);
+        folder.starts = Arc::new(|_| Some(LATER));
         assert_eq!(look(&folder, &[COMMAND]), unknown());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_look_at_this_mac_reads_one_table_and_asks_one_process_again() {
+        // This process is the shell and has a file, and so has its child.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let (own, helper) = (std::process::id(), child.id());
+        let dir = claude_folder(
+            "one-table",
+            &[
+                (own, r#"{"sessionId":"own"}"#),
+                (helper, r#"{"sessionId":"p","entrypoint":"sdk-cli"}"#),
+            ],
+            &[],
+        );
+        let tables = || counted::TABLES.with(std::cell::Cell::get);
+        let mut folder = Folder::load(&dir);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        folder.starts = Arc::new(move |pid| {
+            seen.lock().unwrap().push(pid);
+            process_start(pid)
+        });
+        let before = tables();
+        let found = detect_trees_in(
+            &[own],
+            &folder,
+            list_pid_ppid,
+            |_| Vec::new(),
+            &mut Transcripts::default(),
+        );
+        let (read, asked) = (tables() - before, asked.lock().unwrap().clone());
+        let before = tables();
+        let again = for_process_tree_in(own, &dir);
+        let read_again = tables() - before;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, self::found("own"));
+        assert_eq!((read, asked), (1, vec![own]));
+        assert_eq!((again, read_again), (Some(info("own", None)), 1));
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -2259,7 +2314,7 @@ mod tests {
             "fg",
             &[r#"{"type":"continued-in"}"#.to_owned()],
         );
-        folder.starts = |_| None;
+        folder.starts = Arc::new(|_| None);
         assert!(folder.unsure(TERMINAL, &|_| Vec::new(), &mut Transcripts::default()));
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
