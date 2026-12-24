@@ -807,14 +807,14 @@ fn a_closed_tab_whose_folder_is_gone_does_not_hide_the_older_ones() {
     let failed = app.call("tab.reopen", json!({}));
     let why = failed["shell_error"].as_str().expect("the reason");
     assert!(!why.is_empty() && failed["session_id"].is_u64(), "{failed}");
-    assert_eq!(closed_paths(&mut app), [older.clone()]);
+    assert_eq!(closed_paths(&mut app), [older.as_str()]);
     let list = app.ask("tab.list");
     let all = list["tabs"].as_array().expect("tabs").iter();
     let back: Vec<_> = all.filter(|tab| tab["tab_id"] == id).collect();
     assert_eq!(back.len(), 1, "{list}");
     assert_eq!(back[0]["session_id"], failed["session_id"]);
     assert_eq!(back[0]["claude_session_id"], talk);
-    assert_eq!(back[0]["name"], "talk");
+    assert_eq!(back[0]["session_name"], "talk");
     app.harness.draw();
     assert!(app.harness.runtime().dom().by_id("try-again").is_some());
 
@@ -862,7 +862,7 @@ fn the_time_out_of_a_reopen_says_where_the_tab_is() {
     app.daemon.hold(&["spawn_session"], HELD);
     let asked = app.begin("tab.reopen", json!({}));
     let error = app.end(&asked).expect_err("a time-out");
-    assert_eq!(closed_paths(&mut app), [older.clone()]);
+    assert_eq!(closed_paths(&mut app), [older.as_str()]);
     assert!(
         error.contains("goes back to the list of closed tabs when"),
         "{error}"

@@ -7,16 +7,18 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde_json::{json, Value};
+use weave_desktop::Sender;
 
 use crate::control::Call;
 use crate::daemon::SessionInfo;
-use crate::later::{in_profile, Reply};
+use crate::later::{in_profile, OnWindow, Reply};
 use crate::profiles::Binding;
 use crate::sessions::{Asker, Sessions, Tab};
+use crate::window_transport::said_no;
 use crate::{
     canonical_or_self, discover, expand_dir_path, git_head, has_not_started, requested_layout,
-    resolve_workspace_index, show, tab_id, with_kinds, workspace_info_json, Rusterm, Session,
-    SessionId, Shared, Workspace,
+    resolve_workspace_index, show, tab_id, with_kinds, workspace_info_json, Reopening, Rusterm,
+    Session, SessionId, Shared, Workspace,
 };
 
 type Shell = Option<Result<SessionInfo, String>>;
@@ -26,7 +28,7 @@ const NO_TAB_YET: &str = "no tab was made yet, and a shell that is still on its 
     Check `tab list` before you try again: a second try can make a second tab";
 
 /// Closes a shell that no tab is going to have.
-fn unused(sessions: &Sessions, shell: &Shell) {
+fn unused<E>(sessions: &Sessions, shell: &Option<Result<SessionInfo, E>>) {
     if let Some(Ok(info)) = shell {
         sessions.close_unused(info.id);
     }
@@ -672,7 +674,7 @@ fn add_workspace(
     })
 }
 
-fn reopened_json(reopened: &crate::ReopenedTab) -> Value {
+fn reopened_json(reopened: &crate::ReopenedTab, sessions: &Sessions) -> Value {
     let mut answer = json!({
         "session_id": reopened.session_id,
         "workspace": reopened.workspace,
@@ -684,7 +686,41 @@ fn reopened_json(reopened: &crate::ReopenedTab) -> Value {
     if reopened.checking {
         answer["claude_resume"] = "checking".into();
     }
+    if let Some(Tab::Failed(error)) = reopened.session_id.and_then(|id| sessions.tab(id)) {
+        answer["shell_error"] = error.to_string().into();
+    }
     answer
+}
+
+/// A closed tab that has left its list. When its command ends on the way, as
+/// without a thread, the tab goes back by itself.
+struct Taken {
+    closed: Option<Reopening>,
+    profile: String,
+    back: Option<Sender<OnWindow>>,
+}
+
+impl Taken {
+    fn take(mut self) -> Option<Reopening> {
+        self.closed.take()
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let (Some(closed), Some(back)) = (self.closed.take(), &self.back) else {
+            return;
+        };
+        let profile = std::mem::take(&mut self.profile);
+        back.send(Box::new(move |shared, sessions| {
+            let index = shared.0.with(|h| h.profile_with_id(&profile));
+            if let Some(index) = index {
+                in_profile(shared, sessions, index, || {
+                    crate::keep_closed_tab(shared.1, closed);
+                });
+            }
+        }));
+    }
 }
 
 pub(crate) fn tab_reopen(
@@ -697,7 +733,7 @@ pub(crate) fn tab_reopen(
     let focus = !shared.0.with(Rusterm::has_modal_open);
     if closed.revived {
         let reopened = crate::restore_closed_tab(shared, &ui, closed, None, focus);
-        return Ok(Reply::Now(reopened_json(&reopened)));
+        return Ok(Reply::Now(reopened_json(&reopened, sessions)));
     }
     let key = shared
         .0
@@ -706,38 +742,45 @@ pub(crate) fn tab_reopen(
     let (id, folder, binding, name) = closed.to_start(shared.0);
     let asker = match sessions.asker(&id, &name, &binding) {
         Ok(asker) => asker,
+        // It would be the same the next time.
         Err(error) => {
-            crate::keep_closed_tab(shared.1, closed);
-            return Err(error);
+            let mut tab = sessions.attach_spawned(&id, folder.as_deref(), Err(error));
+            tab.auth_source = binding.auth_source;
+            let reopened = crate::restore_closed_tab(shared, &ui, closed, Some(tab), focus);
+            return Ok(Reply::Now(reopened_json(&reopened, sessions)));
         }
     };
     let counted = sessions.shell_on_the_way();
     if asker.is_some() {
         shared.1.update(|h| h.begin_reopening(&closed));
     }
-    call.exists(
-        "the closed tab is not open yet, and a shell that is still on its way is closed; the tab \
-         stays in the list of closed tabs",
-    );
+    call.exists(concat!(
+        "the closed tab is not open yet, and a shell that is still on its way is closed. The tab ",
+        "goes back to the list of closed tabs when ",
+        crate::names::daemon!(),
+        " has answered; until then `tab reopen` takes the next older one"
+    ));
+    let taken = Taken {
+        closed: Some(closed),
+        profile,
+        back: sessions.way_back(),
+    };
     Ok(Reply::Then(Box::new(move |call| {
         let shell = asker
             .filter(|_| !call.timed_out())
-            .map(|asker| asker.ask(folder.as_deref(), None));
+            .map(|asker| asker.ask_why(folder.as_deref(), None));
         Box::new(move |shared, sessions, call| {
             drop(counted);
             // It is on its way until the tab, or the entry, takes its place
             // in one step: the saved file and the held texts need it.
-            let index = shared
-                .0
-                .with(|h| h.profiles.iter().position(|p| p.profile.id == profile));
-            let Some(index) = index else {
+            let index = shared.0.with(|h| h.profile_with_id(&taken.profile));
+            let (Some(index), Some(mut closed)) = (index, taken.take()) else {
                 shared.1.update(|h| h.end_reopening(&id));
                 unused(sessions, &shell);
                 return Err("the profile was closed meanwhile; no tab was opened".to_owned());
             };
             in_profile(shared, sessions, index, || {
                 let (state, set_state) = shared;
-                let mut closed = closed;
                 let workspace = match state.with(|h| h.workspace_of(key)) {
                     Some(workspace) if !call.timed_out() => workspace,
                     _ => {
@@ -750,26 +793,27 @@ pub(crate) fn tab_reopen(
                 };
                 closed.workspace = workspace;
                 let name = state.with(|h| h.workspaces[workspace].name.clone());
-                let started = new_tab(
-                    sessions,
-                    shell,
-                    &id,
-                    folder.as_deref(),
-                    &name,
-                    focus,
-                    &binding,
-                );
-                let started = match started {
-                    Ok(started) => started,
-                    Err(error) => {
+                let folder = folder.as_deref();
+                let started = match shell {
+                    // Nobody knows whether there is a shell.
+                    Some(Err(error)) if !said_no(&error) => {
                         crate::keep_closed_tab(set_state, closed);
-                        return Err(error);
+                        return Err(error.to_string());
                     }
+                    // The answer would be the same the next time, so the tab
+                    // opens with the reason, as with the key.
+                    Some(shell) => {
+                        let shell = shell.map_err(|error| error.to_string());
+                        let mut tab = sessions.attach_spawned(&id, folder, shell);
+                        tab.auth_source = binding.auth_source;
+                        tab
+                    }
+                    None => sessions.start_in(&id, folder, Some(&name), focus, &binding),
                 };
                 let focus = !state.with(Rusterm::has_modal_open);
                 let ui = Some(Rc::clone(sessions));
                 let reopened = crate::restore_closed_tab(shared, &ui, closed, Some(started), focus);
-                Ok(Reply::Now(reopened_json(&reopened)))
+                Ok(Reply::Now(reopened_json(&reopened, sessions)))
             })
         })
     })))

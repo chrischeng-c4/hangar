@@ -94,7 +94,8 @@ pub(crate) fn answer(
         }
         Ok(Reply::Then(step)) => {
             let call = pending.call.clone();
-            off_window(
+            let (reply, id) = (pending.reply.clone(), pending.id.clone());
+            let started = off_window(
                 shared,
                 sessions,
                 move || step(&call),
@@ -103,6 +104,13 @@ pub(crate) fn answer(
                     answer(shared, sessions, pending, result);
                 },
             );
+            let (Err(error), Some(back)) = (started, sessions.way_back()) else {
+                return;
+            };
+            // After what the step has sent back when it was dropped.
+            back.send(Box::new(move |_, _| {
+                let _ = reply.send(response(id, Err(error)));
+            }));
         }
         Ok(Reply::WithShell(tab_id, next)) => {
             sessions.when_it_has_a_shell(
@@ -118,17 +126,18 @@ pub(crate) fn answer(
 
 /// Runs `work` on a thread of its own, and `then` in the window with what it
 /// made. Without a way back, as in a window of a unit test, both run here.
-/// Nothing runs when there is no thread, and `then` is dropped.
+/// Nothing runs when there is no thread: both are dropped, and the error says
+/// why.
 pub(crate) fn off_window<T: Send + 'static>(
     shared: Shared,
     sessions: &Rc<Sessions>,
     work: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(Shared, &Rc<Sessions>, T) + Send + 'static,
-) {
+) -> Result<(), String> {
     let Some(back) = sessions.way_back() else {
         let made = work();
         then(shared, sessions, made);
-        return;
+        return Ok(());
     };
     let started = on_a_thread(move || {
         let made = work();
@@ -136,9 +145,11 @@ pub(crate) fn off_window<T: Send + 'static>(
             then(shared, sessions, made);
         }));
     });
-    if let Err(error) = started {
-        eprintln!("{}: cannot start a thread: {error}", crate::names::CLI);
-    }
+    started.map_err(|error| {
+        let error = format!("cannot start a thread: {error}");
+        eprintln!("{}: {error}", crate::names::CLI);
+        error
+    })
 }
 
 /// Goes on with what waited for a shell that is there now, in the order in
@@ -168,6 +179,10 @@ impl Rusterm {
             let mut tabs = profile.workspaces.iter().flat_map(|w| &w.sessions);
             tabs.any(|tab| tab.tab_id == tab_id)
         })
+    }
+
+    pub(crate) fn profile_with_id(&self, id: &str) -> Option<usize> {
+        self.profiles.iter().position(|p| p.profile.id == id)
     }
 
     pub(crate) fn profile_of_workspace(&self, key: u64) -> Option<usize> {

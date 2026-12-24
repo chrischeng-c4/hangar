@@ -148,7 +148,7 @@ A workspace has an id for this. It is a number that is used once in a run. It is
 | The caller closed its connection | Everything is finished and the tab stays, so a script that sends and leaves gets its tab |
 | Another call with `--reuse` opened the tab | The new shell is closed, and that tab is the answer |
 | The shell does not start | The answer is an error and there is no new tab. `tab reopen` is different, see the next two rows |
-| `tab reopen`, and `rustermd` says why there is no shell, such as a folder that is gone | The tab opens as a failed tab with its name and its conversation, as with ⌘⇧T, and the answer has the reason in `shell_error`. The next `tab reopen` takes the next older tab |
+| `tab reopen`, and it is known why there is no shell, such as a folder that is gone | The tab opens as a failed tab with its name and its conversation, as with ⌘⇧T, and the answer has the reason in `shell_error`. The next `tab reopen` takes the next older tab |
 | `tab reopen`, and nobody knows whether there is a shell: a time-out, a lost connection, a workspace that was closed, no thread | The answer is an error, and the tab goes back to its place in the list of closed tabs |
 | A dialog or a private sign-in opened | The tab opens without focus |
 

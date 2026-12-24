@@ -28,6 +28,8 @@ const GUARDED: [&str; 7] = [
 
 /// How long git may work for one command.
 pub(crate) const GIT_LIMIT: Duration = Duration::from_secs(60);
+/// The hook of a worktree that is older than this is done.
+const NEW: Duration = Duration::from_secs(10 * 60);
 
 /// Structural discovery result for a workspace root directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,9 +320,12 @@ pub fn ensure_worktree_within(
         validate_git_ref("base", b)?;
     }
     let (base_repo, wt_path) = worktree_target(repo_root, name, layout)?;
-    // One that is there does not wait for another one that is being made.
+    // One that is there does not wait for another one that is being made. A new
+    // one may be that other one: its files are there before its hook runs.
     if let Ok(Some(there)) = existing_worktree(&base_repo, &wt_path, branch) {
-        return Ok(there);
+        if !is_new(&there) {
+            return Ok(there);
+        }
     }
     let common = common_git_dir(&base_repo)
         .ok_or_else(|| format!("{} is not a git repository", base_repo.display()))?;
@@ -401,7 +406,7 @@ fn existing_worktree(
     }
     if is_unfinished(wt_path) {
         return Err(format!(
-            "the worktree {} is not complete: it is locked and has no index, so git may not have finished it. Nothing was changed. Look into the folder before you remove it: what somebody put there goes with it.",
+            "the worktree {} is not complete: it is locked and has no index. git can still be at work there; otherwise it was stopped. Nothing was changed. Look into the folder before you remove it: what somebody put there goes with it.",
             wt_path.display()
         ));
     }
@@ -411,6 +416,14 @@ fn existing_worktree(
 /// The git folder that all checkouts of the repository at `checkout` share.
 pub(crate) fn common_git_dir(checkout: &Path) -> Option<PathBuf> {
     resolve_repo_dirs(checkout).map(|(_, common)| common)
+}
+
+/// Whether git made the worktree a short time ago. It writes the file `.git`
+/// once. In doubt it is new.
+fn is_new(worktree: &Path) -> bool {
+    let made = fs::metadata(worktree.join(".git")).and_then(|file| file.modified());
+    let age = made.ok().and_then(|made| made.elapsed().ok());
+    age.is_none_or(|age| age < NEW)
 }
 
 /// git locks a worktree with a reason while it makes it, and writes its index
