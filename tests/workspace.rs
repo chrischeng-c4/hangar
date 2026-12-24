@@ -1874,7 +1874,6 @@ fn a_layout_that_the_user_chose_stays_when_the_folder_changes() {
     let mut window = keeping_dialog(&file);
     window.type_text(&at(&scratch, "shop/linked"));
     window.wait("Alongside", |w| layout(w) == "alongside");
-    // The choice that is on takes no press, so this is the one to choose.
     window.press("ws-grouped");
     click(&mut window, FOLDER);
     retype(&mut window, &at(&scratch, "shop/main"));
@@ -1900,6 +1899,86 @@ fn create_gives_the_right_layout_before_the_folders_are_listed() {
     assert!(window.has(SETTINGS_DIALOG));
     assert_eq!(layout(&window), "alongside");
     gate.open(Reading::List);
+}
+
+/// [`shop`] with the link `<scratch>/link` to `<scratch>/shop/main`.
+fn linked_shop(test: &str) -> Scratch {
+    let scratch = shop(test);
+    std::os::unix::fs::symlink(scratch.0.join("shop/main"), scratch.0.join("link")).unwrap();
+    scratch
+}
+
+#[test]
+fn a_link_to_a_folder_named_main_gives_the_repo_name() {
+    let scratch = linked_shop("link-shown");
+    let file = scratch.0.join("workspaces.json");
+    let link = at(&scratch, "link");
+    let mut window = keeping_dialog(&file);
+    window.type_text(&link);
+    window.wait("the name of the repository", |w| value(w, NAME) == "shop");
+    assert_eq!(layout(&window), "alongside");
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    assert_eq!(window.name("workspace-1"), "shop");
+    // The folder stays the one that was typed.
+    wait_saved_json(&file, "the name and the link", |v| {
+        v["workspaces"][1]["name"] == "shop" && v["workspaces"][1]["folder"] == link.as_str()
+    });
+}
+
+#[test]
+fn create_gives_the_name_behind_a_link_before_the_folders_are_listed() {
+    let scratch = linked_shop("link-fast");
+    let gate = Gate::holding(Reading::List);
+    let mut window = gate.window();
+    window.type_text(&at(&scratch, "link"));
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    assert_eq!(window.name("workspace-1"), "shop");
+    gate.open(Reading::List);
+}
+
+#[test]
+fn a_name_cleared_in_the_settings_is_the_one_behind_the_link() {
+    let scratch = linked_shop("link-settings");
+    let mut window = open_dialog();
+    window.type_text(&at(&scratch, "link"));
+    click(&mut window, NAME);
+    retype(&mut window, "mine");
+    window.enter();
+    window.wait("the workspace", |w| w.has("workspace-1"));
+    assert_eq!(window.name("workspace-1"), "mine");
+    window.press("rename-workspace");
+    click(&mut window, NAME);
+    retype(&mut window, "");
+    window.enter();
+    window.wait("the settings close", |w| !w.has(SETTINGS_DIALOG));
+    assert_eq!(window.name("workspace-1"), "shop");
+}
+
+#[test]
+fn a_press_on_the_layout_that_is_on_wins_over_a_later_list() {
+    let scratch = shop("early-press");
+    // Create before the folders are listed, and after.
+    for listed in [false, true] {
+        let gate = Gate::holding(Reading::List);
+        let mut window = gate.window();
+        window.type_text(&at(&scratch, "shop/main"));
+        assert_eq!(layout(&window), "grouped", "no list came yet");
+        click(&mut window, "ws-grouped");
+        assert_eq!(layout(&window), "grouped");
+        if listed {
+            gate.open(Reading::List);
+            wait_for_rows(&mut window, &[at(&scratch, "shop/main")]);
+            assert_eq!(layout(&window), "grouped", "what was pressed is shown");
+        }
+        click(&mut window, &format!("{DIALOG}-confirm"));
+        window.wait("the workspace", |w| w.has("workspace-1"));
+        window.press("rename-workspace");
+        assert!(window.has(SETTINGS_DIALOG));
+        assert_eq!(layout(&window), "grouped", "listed: {listed}");
+        gate.open(Reading::List);
+    }
 }
 
 #[test]
