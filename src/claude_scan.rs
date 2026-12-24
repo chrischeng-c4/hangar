@@ -317,8 +317,8 @@ impl Scanner {
         });
     }
 
-    /// `None` when nothing could be asked, or when `deadline` passed before
-    /// the values were to be changed.
+    /// `None` when the daemon or the processes could not be asked, or when
+    /// `deadline` passed before the values were to be changed.
     fn pass(&self, mut state: MutexGuard<'_, State>, deadline: Option<Instant>) -> Option<Pass> {
         #[cfg(test)]
         self.pass_threads
@@ -353,7 +353,6 @@ impl Scanner {
         let without = Children::default();
         let mut found_all = Vec::new();
         let mut all = true;
-        let mut asked = true;
         for (dir, tabs) in folders {
             let folder = Folder::load_with(&dir, &mut state.files);
             let mut running = Vec::new();
@@ -380,19 +379,16 @@ impl Scanner {
                     Children::of(&(self.table)())
                 })
             };
+            // Without a process table no tab is changed, as the window would not
+            // be told of it. The next pass tries again.
             let found = claude_session::detect_trees(
                 &pids,
                 &folder,
                 children,
                 claude_session::process_args,
                 &mut state.transcripts,
-            );
-            match found {
-                Some(found) => {
-                    found_all.extend(running.into_iter().zip(found.into_iter().map(Says::from)));
-                }
-                None => (all, asked) = (false, false),
-            }
+            )?;
+            found_all.extend(running.into_iter().zip(found.into_iter().map(Says::from)));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
@@ -425,7 +421,7 @@ impl Scanner {
             }
         }
         state.complete = all.then_some(stamp);
-        asked.then_some(pass)
+        Some(pass)
     }
 
     /// Whether nothing is known yet of the Claude of this tab.

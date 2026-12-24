@@ -205,10 +205,11 @@ fn a_pass_without_a_process_table_changes_no_tab_and_the_next_one_tells() {
     let table: Table = {
         let read = Arc::clone(&read);
         Arc::new(move || {
-            let edges = vec![(300, 1), (301, 300)];
-            read.load(Ordering::SeqCst)
-                .then_some(edges)
-                .unwrap_or_default()
+            if read.load(Ordering::SeqCst) {
+                vec![(300, 1), (301, 300)]
+            } else {
+                Vec::new()
+            }
         })
     };
     let shells = listed(&[(1, 900, ENDED), (2, 901, ENDED), (3, 300, None)]);
