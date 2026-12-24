@@ -83,10 +83,12 @@ pub fn hold_with(activity: impl Activity, after: Duration) {
 struct Notes {
     /// A program says that it works.
     programs: bool,
+    /// One began to since the thread looked last. It can have stopped by now.
+    program_began: bool,
     /// How many commands are in work.
     commands: usize,
-    /// Work began since the thread looked last. It can be over by now.
-    asked: bool,
+    /// One began since the thread looked last. It can be over by now.
+    command_began: bool,
     /// Whether `rustermd` is gone.
     gone: Option<Box<dyn Fn() -> bool + Send>>,
     closed: bool,
@@ -114,11 +116,13 @@ impl Shared {
         let mut until = Instant::now();
         let mut notes = self.notes();
         while !notes.closed {
-            let gone = notes.programs && notes.gone.as_ref().is_some_and(|gone| gone());
+            let program_began = std::mem::take(&mut notes.program_began);
+            let gone =
+                (notes.programs || program_began) && notes.gone.as_ref().is_some_and(|gone| gone());
             let works = notes.commands > 0 || notes.programs && !gone;
-            let asked = std::mem::take(&mut notes.asked);
+            let began = std::mem::take(&mut notes.command_began) || program_began && !gone;
             let now = Instant::now();
-            if works || asked || worked {
+            if works || began || worked {
                 until = now + after;
             }
             worked = works;
@@ -199,7 +203,7 @@ impl Awake {
             if shared.notes().programs != work {
                 shared.note(|notes| {
                     notes.programs = work;
-                    notes.asked |= work;
+                    notes.program_began |= work;
                 });
             }
         }
@@ -228,7 +232,7 @@ impl Commands {
         if let Some(shared) = &self.0 {
             shared.note(|notes| {
                 notes.commands += 1;
-                notes.asked = true;
+                notes.command_began = true;
             });
         }
         InWork(self.0.clone())
