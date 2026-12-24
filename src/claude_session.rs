@@ -1753,6 +1753,27 @@ mod tests {
             .to_owned()
     }
 
+    /// The system says 0 when it does not tell the start.
+    #[test]
+    fn a_start_of_zero_makes_no_file_one_of_an_earlier_process() {
+        let dir = claude_folder("zero-start", &[(1, "{}")], &[]);
+        let path = dir.join("1.json");
+        let old = std::time::Duration::from_secs(1_000_000_000);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + old).unwrap();
+        for json in [
+            r#"{"procStart":"Mon Jan  1 00:00:00 2001"}"#,
+            r#"{"startedAt":1000000000001}"#,
+            "{}",
+        ] {
+            let json: Value = serde_json::from_str(json).unwrap();
+            assert!(!is_of_before(&path, Some(&json), 0), "{json}");
+            // A known start tells them.
+            assert!(is_of_before(&path, Some(&json), 1_700_000_000), "{json}");
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn a_session_file_of_an_earlier_process_with_the_same_pid_is_ignored() {
         let dir = scratch("reused-pid");
