@@ -20,7 +20,7 @@ The panel part of #63 is in the code (`src/inspector.rs`). Where the sections be
 - **Context row**: it keeps the path (its start is cut when there is no room), the branch and the button. The program, the session name, the number of active commands, the process totals, the OSC 7501 state, task, progress and sub-tasks, and the Auto-Ask pill are in the panel. "Back to Terminal" is at the top of the telemetry panel. The lifecycle words at the right end are gone: the tab icon and the notices of the terminal area show the same.
 - **Auto-Ask** is in the panel of shell tabs too, because it is the way to the tab settings.
 - **Not done**: the polite live region of the status line (6.4). Surface has no API for it.
-- **Changes line**: git runs on a thread of its own, only for the shown folder, at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line.
+- **Changes line**: git runs on a thread of its own, only for the shown folder, at most once in 10 seconds, with a time limit of 10 seconds and without external helpers. It counts against `HEAD`. A folder without changes or without a repository has no line. A count that fails is no count (#245, section 2.1).
 - **Not in #63**, done later: "Start Claude" and "Resume recent session" (#75, section 4), the Processes page (#64, section 3.1.6) and the pull request line (#65, section 3.2).
 
 ## 1. What the Inspector shows
@@ -85,10 +85,25 @@ Shell tab states that already exist in the design: `Shell/Shell-fallback` (rush 
 | Time since the state began | `Session.status_since: Instant`, set only when the `Status` value changes (`src/sessions.rs:436`, `src/lib.rs:395`) | Set on each change of status (#63, criterion 3) | Today |
 | Claude Code session id and name | `ClaudeSessionInfo { id, name }` (`src/claude_session.rs:27`) from `~/.claude/sessions/<pid>.json`, via `claude_session::for_process_tree` (`src/claude_session.rs:53`); stored in `Session.claude_session_id` and `Session.session_name` | Every poll in `src/live.rs` (around line 303) for a tab in this window; for a tab backed by `rustermd`, each pass of `src/claude_scan.rs` (see 3.1.0) | Today |
 | Resources of a tab | `SysMetricsSampler` (`src/sys_metrics.rs:795`) with `SAMPLE_INTERVAL` = 2.0 s (`src/sys_metrics.rs:19`), `aggregate_session_trees` (`src/sys_metrics.rs:191`) giving `SessionMetrics { procs, cpu_pct, rss_bytes }`. Started in `src/sessions.rs:255` | Every 2.0 s, background thread `rusterm-sys-metrics` | Today |
-| Changed files | `worktree_diff::inspect(dir, DiffBase)` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Called by `ChangesWorker` (`src/inspector.rs:223`) for the shown folder, on its own thread | Today (#82) |
+| Changed files | `worktree_diff::inspect(dir, DiffBase)` (`src/worktree_diff.rs:91`) returns `WorktreeDiff` | Called by `ChangesWorker` (`src/inspector.rs:223`) for the shown folder, on its own thread. A failed count: section 2.1 | Today (#82, #245) |
 | Telemetry panel gate | `telemetry_open` (`src/lib.rs:868`), toggled at `src/lib.rs:3910`, forwarded to `sessions.set_telemetry_open` and to the daemon (`DaemonState::set_telemetry_open`, `src/daemon.rs:931`; `DaemonClient::set_telemetry_open`, `src/daemon_client.rs:329`) | On toggle | Today. The same pattern is the precedent for gating the Processes page (section 3.1) |
 | Per-tab stable id | `RUSTERM_TAB_ID` (`src/tab_id.rs`), `SavedTab.tab_id` (`src/store.rs:133`) | Created once per tab | Today (see section 9 on #57) |
 | Shell prompt mark | OSC 133 `A` (prompt start) is parsed in `src/terminal/status.rs:250` | On each prompt | Parser today. Whether rush emits it: to confirm |
+
+### 2.1 A count of the changed files that fails (#245)
+
+A count is several `git` calls, and a number is only right when all of them worked. `worktree_diff::inspect` therefore has three answers:
+
+| Answer | When | The line |
+|---|---|---|
+| A count | Every step worked | Shows it. No line when nothing is changed |
+| `CountError::NoRepository` | The folder is gone, is no repository, or is a repository without a working tree | No line |
+| `CountError::Failed` | A step failed, gave more than 8 MiB, or the 10 seconds for all steps together were over. This includes the reading of the new files for their lines | Stays as it is |
+
+- **No commit yet.** Such a repository has no `HEAD` to compare with. That is not a failure: its new files are counted, and files that are already staged are not. `HEAD` counts as "no commit yet" only when it names a branch and that branch has no commit. A branch that git cannot read is a failure.
+- **What is kept.** The last good count of the same folder, in memory only. Each folder has its own, so another tab or another folder never shows it. It is dropped when the folder is no repository any more, and when a count fails and the folder at that path is another one than at the last good count (it was removed and made again).
+- **For how long.** Until the next good count, without an end. The count is tried again every 10 seconds while the folder is shown. When it keeps failing, the old number stays, and nothing on the screen says that it is old. A folder that never had a good count has no line.
+- **Why not remove the line.** A busy Mac makes a step late now and then. The line would go and come back, and that says "no changes" about a folder that has some.
 
 ## 3. Data contract for the background parts
 
@@ -433,6 +448,11 @@ Each test is written before the code, as `AGENTS.md` asks. The tests of #63 exis
 | #75 | 5. Button only at a prompt with nothing typed; does nothing otherwise | `start_button_only_at_empty_prompt` | unit |
 | #75 | 6. After start: agent content; focus in terminal | `start_switches_content_and_focus` | integration |
 | #75 | 7. `claude` missing: shell shows its own error; tab stays usable | `missing_claude_shows_shell_error` | integration (stub PATH) |
+| #245 | 1. A step that fails or is too slow gives an error | `a_step_that_fails_is_an_error_and_not_a_count`, `a_step_that_is_too_slow_is_an_error_and_not_a_count`, `new_files_are_not_counted_after_the_time_limit` | unit (stand-in for `git`) |
+| #245 | 2. A failed count leaves the line as it was; the next good one replaces it | `a_failed_count_keeps_the_last_good_one_until_the_next` | unit (worker, damaged index) |
+| #245 | 3. No repository, no line | `a_folder_that_is_no_repository_any_more_loses_its_count`, `the_changes_line_counts_a_repository_and_is_absent_elsewhere` | unit, integration |
+| #245 | 4. A repository without a commit counts its new files | `a_repository_without_a_commit_counts_its_new_files` | unit |
+| #245 | A kept count does not outlive its folder | `a_failed_count_shows_no_number_of_another_folder`, `a_folder_that_was_made_again_does_not_keep_the_old_count` | unit (worker) |
 
 ## 8. Out of scope
 
