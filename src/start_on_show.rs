@@ -177,7 +177,11 @@ impl Rusterm {
         for place in self.also_holding() {
             let tab = self.tab_mut(place);
             if tab.live.is_none() {
+                // Another one that it waits for is still its own to resume.
+                let own = tab.claude_session_id.clone();
+                let other = tab.waiting_claude_session_id.take();
                 resume_once::leave_the_conversation(tab);
+                tab.waiting_claude_session_id = other.filter(|other| own.as_ref() != Some(other));
             }
         }
         for place in self.waiting_for_another() {

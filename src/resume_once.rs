@@ -404,6 +404,20 @@ pub(crate) fn bring(guard: &mut Guard, places: &Places, binding: &Binding, free:
     }
 }
 
+impl Session {
+    /// Rusterm resumes `end` in the tab, while `other` waits. In a profile that
+    /// was not seen signed in, `end` waits again when its Claude ends at once.
+    pub(crate) fn resumes_one_of_two(
+        &mut self,
+        end: &str,
+        other: Option<&String>,
+        signed_in: bool,
+    ) {
+        let two = other.is_some_and(|other| other != end);
+        self.taken_up_early = (two && !signed_in).then(|| end.to_owned());
+    }
+}
+
 /// A tab: profile, workspace and tab.
 pub(crate) type Place = (usize, usize, usize);
 
@@ -502,6 +516,7 @@ impl Rusterm {
                 })
             };
             let taken = matches!(&found, Found::Free { end, .. } if elsewhere(end));
+            let signed_in = self.is_signed_in(&wait.binding.profile_id);
             let Some(tab) = self
                 .profiles
                 .iter_mut()
@@ -613,8 +628,9 @@ impl Rusterm {
                     let running = live
                         .claude_session()
                         .is_some_and(|info| took_up(&info, &saved, &end));
-                    tab.waiting_claude_session_id = waiting;
                     if typed {
+                        tab.resumes_one_of_two(&end, waiting.as_ref(), signed_in);
+                        tab.waiting_claude_session_id = waiting;
                         tab.claude_session_id = Some(end);
                         tab.program = Program::Claude;
                         tab.resume_pending = !running;

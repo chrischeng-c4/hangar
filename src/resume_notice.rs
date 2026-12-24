@@ -601,6 +601,8 @@ impl Rusterm {
 
     /// The tab resumes the session `end` of the conversation `id`.
     fn resumes(&mut self, tab_id: &str, id: &str, end: String) {
+        let profile = self.tab(tab_id).map(|(desk, _)| desk.profile.id.clone());
+        let signed_in = profile.is_some_and(|profile| self.is_signed_in(&profile));
         let tab = self
             .profiles
             .iter_mut()
@@ -614,6 +616,7 @@ impl Rusterm {
             .flatten()
             .find(|other| *other != id)
             .cloned();
+        tab.resumes_one_of_two(&end, other.as_ref(), signed_in);
         tab.waiting_claude_session_id = Some(other.unwrap_or_else(|| end.clone()));
         tab.claude_session_id = Some(end);
         tab.program = Program::Claude;
