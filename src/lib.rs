@@ -86,6 +86,8 @@ mod process_page;
 #[cfg(test)]
 mod process_page_tests;
 mod processes;
+#[cfg(test)]
+mod profile_keys_tests;
 pub mod pull_line;
 pub mod pull_request;
 #[cfg(test)]
@@ -1380,9 +1382,23 @@ impl Rusterm {
         Some(inspector::next_change(since, (self.clock)()))
     }
 
+    /// Whether a dialog or a menu is open.
     fn has_modal_open(&self) -> bool {
-        self.panel.page != profile_view::Page::Closed
-            || self.panel.login.is_some()
+        self.has_dialog_open()
+            || self.panel.page == profile_view::Page::Menu
+            || self.tab_list
+            || self.tab_menu.is_some()
+            || self.workspace_menu.is_some()
+            || self.workspace_sort_menu
+    }
+
+    /// Whether a dialog is open that a key must not leave behind. A menu is
+    /// not one: it closes when something else is shown.
+    fn has_dialog_open(&self) -> bool {
+        !matches!(
+            self.panel.page,
+            profile_view::Page::Closed | profile_view::Page::Menu
+        ) || self.panel.login.is_some()
             || self.hive.is_some()
             || self.form.is_some()
             || self.quick_tab_picker.is_some()
@@ -1390,10 +1406,7 @@ impl Rusterm {
             || self.app_settings_open
             || self.tab_settings_open
             || self.quit_dialog.is_some()
-            || self.tab_list
-            || self.tab_menu.is_some()
-            || self.workspace_menu.is_some()
-            || self.workspace_sort_menu
+            || self.restart_ask.is_some()
             || self.picker.is_some()
             || self.arrived.is_some()
     }
@@ -3940,6 +3953,46 @@ fn change(state: WriteSignal<Rusterm>, apply: impl Fn(&mut Rusterm) + 'static) -
     action(move || state.update(|rusterm| apply(rusterm)))
 }
 
+/// The search bar and the telemetry panel of the shown tab. Another profile
+/// closes them in the state, and the sessions have to know.
+#[derive(Default)]
+pub(crate) struct Panels {
+    tab: Option<SessionId>,
+    search: bool,
+    telemetry: bool,
+}
+
+impl Panels {
+    pub(crate) fn open_in(rusterm: &Rusterm) -> Self {
+        Self {
+            tab: rusterm.shown_live(),
+            search: rusterm.search_open,
+            telemetry: rusterm.telemetry_open,
+        }
+    }
+
+    /// Those that are not open in `rusterm` any more.
+    pub(crate) fn closed_in(self, rusterm: &Rusterm) -> Self {
+        Self {
+            search: self.search && !rusterm.search_open,
+            telemetry: self.telemetry && !rusterm.telemetry_open,
+            ..self
+        }
+    }
+
+    /// Clears the search marks and ends the sampling for the panel.
+    pub(crate) fn end(&self, sessions: &Sessions) {
+        if self.telemetry {
+            sessions.set_telemetry_open(false);
+        }
+        if self.search {
+            if let Some(live) = self.tab.and_then(|id| sessions.live(id)) {
+                live.clear_search();
+            }
+        }
+    }
+}
+
 /// Applies `apply`. When the terminal of the shown tab comes in place of
 /// "Starting this tab…", it gets the keyboard, unless something else has it.
 fn while_starting(
@@ -3965,8 +4018,10 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
     let mut previous = None;
     let mut shown = None;
     let mut search_query = None;
+    let mut closed = Panels::default();
     state.update(|rusterm| {
         previous = rusterm.shown_live();
+        let panels = Panels::open_in(rusterm);
         let before = (
             rusterm.selected,
             rusterm.current().map(|w| (w.selected, w.sessions.len())),
@@ -3988,12 +4043,14 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
                 .reveal_now(rusterm.selected, rusterm.moves);
         }
         shown = rusterm.shown_live();
+        closed = panels.closed_in(rusterm);
         if rusterm.search_open && shown != previous {
             search_query = Some(rusterm.search_query.clone());
             rusterm.search_match = (0, 0);
         }
     });
     if let Some(sessions) = ui {
+        closed.end(sessions);
         if let Some(query) = search_query {
             if let Some(prev_live) = previous.and_then(|id| sessions.live(id)) {
                 prev_live.clear_search();
@@ -5797,6 +5854,27 @@ fn shortcuts(
             key(&digit.to_string()),
             command,
             select_workspace_at(state, set_state, ui, digit - 1),
+        ));
+    }
+    // Control added to the keys of the workspaces: the same for profiles.
+    let command_control = Modifiers {
+        control: true,
+        ..command
+    };
+    for digit in 1..=9 {
+        shortcuts.push(Shortcut::new(
+            key(&digit.to_string()),
+            command_control,
+            profile_view::switch_by_key(shared, ui, move |_| digit - 1),
+        ));
+    }
+    for (arrow, forward) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
+        shortcuts.push(Shortcut::new(
+            arrow,
+            command_control,
+            profile_view::switch_by_key(shared, ui, move |h| {
+                step(h.profile_index, h.profiles.len(), forward)
+            }),
         ));
     }
     // Shift changes the character the layout reports, so both forms are listed.
