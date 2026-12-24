@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::control::Call;
 use crate::input;
 use crate::input_box::{self, Content, InputBox};
+use crate::last_keys::{Drawn, LastKeys};
 use crate::terminal::{Prompt, State};
 use crate::transport::{Now, SessionTransport, Steps};
 
@@ -39,6 +40,12 @@ pub(crate) trait Tab {
     fn now(&self) -> Instant;
     /// The keys that went through this window did not end with Enter.
     fn half_written(&self) -> bool;
+    /// What was typed last, as far as it is known here.
+    fn last_keys(&self) -> LastKeys {
+        LastKeys::default()
+    }
+    /// All of it is in the box, or it is done with.
+    fn keys_are_drawn(&mut self) {}
     /// The shell shows an empty prompt, so the reported program has ended.
     fn at_prompt(&mut self) -> bool;
     fn to_bottom(&mut self);
@@ -51,6 +58,8 @@ pub struct Message {
     pub paste: bool,
     /// It has begun with the first key that is typed for it.
     pub(crate) call: Call,
+    /// When it came. Letters of the user before that can still be on their way.
+    pub(crate) came: Instant,
     pub(crate) whom: For,
 }
 
@@ -88,6 +97,8 @@ pub enum Why {
     Menu,
     /// The box was not the same for a short time.
     Typing,
+    /// The user typed a text that the box does not show.
+    NotDrawn,
     Full,
     NoText,
     NoStash,
@@ -113,6 +124,7 @@ impl Why {
                 | Self::NoBox
                 | Self::Menu
                 | Self::Typing
+                | Self::NotDrawn
                 | Self::HalfWritten
                 | Self::Full
         )
@@ -129,6 +141,7 @@ impl Why {
             }
             Self::Menu => "a menu is open at the input box, so a stashed draft would not be seen",
             Self::Typing => "the input box changes all the time",
+            Self::NotDrawn => "what the user typed last is not to be seen in the input box yet",
             Self::Full => "too much input waits for this tab",
             Self::NoText => "the message has no text that can be pasted; send keys with --no-enter",
             Self::QuestionCame => {
@@ -365,6 +378,7 @@ fn attempt(
         return keys(tab, message, enter, course);
     }
     let mut now = tab.look()?;
+    let mut missing = false;
     let text = message.text.replace(['\x1b', '\x03'], "");
     if now.exit.is_none() && now.is_claude_code() {
         if text.trim().is_empty() {
@@ -374,9 +388,9 @@ fn attempt(
             if now.screen.scroll_offset > 0 {
                 tab.to_bottom();
             }
-            match settled(tab)? {
-                Some(quiet) => now = quiet,
-                None => return Ok(Err(Why::Typing)),
+            match settled(tab, message.came)? {
+                Ok(quiet) => (now, missing) = quiet,
+                Err(why) => return Ok(Err(why)),
             }
         }
     }
@@ -453,7 +467,9 @@ fn attempt(
     if now.typed != writes {
         return Ok(Err(Why::OtherInput));
     }
-    let Some(there) = there.filter(|b| holds(b, &text)) else {
+    // Letters that never came can stand in front of what is in view.
+    let whole = |b: &InputBox| holds(b, &text) && !(missing && b.cut);
+    let Some(there) = there.filter(whole) else {
         return Ok(Err(Why::NotShown));
     };
     course.entered = true;
@@ -473,10 +489,12 @@ fn attempt(
         return Ok(Err(Why::StillThere));
     }
     // It is sent. What goes wrong from here on is about the draft only.
-    Ok(Ok(match course.stashed {
+    let draft = match course.stashed {
         true => give_back(tab, &found.content).unwrap_or(Draft::Unknown),
         false => Draft::None,
-    }))
+    };
+    tab.keys_are_drawn();
+    Ok(Ok(draft))
 }
 
 fn asks(now: &Now) -> bool {
@@ -485,19 +503,30 @@ fn asks(now: &Now) -> bool {
 }
 
 /// Looks until the last key is on the screen: a while without a key and
-/// without another box. `None` when that does not come.
-fn settled(tab: &mut dyn Tab) -> io::Result<Option<Now>> {
+/// without another box, and the box shows what the user typed last. Also says
+/// whether a text is missing there that is too old to wait for.
+fn settled(tab: &mut dyn Tab, came: Instant) -> io::Result<Result<(Now, bool), Why>> {
     let end = tab.now() + SHOWS;
+    // Later keys of this window stay behind the message.
+    let keys = tab.last_keys();
     let mut before = tab.look()?;
     loop {
         tab.pause(QUIET)?;
         let now = tab.look()?;
         let same = input_box::read(&now.screen) == input_box::read(&before.screen);
-        if same && now.typed == before.typed {
-            return Ok(Some(now));
+        // Without a box there is nothing to compare.
+        let text = input_box::before_cursor(&now.screen).filter(|_| !asks(&now));
+        let drawn = text.map(|text| keys.drawn(&text));
+        let done = drawn.is_none_or(|drawn| keys.are_old(drawn, came, tab.now()));
+        let missing = drawn == Some(Drawn::Missing);
+        if same && done && now.typed == before.typed {
+            if drawn.is_some() && !missing {
+                tab.keys_are_drawn();
+            }
+            return Ok(Ok((now, missing)));
         }
         if tab.now() >= end {
-            return Ok(None);
+            return Ok(Err(if missing { Why::NotDrawn } else { Why::Typing }));
         }
         before = now;
     }
@@ -600,7 +629,7 @@ fn is_mark_of(seen: &str, new_lines: usize, text: &str) -> bool {
 /// `text` without blanks and without what has no width. Symbols such as emoji
 /// come apart from the letters: the screen does not keep all parts of a joined
 /// one. Letters are composed, as Claude Code does it.
-fn letters(text: &str) -> (String, Vec<char>) {
+pub(crate) fn letters(text: &str) -> (String, Vec<char>) {
     let no_width = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}');
     let symbol = |c: &char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}');
     let text = objc2_foundation::NSString::from_str(text).precomposedStringWithCanonicalMapping();
@@ -801,6 +830,7 @@ mod tests {
         claude: FakeClaude,
         typed: u64,
         half: bool,
+        last_keys: LastKeys,
         time: Instant,
         writes: Vec<Vec<u8>>,
         /// Somebody else types after this many writes.
@@ -831,6 +861,7 @@ mod tests {
                 claude,
                 typed: 7,
                 half: false,
+                last_keys: LastKeys::default(),
                 time,
                 writes: Vec::new(),
                 other_after: None,
@@ -844,13 +875,24 @@ mod tests {
 
         /// The user types this right now.
         fn user(&mut self, keys: &str) {
+            self.last_keys.note(keys.as_bytes(), self.time);
+            self.other(keys);
+        }
+
+        /// The same through another client, so nobody here knows the keys.
+        fn other(&mut self, keys: &str) {
             self.typed += 1;
             self.claude.key(keys.as_bytes());
             self.drawn.push((self.time, self.claude.clone()));
         }
 
         fn send(&mut self, text: &str) -> Answer {
-            try_now(self, &message(text))
+            let came = self.time;
+            let message = Message {
+                came,
+                ..message(text)
+            };
+            try_now(self, &message)
         }
     }
 
@@ -859,6 +901,7 @@ mod tests {
             text: text.into(),
             paste: false,
             call: Call::default(),
+            came: Instant::now(),
             whom: For::Anyone,
         }
     }
@@ -911,6 +954,7 @@ mod tests {
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.writes.push(bytes.to_vec());
+            self.last_keys.note(bytes, self.time);
             self.typed += 1;
             self.claude.key(bytes);
             self.drawn.push((self.time, self.claude.clone()));
@@ -934,6 +978,14 @@ mod tests {
 
         fn half_written(&self) -> bool {
             self.half
+        }
+
+        fn last_keys(&self) -> LastKeys {
+            self.last_keys.clone()
+        }
+
+        fn keys_are_drawn(&mut self) {
+            self.last_keys.are_drawn();
         }
 
         fn at_prompt(&mut self) -> bool {
@@ -1277,7 +1329,7 @@ mod tests {
         ] {
             let mut tab = Model::new(FakeClaude::default());
             tab.lag = Duration::from_millis(400);
-            tab.user(typed);
+            tab.other(typed);
             let answer = tab.send(text);
             assert_eq!(answer, not(Why::NotShown), "{typed:?} {text:?}");
             assert!(tab.claude.sent.is_empty());

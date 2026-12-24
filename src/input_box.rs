@@ -30,10 +30,11 @@ pub(crate) struct InputBox {
     pub(crate) menu: bool,
 }
 
-/// `None` when there is no box that can be read with certainty.
-pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
+/// The rows of the upper and the lower edge of the box, with the cursor
+/// between them.
+fn edges(screen: &Snapshot) -> Option<(u16, u16)> {
     // The default mode of the program hides it, but puts it there too.
-    let (column, line) = screen.cursor_cell?;
+    let (_, line) = screen.cursor_cell?;
     let low = (0..screen.size.rows)
         .rev()
         .find(|row| screen.row(*row).iter().all(|cell| cell.character == EDGE))?;
@@ -43,9 +44,34 @@ pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
         let last = screen.row(*row).last();
         last.is_some_and(|cell| cell.character == EDGE && cell.foreground == color)
     })?;
-    if top + 1 == low || !(top + 1..low).contains(&line) {
-        return None;
-    }
+    (top + 1..low).contains(&line).then_some((top, low))
+}
+
+/// The text in front of the cursor, with the sign of the shell mode.
+pub(crate) fn before_cursor(screen: &Snapshot) -> Option<String> {
+    let (column, line) = screen.cursor_cell?;
+    let (top, _) = edges(screen)?;
+    let shell = screen.row(top + 1).first()?.character == '!';
+    let rows = (top + 1..=line).map(|row| {
+        let cells = screen.row(row);
+        let end = match row == line {
+            true => cells.len().min(column.into()),
+            false => cells.len(),
+        };
+        typed(&cells[..end], None)
+    });
+    let rows: Vec<String> = rows.collect();
+    Some(format!(
+        "{}{}",
+        if shell { "!" } else { "" },
+        rows.join("\n")
+    ))
+}
+
+/// `None` when there is no box that can be read with certainty.
+pub(crate) fn read(screen: &Snapshot) -> Option<InputBox> {
+    let (column, line) = screen.cursor_cell?;
+    let (top, low) = edges(screen)?;
     let says_stashed = |row| screen.row_text(row).trim_end().ends_with("draft stashed");
     // Above the box in full screen mode, below it in the default mode.
     let below = low + 1..screen.size.rows;
@@ -225,6 +251,23 @@ mod tests {
                 assert_eq!(seen(&claude), Some(want), "{text:?} {inline}");
             }
         }
+    }
+
+    #[test]
+    fn the_text_in_front_of_the_cursor_is_read() {
+        let edge = "─".repeat(24);
+        let screen = |rows: &str, cursor: &str| {
+            let screen = format!("hint\r\n{edge}\r\n{rows}\r\n{edge}\r\n on{cursor}");
+            before_cursor(&snapshot_from_vt(24, 8, screen.as_bytes()))
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(screen("❯ hello", "\x1b[3;6H"), some("hel"));
+        assert_eq!(screen("❯ 標題", "\x1b[3;7H"), some("標題"));
+        assert_eq!(screen("❯ one\r\n  two", "\x1b[4;5H"), some("one\ntw"));
+        assert_eq!(screen("❯ one\r\n  two", "\x1b[3;6H"), some("one"));
+        assert_eq!(screen("! ls", "\x1b[3;5H"), some("!ls"));
+        assert_eq!(screen("❯ \x1b[2mTry it\x1b[m", "\x1b[3;3H"), some(""));
+        assert_eq!(screen("❯ hello", "\x1b[1;1H"), None);
     }
 
     #[test]

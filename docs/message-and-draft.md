@@ -65,7 +65,7 @@ The queue of the tab writes all keys of this window, in their order. It remember
 - **The end of this rule**: text that was written more than 10 s before the message came does not stop it. Not all letters are drawn: in the normal mode of vim they are commands, and `?` in an empty box opens a help. Nothing on the screen tells such a letter from a Claude Code that hangs: an idle one draws nothing for it, and the normal mode of vim has no sign of its own. So the time decides. When the letters are still not there and the message is taller than the box, Enter is not pressed: nobody can see then what stands in front of it. The time counts from when the message came, so one message never outlasts the wait by its own tries.
 - What was seen is not looked for again. So the next message waits only for keys that came after that.
 - Text that an input method still composes, such as Zhuyin before it is committed, is not written to the tab yet, and Rusterm does not look for it. What was committed before is the draft. When the user commits the rest, it waits in the queue like every key and goes behind the draft that is back.
-- `!` in an empty box switches to the shell mode. As long as it is not drawn, it stops the message as every letter does, and then the shell mode does. A message is never typed there. The mode is compared once more before the Enter.
+- `!` in an empty box switches to the shell mode. As long as it is not drawn, it stops the message as every letter does, and then the shell mode does. The mode is compared once more before the Enter, so a message is never run as a command, also after the 10 s.
 - `/` and `@` stand in the box and open a menu. When they are drawn, the rule for the menu holds. After a Tab that completes a word the box has to wait for 1 s, as after every key that is not text.
 - Without a box there is nothing to compare, and the rules above say what happens.
 
@@ -123,7 +123,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 
 ## Tests
 
-`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code.
+`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code. `src/last_keys.rs` tests what counts as drawn. In the tests for late letters the stand-in takes the keys only when the test opens a gate, so they do not depend on the speed of the machine. The rule for late keys was not tried on the real Claude Code.
 
 The same code was tried by hand on the real Claude Code 2.1.357 on 2026-12-23, in a test process with its own settings folder and without the API, in both modes of `tui`:
 

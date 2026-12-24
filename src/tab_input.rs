@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::deliver::{half_written_after, try_now, Answer, Message, Tab};
+use crate::last_keys::LastKeys;
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::terminal::{Prompt, SearchMatch, INPUT_LIMIT};
@@ -174,6 +175,8 @@ struct Shared {
     stop: AtomicBool,
     /// The user's last key was not an Enter.
     half_written: AtomicBool,
+    /// Only the worker writes it.
+    last_keys: Mutex<LastKeys>,
     /// How often [`Queue::drop_input`] was called.
     drops: AtomicU64,
     heard: Arc<dyn Heard>,
@@ -190,6 +193,7 @@ impl Queue {
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
             half_written: AtomicBool::new(false),
+            last_keys: Mutex::default(),
             drops: AtomicU64::new(0),
             heard,
         }))
@@ -427,6 +431,7 @@ impl Shared {
                 let half = self.half_written.load(Ordering::Acquire);
                 let sent = self.write(&bytes, course);
                 self.half_written.store(half, Ordering::Release);
+                lock(&self.last_keys).no_text(&bytes);
                 sent
             }
             Change::Checked { make, done, .. } => {
@@ -656,6 +661,7 @@ impl Shared {
         if sent.is_ok() {
             let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
             self.half_written.store(half, Ordering::Release);
+            lock(&self.last_keys).note(bytes, Instant::now());
         }
         course.counted = match (&sent, course.counted) {
             (Ok(()), Some(before)) => Some(before + u64::from(!bytes.is_empty())),
@@ -696,6 +702,14 @@ impl Tab for InTurn<'_> {
 
     fn half_written(&self) -> bool {
         self.shared.half_written.load(Ordering::Acquire)
+    }
+
+    fn last_keys(&self) -> LastKeys {
+        lock(&self.shared.last_keys).clone()
+    }
+
+    fn keys_are_drawn(&mut self) {
+        lock(&self.shared.last_keys).are_drawn();
     }
 
     fn at_prompt(&mut self) -> bool {
