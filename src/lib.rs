@@ -2819,7 +2819,7 @@ pub enum Reading {
 /// for each new tab; its error is shown in that tab.
 pub fn live_app(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
 ) -> WeaveApp {
     window(
@@ -2841,7 +2841,7 @@ pub fn live_app(
 /// never takes the installed Rusterm's address.
 pub fn live_app_at(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: PathBuf,
 ) -> WeaveApp {
@@ -2863,7 +2863,7 @@ pub fn live_app_at(
 /// persistence file), for integration tests and isolated instances.
 pub fn live_app_with_control(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     socket: PathBuf,
@@ -2887,7 +2887,7 @@ pub fn live_app_with_control(
 /// live revival and Tier 2 cold-reopen verification).
 pub fn live_app_with_undo_grace(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     control_socket: Option<PathBuf>,
@@ -2911,7 +2911,7 @@ pub fn live_app_with_undo_grace(
 /// workspace persistence file.
 pub fn live_app_with_notifier(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2935,7 +2935,7 @@ pub fn live_app_with_notifier(
 /// (re-attaching live sessions on startup and detaching cleanly on exit).
 pub fn live_app_with_daemon(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2957,7 +2957,7 @@ pub fn live_app_with_daemon(
 /// that a test can use its own socket and not the one of the user's Rusterm.
 pub fn live_app_with_daemon_and_control(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2983,7 +2983,7 @@ pub fn live_app_with_daemon_and_control(
 /// falling back to in-process sessions if the daemon cannot be started.
 pub fn live_app_auto_daemon(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2996,7 +2996,7 @@ pub fn live_app_auto_daemon(
 /// `arrival` the window shows the report of the move first.
 pub fn live_app_after_move(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -3132,7 +3132,7 @@ pub fn still_stopping_app(
 /// there, as a disk that does not answer would.
 pub fn live_app_reading(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
 ) -> WeaveApp {
@@ -3154,7 +3154,7 @@ pub fn live_app_reading(
 /// `#browse-workspace-folder` without opening a native Finder dialog.
 pub fn live_app_picking(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     pick_folder: impl Fn(Option<PathBuf>) -> Option<PathBuf> + Send + Sync + 'static,
 ) -> WeaveApp {
@@ -3175,7 +3175,7 @@ pub fn live_app_picking(
 /// [`live_app_picking`] that also keeps its workspaces and tabs in `file`.
 pub fn live_app_picking_at(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: PathBuf,
     pick_folder: impl Fn(Option<PathBuf>) -> Option<PathBuf> + Send + Sync + 'static,
@@ -3199,7 +3199,7 @@ pub fn live_app_picking_at(
 #[allow(clippy::too_many_arguments)]
 fn window(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
     pick_folder: sessions::FolderPicker,
@@ -3426,36 +3426,34 @@ fn window(
         let counter = inspector::ChangesWorker::start(move |folder, changes| {
             counted.send((folder, changes));
         });
-        // The lookup wakes the window when an answer is in or has expired.
+        // The lookup reads the disk on a thread of its own, and wakes the window
+        // when there is another line.
         let (woke, wakes) = cx.channel::<()>();
-        let pulls = Rc::new(RefCell::new(pull_line::PullLines::start(
+        let pulls = Rc::new(pull_line::PullWorker::start(
             pull_line::settings(),
-            Arc::new(move || {
+            move || {
                 let _ = woke.send(());
-            }),
-        )));
-        let asked_key = RefCell::new(None::<(PathBuf, Option<String>)>);
+            },
+        ));
+        let asked_key = RefCell::new(None::<pull_line::Key>);
         let asking = Rc::clone(&pulls);
         effect(move || {
             let _part = part("pull request");
             let key = state.with(Rusterm::pull_key);
             if *asked_key.borrow() != key {
-                let line = key.as_ref().and_then(|(folder, branch)| {
-                    asking.borrow_mut().ask(folder, branch.as_deref())
-                });
                 asked_key.replace(key.clone());
+                let line = asking.want(key.clone());
                 set_state.update(move |h| pull_line::show_answer(h, key, line));
             }
         });
-        let answering = Rc::clone(&pulls);
         cx.receive(wakes, move |()| {
             let _part = part("pull request");
             redraws::arrived("pull request");
             let key = state.with(Rusterm::pull_key);
-            let line = key
-                .as_ref()
-                .and_then(|(folder, branch)| answering.borrow_mut().ask(folder, branch.as_deref()));
-            set_state.update(move |h| pull_line::show_answer(h, key, line));
+            let line = key.as_ref().and_then(|key| pulls.known(key));
+            if line.is_some() && state.with(|h| h.pull_line != line) {
+                set_state.update(move |h| pull_line::show_answer(h, key, line));
+            }
         });
         let asked_tick = std::cell::Cell::new(None);
         let asked_folder = RefCell::new(None::<PathBuf>);

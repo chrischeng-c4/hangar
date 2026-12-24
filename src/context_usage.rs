@@ -232,6 +232,16 @@ pub(crate) fn remove_record(data_dir: &Path, tab_id: &str) {
     }
 }
 
+/// [`remove_record`], for a record that was written before `at`.
+pub(crate) fn remove_record_before(data_dir: &Path, tab_id: &str, at: SystemTime) {
+    let newer = record_file(data_dir, tab_id)
+        .and_then(|path| fs::symlink_metadata(path).ok()?.modified().ok())
+        .is_some_and(|written| written >= at);
+    if !newer {
+        remove_record(data_dir, tab_id);
+    }
+}
+
 /// Removes the records that are older than `age` and not of a tab in `keep`.
 /// Another window with its own tabs can use the same folder.
 pub(crate) fn prune_records(data_dir: &Path, keep: &HashSet<String>, age: Duration) {

@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rusterm::terminal::SpawnOptions;
@@ -238,12 +238,12 @@ fn closing_the_last_tab_opens_a_new_shell_and_does_not_wait() {
     let mut first = sh("trap '' HUP; echo \"pid:$$.\"; exec sleep 100");
     first.hangup_grace = PATIENCE;
     let second = sh("read line; echo \"got:$line\"; read x");
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let mut window = Window::launching_with_undo_grace(
         move || {
-            next.set(next.get() + 1);
+            let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(Launch {
-                options: if next.get() == 1 { &first } else { &second }.clone(),
+                options: if nth == 1 { &first } else { &second }.clone(),
                 fallback: false,
             })
         },
@@ -366,11 +366,11 @@ fn a_tab_in_the_background_takes_its_new_name_once() {
     first.env.push(("GATE".into(), gate.clone().into()));
     first.env.push(("TO".into(), folder.into()));
     let second = sh("read line");
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
+        let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Launch {
-            options: if next.get() == 1 { &first } else { &second }.clone(),
+            options: if nth == 1 { &first } else { &second }.clone(),
             fallback: false,
         })
     });
@@ -505,16 +505,13 @@ fn closing_the_window_ends_stubborn_shells_together() {
 
 #[test]
 fn the_failed_screen_can_try_again_and_close_the_tab() {
-    let tries = Cell::new(0);
-    let mut window = Window::launching(move || {
-        tries.set(tries.get() + 1);
-        match tries.get() {
-            1 => Err("not yet".to_owned()),
-            _ => Ok(Launch {
-                options: sh("echo up; read line"),
-                fallback: false,
-            }),
-        }
+    let tries = AtomicUsize::new(0);
+    let mut window = Window::launching(move || match tries.fetch_add(1, Ordering::Relaxed) + 1 {
+        1 => Err("not yet".to_owned()),
+        _ => Ok(Launch {
+            options: sh("echo up; read line"),
+            fallback: false,
+        }),
     });
     window.press("try-again");
     assert!(!window.has("try-again"));
@@ -537,11 +534,11 @@ fn start_again_names_the_tab_after_the_folder_the_new_shell_starts_in() {
     first.cwd.clone_from(&start);
     let mut second = sh("read line");
     second.cwd.clone_from(&start);
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
+        let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Launch {
-            options: if next.get() == 1 { &first } else { &second }.clone(),
+            options: if nth == 1 { &first } else { &second }.clone(),
             fallback: false,
         })
     });
@@ -857,11 +854,11 @@ fn command_j_finds_a_tab_that_reported_while_it_was_hidden() {
     ));
     first.env.push(("GATE".into(), gate.clone().into()));
     let second = sh("read line");
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
+        let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Launch {
-            options: if next.get() == 1 { &first } else { &second }.clone(),
+            options: if nth == 1 { &first } else { &second }.clone(),
             fallback: false,
         })
     });
@@ -882,11 +879,11 @@ fn a_report_that_is_repeated_in_a_hidden_tab_wakes_once() {
     ));
     first.env.push(("GATE".into(), gate.clone().into()));
     let second = sh("read line");
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
+        let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Launch {
-            options: if next.get() == 1 { &first } else { &second }.clone(),
+            options: if nth == 1 { &first } else { &second }.clone(),
             fallback: false,
         })
     });
@@ -968,11 +965,11 @@ fn a_hidden_tab_that_changes_all_the_time_wakes_at_a_limited_rate() {
     ));
     first.env.push(("GATE".into(), gate.clone().into()));
     let second = sh("read line");
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let mut window = Window::launching(move || {
-        next.set(next.get() + 1);
+        let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Launch {
-            options: if next.get() == 1 { &first } else { &second }.clone(),
+            options: if nth == 1 { &first } else { &second }.clone(),
             fallback: false,
         })
     });
@@ -1748,7 +1745,7 @@ fn background_notification(other_profile: bool) {
     ));
     first.env.push(("GATE".into(), gate.clone().into()));
     let second = sh("read line");
-    let next = Cell::new(0);
+    let next = AtomicUsize::new(0);
     let clipboard = surface_platform::Clipboard::memory();
     let held = clipboard.clone();
     let mut harness = weave_desktop::testing::Harness::open(1000., 600., move |wake| {
@@ -1756,9 +1753,9 @@ fn background_notification(other_profile: bool) {
         rusterm::live_app_with_notifier(
             move || wake.wake(),
             move || {
-                next.set(next.get() + 1);
+                let nth = next.fetch_add(1, Ordering::Relaxed) + 1;
                 Ok(Launch {
-                    options: if next.get() == 1 { &first } else { &second }.clone(),
+                    options: if nth == 1 { &first } else { &second }.clone(),
                     fallback: false,
                 })
             },
