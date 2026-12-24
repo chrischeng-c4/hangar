@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use support::slow_app::{empty_home, wait, App};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
+use surface_app::{Key, KeyOutcome, KeyStroke, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -71,7 +72,10 @@ fn limit(app: &App) -> Value {
 /// The window with the button of the telemetry panel.
 fn telemetry(tag: &str) -> App {
     empty_home();
-    let mut app = App::open(tag);
+    with_telemetry(App::open(tag))
+}
+
+fn with_telemetry(mut app: App) -> App {
     // The Inspector needs room.
     app.harness.resize(1500., 900.);
     app.harness.draw();
@@ -110,6 +114,30 @@ fn the_telemetry_switches_do_not_wait_and_stay_in_order() {
     let mine = requests_of_this_thread();
     let waited = mine.iter().find(|op| SWITCHES.contains(&&***op));
     assert_eq!(waited, None);
+}
+
+#[test]
+fn a_key_to_another_profile_ends_the_sampling_after_the_switches_before_it() {
+    let folder = Folder::new("sampling");
+    let mut app = with_telemetry(two_profiles("sampling", &folder));
+    app.daemon.hold(&SWITCHES, HELD);
+    press(&mut app, "sys-capsule");
+    wait_for_switches(&mut app, 1);
+    press(&mut app, "gate-inc");
+    assert!(matches!(profile_key(&mut app, 2), KeyOutcome::Consumed));
+    assert!(!has(&app.harness, "telemetry-panel"));
+    app.daemon.release();
+    wait_for_switches(&mut app, 3);
+    app.serve(Duration::from_millis(300));
+    let all = [
+        "telemetry_set_open",
+        "telemetry_set_gate",
+        "telemetry_set_open",
+    ];
+    assert_eq!(switches(&app), all);
+    let last = app.daemon.last("telemetry_set_open").unwrap();
+    assert_eq!(last["open"], false);
+    assert_eq!(app.ask("profile.current")["name"], "Work");
 }
 
 /// What `rustermd` says of the gate and of the trace of the first tab. `calls`
@@ -207,8 +235,8 @@ impl Drop for Folder {
     }
 }
 
-/// The window asks whether the profile "Work" shall be removed.
-fn removing(tag: &str, folder: &Folder) -> App {
+/// A window with the profiles Default, in view, and "Work", without a tab.
+fn two_profiles(tag: &str, folder: &Folder) -> App {
     empty_home();
     let file = folder.0.join("workspaces.json");
     let tab = json!({"folder": folder.0});
@@ -221,7 +249,30 @@ fn removing(tag: &str, folder: &Folder) -> App {
         }],
     });
     fs::write(&file, saved.to_string()).unwrap();
-    let mut app = App::keeping(tag, Clipboard::memory(), Some(file), |_| {});
+    App::keeping(tag, Clipboard::memory(), Some(file), |_| {})
+}
+
+/// ⌃⌘ with the number of a profile (#218).
+fn profile_key(app: &mut App, number: usize) -> KeyOutcome {
+    let chord = Modifiers {
+        control: true,
+        meta: true,
+        ..Modifiers::default()
+    };
+    let key = Key::Character(number.to_string());
+    let start = Instant::now();
+    let outcome = app
+        .harness
+        .key_stroke(&KeyStroke::new(Some(key), chord), None);
+    app.harness.draw();
+    let took = start.elapsed();
+    assert!(took < AT_ONCE, "the key waited: {took:?}");
+    outcome
+}
+
+/// The window asks whether the profile "Work" shall be removed.
+fn removing(tag: &str, folder: &Folder) -> App {
+    let mut app = two_profiles(tag, folder);
     app.call("profile.select", json!({"profile": "Work"}));
     app.settle();
     for id in ["profile-menu-button", "profile-manage", "profile-remove"] {
@@ -270,6 +321,20 @@ fn a_profile_is_removed_when_the_answer_is_there_and_not_before() {
     assert_eq!(app.daemon.asked("pipeline", None), 1);
     let mine = requests_of_this_thread();
     assert!(!mine.contains(&"pipeline".to_owned()));
+}
+
+#[test]
+fn a_key_to_another_profile_does_not_disturb_a_removal() {
+    let folder = Folder::new("key");
+    let mut app = removing("key", &folder);
+    app.daemon.hold(&["pipeline"], HELD);
+    press(&mut app, "profile-confirm");
+    asked(&mut app);
+    profile_key(&mut app, 1);
+    assert_eq!(app.ask("profile.current")["name"], "Work");
+    assert!(has(&app.harness, "profile-confirm"));
+    app.daemon.release();
+    removed(&mut app);
 }
 
 #[test]
