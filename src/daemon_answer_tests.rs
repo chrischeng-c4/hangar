@@ -176,9 +176,10 @@ fn told(answer: io::Result<DaemonResponse>) -> Result<String, String> {
     }
 }
 
-/// The line read as [`DaemonResponse`] and nothing else.
+/// The line read as [`DaemonResponse`] and nothing else, with the check of the
+/// size that every answer gets.
 fn as_the_enum(line: &str) -> Result<String, String> {
-    let read = serde_json::from_str(line);
+    let read = serde_json::from_str::<DaemonResponse>(line).and_then(DaemonResponse::checked);
     told(read.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
@@ -397,6 +398,11 @@ fn a_broken_answer_is_understood_as_before() {
         rows: 1,
     };
     small.cells = small.cells[..2].into();
+    // They stay inside, so that they are compared too.
+    let cursor = small.cursor.as_mut().unwrap();
+    (cursor.column, cursor.row) = (1, 0);
+    small.cursor_cell = Some((1, 0));
+    small.links[0].end = 1;
     small.above = small.above[..1].into();
     small.below = Arc::new([]);
     let line = screen_line(small);

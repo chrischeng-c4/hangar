@@ -979,17 +979,24 @@ mod tests {
     }
 
     /// A tab whose screen does not say where the cursor is after `writes`
-    /// writes.
+    /// writes and `looks` more looks.
     struct NoCursor {
         tab: Model,
         writes: usize,
+        looks: usize,
     }
 
     impl Tab for NoCursor {
         fn look(&mut self) -> io::Result<Now> {
             let mut now = self.tab.look()?;
-            if self.tab.writes.len() >= self.writes {
+            if self.tab.writes.len() < self.writes {
+                return Ok(now);
+            }
+            if self.looks == 0 {
                 Arc::make_mut(&mut now.screen).cursor_cell = None;
+            } else if input_box::read(&now.screen).is_some_and(|b| holds(&b, "hi")) {
+                // Only the looks that show the message count.
+                self.looks -= 1;
             }
             Ok(now)
         }
@@ -1015,25 +1022,32 @@ mod tests {
 
     #[test]
     fn enter_is_not_pressed_when_the_screen_does_not_say_where_the_cursor_is() {
-        for draft in ["", "my draft"] {
-            for writes in 0..3 {
-                let claude = match draft {
-                    "" => FakeClaude::default(),
-                    draft => FakeClaude::with_draft(draft),
-                };
-                // The Enter is the second write, or the third behind a stash.
-                let enter = if draft.is_empty() { 1 } else { 2 };
-                if writes > enter {
-                    continue;
-                }
-                let tab = Model::new(claude);
-                let mut tab = NoCursor { tab, writes };
-                let answer = try_now(&mut tab, &message("hi"));
-                let what = format!("{draft:?}, {writes}: {answer:?}");
-                assert!(matches!(answer, Answer::Not { .. }), "{what}");
-                assert!(tab.tab.claude.sent.is_empty(), "{what}");
-                assert!(!tab.tab.writes.iter().any(|w| w == ENTER), "{what}");
-            }
+        // The paste is the first write, or the second behind a stash. The Enter
+        // comes after two looks that show the message.
+        for (draft, writes, looks, reason) in [
+            ("", 0, 0, Why::NoBox),
+            ("", 1, 0, Why::NotShown),
+            ("", 1, 1, Why::NotShown),
+            ("my draft", 0, 0, Why::NoBox),
+            ("my draft", 1, 0, Why::NoStash),
+            ("my draft", 2, 0, Why::NotShown),
+            ("my draft", 2, 1, Why::NotShown),
+        ] {
+            let claude = match draft {
+                "" => FakeClaude::default(),
+                draft => FakeClaude::with_draft(draft),
+            };
+            let tab = Model::new(claude);
+            let mut tab = NoCursor { tab, writes, looks };
+            let answer = try_now(&mut tab, &message("hi"));
+            let what = format!("{draft:?}, {writes}, {looks}: {answer:?}");
+            assert!(
+                matches!(answer, Answer::Not { why, .. } if why == reason),
+                "{what}"
+            );
+            assert_eq!(tab.looks, 0, "{what}");
+            assert!(tab.tab.claude.sent.is_empty(), "{what}");
+            assert!(!tab.tab.writes.iter().any(|w| w == ENTER), "{what}");
         }
     }
 
