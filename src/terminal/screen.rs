@@ -1151,6 +1151,131 @@ mod tests {
     }
 
     #[test]
+    fn a_view_keeps_its_place_among_lines_that_are_all_the_same() {
+        for line in ["", "GET / 200"] {
+            // The history has room, or it is full.
+            for scrollback in [100, 6] {
+                let size = Size {
+                    columns: 20,
+                    rows: 10,
+                };
+                let mut screen = Screen::new(size, scrollback, None);
+                let mut parser = Parser::default();
+                print(&mut screen, &mut parser, &format!("{line}\r\n").repeat(40));
+                screen.scroll(2);
+                let part = format!("{PART}{}", format!("{line}\r\n").repeat(50));
+                print(&mut screen, &mut parser, &part);
+                let history = scrollback.min(31);
+                let rows = [line.to_owned(), line.to_owned()];
+                assert_eq!(view(&mut screen), (history, 2, rows.clone()), "{line:?}");
+                print(
+                    &mut screen,
+                    &mut parser,
+                    &format!("{part}\x1b[r\x1b[10;1H\n"),
+                );
+                let history = scrollback.min(32);
+                assert_eq!(view(&mut screen), (history, 3, rows), "{line:?}");
+            }
+        }
+    }
+
+    /// The row above a wide character that did not fit at its end carries a sign
+    /// of it, and loses it when the character is overwritten.
+    #[test]
+    fn a_view_keeps_its_lines_when_a_wide_character_below_its_top_is_overwritten() {
+        for scrollback in [100, 6] {
+            for column in [1, 2] {
+                let size = Size {
+                    columns: 21,
+                    rows: 10,
+                };
+                let mut screen = Screen::new(size, scrollback, None);
+                let mut parser = Parser::default();
+                let text = format!(
+                    "{}{}\r\n{}",
+                    "a\r\n".repeat(5),
+                    "終".repeat(11),
+                    "b\r\n".repeat(8)
+                );
+                print(&mut screen, &mut parser, &text);
+                screen.scroll(1);
+                let before = view(&mut screen);
+                let rows = ["終".repeat(10), "終".to_owned()];
+                assert_eq!(before, (6, 1, rows));
+                // The wide character is in the top row of the screen itself.
+                let over = format!("\x1b[1;{column}Hx\x1b[10;1H\n");
+                print(&mut screen, &mut parser, &over);
+                let (history, offset, rows) = view(&mut screen);
+                assert_eq!((history, offset), (scrollback.min(7), 2), "{column}");
+                assert_eq!(rows[0], before.2[0], "{column}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_with_each_way_to_scroll() {
+        let around = format!("{PART}part\n\x1b[6npart\n\x1b[6n\x1b[r\x1b[10;1H\n\x1b[6n\n");
+        // What is printed, and how many lines go into the history.
+        for (text, more) in [
+            // Up by a command: the whole screen, and a part of it.
+            ("\x1b[2S", 2),
+            ("\x1b[3;8r\x1b[2S", 0),
+            // Down: back over the top row, and lines put in.
+            ("\x1b[1;1H\x1bM\x1bM", 0),
+            ("\x1b[3;8r\x1b[3;1H\x1bM", 0),
+            ("\x1b[1;1H\x1b[3L", 0),
+            ("\x1b[4;1H\x1b[3L", 0),
+            ("\x1b[2T", 0),
+            // Questions of the program in the middle cut the output in pieces.
+            (around.as_str(), 2),
+        ] {
+            let (mut screen, mut parser) = printed(15, 100);
+            screen.scroll(2);
+            print(&mut screen, &mut parser, text);
+            assert_eq!(
+                view(&mut screen),
+                (6 + more, 2 + more, lines(5)),
+                "{text:?}"
+            );
+        }
+        // Without a history there is nothing to scroll up to.
+        let (mut screen, mut parser) = printed(15, 0);
+        screen.scroll(2);
+        print(
+            &mut screen,
+            &mut parser,
+            &format!("{PART}{}", "x\n".repeat(50)),
+        );
+        let now = screen.snapshot();
+        assert_eq!((now.history, now.scroll_offset), (0, 0));
+    }
+
+    #[test]
+    fn a_view_keeps_its_lines_when_the_size_changes_on_the_other_screen() {
+        for size in [(20, 6), (30, 6), (30, 10), (20, 12), (30, 12), (12, 8)] {
+            for other in [true, false] {
+                let (columns, rows) = size;
+                let (mut screen, mut parser) = printed(40, 100);
+                screen.scroll(5);
+                let before = view(&mut screen);
+                assert_eq!(before, (31, 5, lines(27)));
+                if other {
+                    print(&mut screen, &mut parser, "\x1b[?1049h");
+                }
+                screen.resize(Size { columns, rows });
+                if other {
+                    print(&mut screen, &mut parser, "\x1b[?1049l");
+                }
+                let after = view(&mut screen);
+                assert_eq!(after.2, before.2, "{size:?}, {other}: {after:?}");
+                // The next output starts from there.
+                print(&mut screen, &mut parser, "\x1b[2;3r\x1b[3;1Hx\nx\n");
+                assert_eq!(view(&mut screen), after, "{size:?}, {other}");
+            }
+        }
+    }
+
+    #[test]
     fn a_view_keeps_its_lines_over_a_synchronized_update_and_the_other_screen() {
         let part = format!("{PART}{}", "part\n".repeat(50));
         let (mut screen, mut parser) = printed(15, 100);
