@@ -377,10 +377,25 @@ fn parse_config(text: &str) -> (Pairs, Pairs) {
     (remotes, branch_remotes)
 }
 
+thread_local! {
+    static CHECKOUTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has read the checkout of a folder, in a build with
+/// debug assertions. The thread that draws the window must not: a disk can be
+/// late.
+#[doc(hidden)]
+pub fn checkouts_read_by_this_thread() -> usize {
+    CHECKOUTS_READ.get()
+}
+
 /// The repository and branch of `folder`, or `None` when the folder is not a
 /// checkout with a recognized remote on a branch (not a detached HEAD). It
 /// reads local files only and starts no program.
 pub fn checkout_for(folder: &Path) -> Option<Checkout> {
+    if cfg!(debug_assertions) {
+        CHECKOUTS_READ.set(CHECKOUTS_READ.get() + 1);
+    }
     let gitdir = find_gitdir(folder)?;
     let head = read_limited(&gitdir.join("HEAD"))?;
     let branch = head

@@ -14,7 +14,8 @@ use rusterm::pull_line::{
     found_words, line_for, quiet_words, replace_line, safe_link, title_line, PullLines, QUIET_WIDTH,
 };
 use rusterm::pull_request::{
-    ChecksState, Clock, Lookup, Provider, PullRequest, Quiet, ReviewState, Settings,
+    checkouts_read_by_this_thread, ChecksState, Clock, Lookup, Provider, PullRequest, Quiet,
+    ReviewState, Settings,
 };
 use surface::TextMeasurer as _;
 use surface_wgpu::TextSystem;
@@ -334,6 +335,29 @@ fn branch_change_asks_for_the_new_branch() {
     assert!(gh.args().contains("--head=feature-b"), "{}", gh.args());
     let line = pulls.ask(&folder, Some("feature-b")).expect("ready");
     assert_eq!(line.branch.as_deref(), Some("feature-b"));
+}
+
+/// Each file of the folder can be late, so an answer does not read them again
+/// for its host and its time.
+#[test]
+fn one_answer_reads_the_folder_once() {
+    let scratch = Scratch::new("once");
+    let gh = Stub::new(&scratch, "gh");
+    let glab = Stub::new(&scratch, "glab");
+    let clock = FakeClock::new();
+    gh.respond(GH_FOUND, "", 0);
+    let folder = repo_folder(&scratch, "repo", "main");
+    let start = clock.now();
+    let mut pulls = PullLines::start(settings(&gh, &glab, &clock), wake());
+    pulls.ask(&folder, Some("main"));
+    pulls.settle();
+
+    let before = checkouts_read_by_this_thread();
+    let line = pulls.ask(&folder, Some("main")).expect("ready");
+    assert_eq!(checkouts_read_by_this_thread() - before, 1);
+    assert_eq!(line.provider, Some(Provider::GitHub));
+    assert_eq!(line.host, "github.com");
+    assert_eq!(pulls.next_expiry(), Some(start + Duration::from_secs(60)));
 }
 
 #[test]
