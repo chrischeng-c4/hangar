@@ -1166,6 +1166,7 @@ pub struct Rusterm {
     /// The tabs that start, and those that wait for it.
     pub(crate) starts: start_on_show::Starts,
     pub(crate) awaited: held_text::Awaited,
+    pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
     /// The conversations that a tab resumes just now.
@@ -1300,6 +1301,7 @@ impl Rusterm {
             pending_resume: Vec::new(),
             starts: Default::default(),
             awaited: Default::default(),
+            refusals: Default::default(),
             notices: Default::default(),
             typed: Default::default(),
             notice_tx: None,

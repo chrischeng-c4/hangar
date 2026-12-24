@@ -26,6 +26,8 @@ const BEFORE_ENTER: Duration = Duration::from_millis(200);
 /// No try starts later. The sender has 15 s in all.
 const WAITS: Duration = Duration::from_secs(5);
 const NEXT_TRY: Duration = Duration::from_millis(250);
+/// A Claude Code whose box is there for so long after a text goes on.
+const STAYS: Duration = Duration::from_secs(2);
 
 /// The tab, for the one who types into it.
 pub(crate) trait Tab {
@@ -263,6 +265,45 @@ pub(crate) fn deliver(to: &dyn SessionTransport, message: &Message) -> Answer {
             Answer::Not { .. } => return answer,
         }
     }
+}
+
+/// Waits until it is clear that Claude Code has outlived the text before: while
+/// it shuts down, its box and its report can stay for a moment. It works since
+/// that text, which `worked` says it did not before; or its box and its report
+/// stay for [`STAYS`]. After `until` it does not wait for a box that is gone.
+pub(crate) fn outlived(tab: &mut dyn Tab, worked: bool, until: Instant) -> Result<(), Why> {
+    let end = until.max(tab.now() + 2 * STAYS);
+    let mut since = None;
+    loop {
+        let now = tab.look().map_err(|error| match error.kind() {
+            io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe => Why::Ended,
+            _ => Why::NoAnswer,
+        })?;
+        if now.exit.is_some() || !now.is_claude_code() || tab.at_prompt() {
+            return Err(Why::Ended);
+        }
+        let there = now.screen.bracketed_paste && input_box::read(&now.screen).is_some();
+        if there && !asks(&now) {
+            let since = *since.get_or_insert(tab.now());
+            if (works(&now) && !worked) || tab.now() - since >= STAYS {
+                return Ok(());
+            }
+        } else if tab.now() >= end {
+            return Err(if asks(&now) {
+                Why::Question
+            } else {
+                Why::NoBox
+            });
+        } else {
+            since = None;
+        }
+        tab.pause(NEXT_TRY).map_err(|_| Why::Ended)?;
+    }
+}
+
+pub(crate) fn works(now: &Now) -> bool {
+    let status = now.status.as_ref();
+    status.is_some_and(|status| status.state == State::Working)
 }
 
 /// How far a message is.
@@ -661,6 +702,61 @@ impl Tab for Direct<'_> {
     fn to_bottom(&mut self) {
         self.to.scroll_to_bottom();
     }
+}
+
+/// A tab that is only looked at, each time in its turn of the queue. The screen
+/// that the window has can be an old one when the tab is not shown.
+pub(crate) struct Watched<'a>(pub(crate) &'a dyn SessionTransport);
+
+impl Watched<'_> {
+    /// `None` when the turn did not come, or without an answer.
+    fn ask(&self) -> io::Result<Option<Now>> {
+        let (tell, seen) = std::sync::mpsc::channel();
+        let make = Box::new(move |now: &Now| {
+            let _ = tell.send(Now {
+                screen: std::sync::Arc::clone(&now.screen),
+                exit: now.exit,
+                status: now.status.clone(),
+                typed: now.typed,
+            });
+            Steps::new()
+        });
+        self.0.write_checked(0, make, Box::new(|_| {}))?;
+        Ok(seen.recv().ok())
+    }
+}
+
+impl Tab for Watched<'_> {
+    fn look(&mut self) -> io::Result<Now> {
+        if let Some(now) = self.ask()? {
+            return Ok(now);
+        }
+        // A tab that was closed meanwhile says so now.
+        self.ask()?.ok_or(io::ErrorKind::TimedOut.into())
+    }
+
+    fn write(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn pause(&mut self, pause: Duration) -> io::Result<()> {
+        std::thread::sleep(pause);
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn half_written(&self) -> bool {
+        false
+    }
+
+    fn at_prompt(&mut self) -> bool {
+        self.0.prompt() == Prompt::Ready
+    }
+
+    fn to_bottom(&mut self) {}
 }
 
 #[cfg(test)]
@@ -1317,6 +1413,63 @@ mod tests {
         assert_eq!(held(&mut tab, "", KEYS), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"ab"[..], b"\r"]);
         assert_eq!(tab.claude.sent, ["ab"]);
+    }
+
+    /// How long it was looked at, and what came of it.
+    fn outlives(tab: &mut Model, worked: bool) -> (Duration, Result<(), Why>) {
+        let start = tab.time;
+        let answer = outlived(tab, worked, start + Duration::from_secs(10));
+        assert!(tab.writes.is_empty());
+        (tab.time - start, answer)
+    }
+
+    #[test]
+    fn a_claude_that_begins_to_work_has_outlived_the_text_before() {
+        let mut claude = FakeClaude::default();
+        claude.working = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(outlives(&mut tab, false), (Duration::ZERO, Ok(())));
+        // It did so before, which says nothing.
+        assert_eq!(outlives(&mut tab, true), (STAYS, Ok(())));
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        assert_eq!(outlives(&mut tab, false), (STAYS, Ok(())));
+    }
+
+    #[test]
+    fn a_box_that_goes_has_to_stay_again() {
+        let mut tab = Model::new(FakeClaude::default());
+        let mut page = FakeClaude::default();
+        page.page = true;
+        let after = |ms| tab.time + Duration::from_millis(ms);
+        let drawn = [(after(1000), page), (after(3000), FakeClaude::default())];
+        tab.drawn.extend(drawn);
+        let (time, answer) = outlives(&mut tab, false);
+        assert_eq!(answer, Ok(()));
+        assert!(time >= Duration::from_secs(5), "{time:?}");
+    }
+
+    #[test]
+    fn a_claude_that_has_ended_or_shows_no_box_gets_no_other_text() {
+        let gone = |screen: &str, prompt| {
+            let mut tab = Model::new(FakeClaude::default());
+            (tab.screen, tab.prompt) = (Some(screen.to_owned()), prompt);
+            outlives(&mut tab, false)
+        };
+        let ended = (Duration::ZERO, Err(Why::Ended));
+        assert_eq!(gone("$ ", false), ended);
+        // The report of its last answer stays.
+        assert_eq!(
+            gone("\x1b]7501;app=claude-code:state=done\x07$ ", true),
+            ended
+        );
+        let mut asks = FakeClaude::default();
+        asks.question = true;
+        let mut page = FakeClaude::default();
+        page.page = true;
+        for (claude, why) in [(asks, Why::Question), (page, Why::NoBox)] {
+            let (time, answer) = outlives(&mut Model::new(claude), false);
+            assert_eq!((time, answer), (Duration::from_secs(10), Err(why)));
+        }
     }
 
     /// A pasted `/help` opens a page in the place of the box.
