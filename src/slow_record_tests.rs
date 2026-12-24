@@ -453,14 +453,15 @@ fn a_disk_that_does_not_answer_holds_nobody_and_the_lost_lines_are_counted() {
         (text.lines().count() >= 60).then_some(())
     });
     record.line_for_test();
-    let lost = until("a line that says what is lost", || {
+    // A writer that starts late takes the first line when some are lost already,
+    // so more than one line can say it. None is lost without a word.
+    let lost = until("each line, or a word of it", || {
         let n = pipe.read(&mut part).unwrap_or(0);
         text.push_str(std::str::from_utf8(&part[..n]).unwrap());
         let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
-        whole.lines().find_map(|line| {
-            let line: Value = serde_json::from_str(line).unwrap();
-            line["lost"].as_u64()
-        })
+        let of = |line| serde_json::from_str::<Value>(line).unwrap()["lost"].as_u64();
+        let lost: u64 = whole.lines().filter_map(of).sum();
+        (whole.lines().count() as u64 + lost == 201).then_some(lost)
     });
     assert!((100..200).contains(&lost), "{lost}");
 }

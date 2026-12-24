@@ -714,14 +714,18 @@ impl Times {
         }
         key.answered = Some(now);
         if now - key.pressed >= LIMIT && key.hides == record.hides() {
-            let mut line = Line::new("key to rustermd", key.pressed, now);
+            let mut line = Line::new(
+                concat!("key to ", crate::names::daemon!()),
+                key.pressed,
+                now,
+            );
             line.tab = Some(self.tab);
             line.times = steps(
                 key.pressed,
                 &[
                     ("before", Some(key.came)),
                     ("queue", key.sent),
-                    ("rustermd", Some(now)),
+                    (crate::names::daemon!(), Some(now)),
                 ],
             );
             record.send(line);
@@ -860,7 +864,7 @@ impl Times {
             &[
                 ("before", Some(key.came)),
                 ("queue", key.sent),
-                ("rustermd", answered),
+                (crate::names::daemon!(), answered),
                 ("program", printed),
                 ("reader", key.screen.map(|(_, read, _)| read)),
                 ("window", Some(at)),

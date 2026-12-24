@@ -3504,7 +3504,7 @@ fn window(
             let layout_sessions = Rc::clone(&sessions);
             let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
             effect(move || {
-                let _part = part("layout for rustermd");
+                let _part = part(concat!("layout for ", crate::names::daemon!()));
                 let next = state.with(Rusterm::daemon_layout);
                 let mut last = last_layout.borrow_mut();
                 if last.as_ref() != Some(&next) {
