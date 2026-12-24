@@ -157,6 +157,8 @@ pub(crate) struct Guard {
     /// After the answer "held": the background job that has it, and its
     /// configuration folder. `None` is another process.
     pub(crate) job: Option<(String, PathBuf)>,
+    /// After the answer "unknown": see [`Self::by_hand`].
+    pub(crate) by_hand: (String, Option<PathBuf>),
 }
 
 /// Finds the transcripts, and says when that cannot be done.
@@ -339,6 +341,7 @@ impl Guard {
             transcripts: Transcripts::default(),
             holders_gone: None,
             job: None,
+            by_hand: Default::default(),
         }
     }
 
@@ -367,7 +370,45 @@ impl Guard {
 
     pub(crate) fn ask(&mut self, id: &str) -> Answer {
         self.job = None;
-        self.look(id).unwrap_or(Answer::Unknown)
+        let answer = self.look(id).unwrap_or(Answer::Unknown);
+        if answer == Answer::Unknown {
+            self.by_hand = self.by_hand(id);
+        }
+        answer
+    }
+
+    /// What the user can resume by hand when the guard does not: the end of
+    /// the chain of `id`, or `id` itself when the end cannot be told, and the
+    /// configuration folder to resume it in.
+    pub(crate) fn by_hand(&mut self, id: &str) -> (String, Option<PathBuf>) {
+        if !is_valid_session_id(id) {
+            return (id.to_owned(), None);
+        }
+        let end = self.chain(id, true).and_then(|mut chain| chain.pop());
+        let end = end.unwrap_or_else(|| id.to_owned());
+        let config = self.folder_with(&end);
+        (end, config)
+    }
+
+    /// The folder that has the whole transcript of `id`: the one of the
+    /// profile before its older one, and the default one last, as that is of
+    /// another account. A folder that cannot be read may have it.
+    fn folder_with(&mut self, id: &str) -> Option<PathBuf> {
+        let length = |path: &Path| fs::metadata(path).map(|found| found.len());
+        // None when the transcripts differ: then any of them counts.
+        let paths = self.lookup.all(id).ok();
+        let whole = paths.and_then(|paths| length(paths.first()?).ok());
+        let mut configs = self.lookup.configs.clone();
+        configs.sort_by_key(|config| config.ends_with(".claude"));
+        configs
+            .into_iter()
+            .find(|config| match self.lookup.newest(config, id) {
+                Ok(Some(path)) => {
+                    whole.is_none_or(|whole| length(&path).is_ok_and(|len| len >= whole))
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            })
     }
 
     /// `None` when it cannot be told.
@@ -530,7 +571,11 @@ impl Guard {
                 Answer::Free(free)
             }
             Answer::Held => Answer::Held,
-            _ => Answer::Unknown,
+            // Also when it was free and has changed.
+            _ => {
+                self.by_hand = self.by_hand(id);
+                Answer::Unknown
+            }
         }
     }
 

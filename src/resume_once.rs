@@ -117,7 +117,8 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                 });
                 match decide(tab, guard, |end| held.contains(end)) {
                     Ok((saved, free)) if !bring(guard, &wait.places, &wait.binding, &free) => {
-                        Some(Found::Kept(saved, State::Unknown))
+                        let state = guard.unknown(&saved);
+                        Some(Found::Kept(saved, state))
                     }
                     Ok((saved, free)) if free.written.is_none() => Some(Found::Free {
                         saved,

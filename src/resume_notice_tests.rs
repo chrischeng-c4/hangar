@@ -36,6 +36,13 @@ fn notice_of(home: &Home, profile: &str, id: &str) -> Notice {
     Notice::new(id, state, &binding(profile), places.home.as_deref())
 }
 
+fn unknown(id: &str) -> State {
+    State::Unknown {
+        end: id.to_owned(),
+        config: Some(format!("/h/.rusterm/profiles/{PROFILE}/claude").into()),
+    }
+}
+
 fn text(notice: &Notice) -> String {
     notice.text(None)
 }
@@ -145,7 +152,7 @@ fn an_unsafe_id_gives_no_command() {
         assert_eq!(notice.command, None, "{job}");
         assert_eq!(text(&notice), "It was not opened a second time.", "{job}");
     }
-    let notice = Notice::new("-x", State::Unknown, &binding(DEFAULT), None);
+    let notice = Notice::new("-x", unknown("-x"), &binding(DEFAULT), None);
     assert_eq!(notice.command, None);
     let app = crate::names::APP;
     assert_eq!(
@@ -608,7 +615,7 @@ fn a_long_command_wraps() {
     let mut heights = Vec::new();
     // The terminal of a window of 1280, of 900 and of a very narrow one.
     for width in [1000., 620., 360.] {
-        for state in [job.clone(), State::Unknown, State::Elsewhere, State::Free] {
+        for state in [job.clone(), unknown("x"), State::Elsewhere, State::Free] {
             let mut notice = Notice::new("x", state, &binding(PROFILE), Some(&home));
             notice.checked = Some("14:32".into());
             let app = WeaveApp::new(
