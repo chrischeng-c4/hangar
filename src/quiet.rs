@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{Rusterm, Session, Workspace};
+use crate::{Rusterm, Session, Status, Workspace};
 
 /// A tab that the user has not used for this many seconds can be quiet.
 pub(crate) const QUIET_AFTER: u64 = 30 * 60;
@@ -36,32 +36,82 @@ pub(crate) fn now() -> u64 {
 impl Session {
     /// Whether nobody uses the tab: see "When a tab is quiet" in the design.
     /// `shown` is the tab that its workspace shows.
-    pub(crate) fn is_quiet(&self, _shown: bool, _now: u64) -> bool {
-        false
+    pub(crate) fn is_quiet(&self, shown: bool, now: u64) -> bool {
+        // A time in the future is from before the clock was set back.
+        let used = self
+            .last_used
+            .is_some_and(|used| now.saturating_sub(used) < QUIET_AFTER);
+        self.may_stay_folded(shown) && !used
+    }
+
+    /// The part of the rule that does not depend on the time.
+    fn may_stay_folded(&self, shown: bool) -> bool {
+        !shown
+            && !self.pinned
+            && self.tty_parent.is_none()
+            && matches!(self.status, Status::Done | Status::Idle)
     }
 }
 
 impl Workspace {
     /// Folds the quiet tabs, when there are enough of them. Only for a moment
     /// at which the user has changed the tab or the workspace.
-    pub(crate) fn fold_quiet(&mut self, _now: u64) {}
+    pub(crate) fn fold_quiet(&mut self, now: u64) {
+        let selected = self.selected;
+        self.fold_where(|index, tab| tab.is_quiet(index == selected, now));
+    }
 
     /// Whether a folded tab has to come out.
     pub(crate) fn has_to_unfold(&self) -> bool {
-        false
+        let mut tabs = self.sessions.iter().enumerate();
+        tabs.any(|(index, tab)| tab.folded && !tab.may_stay_folded(index == self.selected))
     }
 
     /// Lets the tabs out that work or need the user. It never folds one.
-    pub(crate) fn unfold(&mut self) {}
+    pub(crate) fn unfold(&mut self) {
+        let selected = self.selected;
+        self.fold_where(|index, tab| tab.folded && tab.may_stay_folded(index == selected));
+    }
+
+    fn fold_where(&mut self, quiet: impl Fn(usize, &Session) -> bool) {
+        let tabs = self.sessions.iter().enumerate();
+        let quiet: Vec<bool> = tabs.map(|(index, tab)| quiet(index, tab)).collect();
+        let enough = quiet.iter().filter(|quiet| **quiet).count() >= FEWEST;
+        for (tab, quiet) in self.sessions.iter_mut().zip(quiet) {
+            tab.folded = enough && quiet;
+        }
+    }
 }
 
 impl Rusterm {
+    fn shown_tab(&self) -> Option<&str> {
+        let tab = self.current().and_then(Workspace::current)?;
+        Some(&tab.tab_id)
+    }
+
     /// Whether another tab is shown than [`Rusterm::note_use`] knows of.
     pub(crate) fn shows_another_tab(&self) -> bool {
-        false
+        self.shown_tab() != self.used_tab.as_deref()
     }
 
     /// The user has changed the tab: the one that was shown and the one that
-    /// is shown now were used at `now`.
-    pub(crate) fn note_use(&mut self, _now: u64) {}
+    /// is shown now were used at `now`. Then the quiet tabs of the shown
+    /// workspace are folded.
+    pub(crate) fn note_use(&mut self, now: u64) {
+        let shown = self.shown_tab().map(str::to_owned);
+        let left = std::mem::replace(&mut self.used_tab, shown.clone());
+        let desks = self.profiles.iter_mut();
+        let tabs = desks
+            .flat_map(|desk| &mut desk.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions);
+        for tab in tabs {
+            let id = Some(tab.tab_id.as_str());
+            if id == left.as_deref() || id == shown.as_deref() {
+                tab.last_used = Some(now);
+            }
+        }
+        if let Some(workspace) = self.current_mut() {
+            workspace.fold_quiet(now);
+        }
+    }
 }

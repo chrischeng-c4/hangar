@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::quiet::{FEWEST, QUIET_AFTER};
+use std::cell::RefCell;
+use weave_desktop::testing::Harness;
 
 const NOW: u64 = 1_800_000_000;
 const LONG_AGO: u64 = NOW - 2 * QUIET_AFTER;
@@ -273,4 +275,47 @@ fn what_a_program_does_is_no_use_by_the_user() {
     assert!(tab.last_active_seq > order, "the sorting Recent sees it");
     assert_eq!(tab.last_used, Some(LONG_AGO));
     assert!(tab.is_quiet(false, NOW));
+}
+
+/// A window that shows `rusterm`, and its state.
+fn window(rusterm: Rusterm) -> (Harness, Shared) {
+    let kept: Rc<RefCell<Option<Shared>>> = Rc::default();
+    let out = Rc::clone(&kept);
+    let mut window = Harness::open(1280., 800., move |wake| {
+        WeaveApp::new(
+            move || wake.wake(),
+            move |cx| {
+                let state = signal(rusterm);
+                *out.borrow_mut() = Some(state);
+                view_of(cx, state, None, None)
+            },
+        )
+    });
+    window.draw();
+    let state = kept.borrow().expect("the window was made");
+    (window, state)
+}
+
+#[test]
+fn the_window_notes_each_change_of_the_tab_and_lets_a_busy_tab_out() {
+    quiet::set_now(Some(NOW));
+    let (mut window, (state, set_state)) = window(Rusterm::new(vec![workspace(7)]));
+    assert_eq!(state.with(|h| used(h, "shown")), Some(NOW));
+    assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 7);
+
+    quiet::set_now(Some(NOW + 60));
+    set_state.update(|h| h.select_session(2));
+    window.draw();
+    assert_eq!(state.with(|h| used(h, "shown")), Some(NOW + 60));
+    assert_eq!(state.with(|h| used(h, "quiet-1")), Some(NOW + 60));
+    assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 6);
+
+    // Another tab starts to work: nobody has changed the tab.
+    quiet::set_now(Some(NOW + 120));
+    set_state.update(|h| h.workspaces[0].sessions[4].status = Status::Running);
+    window.draw();
+    assert_eq!(state.with(|h| folded(&h.workspaces[0]).len()), 5);
+    assert_eq!(state.with(|h| used(h, "quiet-1")), Some(NOW + 60));
+    assert_eq!(state.with(|h| used(h, "quiet-3")), Some(LONG_AGO));
+    quiet::set_now(None);
 }
