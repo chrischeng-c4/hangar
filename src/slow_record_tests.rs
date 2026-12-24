@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::slow_record::{
-    control_part, part, pressed, turn, watch, Record, Times, LIMIT, MOST_BYTES,
+    control_part, frame, part, pressed, turn, watch, Record, Times, LIMIT, MOST_BYTES,
 };
 
 const LATE: Duration = Duration::from_millis(150);
@@ -328,6 +328,40 @@ fn output_that_changes_nothing_is_not_the_picture_of_a_key() {
 }
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// The first one is still not shown, then it is, and the last one had another
+/// reason.
+#[test]
+fn a_late_frame_says_what_it_waited_for() {
+    let folder = Folder::new("frame");
+    watch(&record(&folder));
+    let ms = Duration::from_millis;
+    let wanted = Instant::now().checked_sub(ms(1500)).unwrap();
+    frame(wanted, None, ms(10), ms(900));
+    frame(wanted, Some(wanted + ms(1400)), ms(10), ms(1300));
+    // The two waits can overlap.
+    frame(wanted, Some(wanted + ms(200)), ms(150), ms(120));
+    let lines = until("three lines", || {
+        Some(read(&folder.file())).filter(|lines| lines.len() == 3)
+    });
+    let of = |line: &Value| {
+        let times = ["ms", "gpu", "drawable", "rest"].map(|name| self::ms(&line[name]));
+        (line["stage"].as_str().unwrap().to_owned(), times)
+    };
+    let (stage, [all, gpu, drawable, rest]) = of(&lines[0]);
+    assert_eq!((stage.as_str(), gpu, drawable), ("frame waits", 10, 900));
+    assert!(all >= 1500 && rest >= all - 911, "{lines:?}");
+    assert_eq!(of(&lines[1]), ("frame".into(), [1400, 10, 1300, 90]));
+    assert_eq!(of(&lines[2]), ("frame".into(), [200, 150, 120, 0]));
+    assert!(lines.iter().all(|line| line["load"].is_number()));
+}
+
+/// Such as `--sample`, or while the window is made.
+#[test]
+fn a_late_frame_without_a_record_is_nothing() {
+    let now = Instant::now();
+    frame(now, None, Duration::ZERO, Duration::ZERO);
+}
 
 #[test]
 fn a_hidden_window_writes_nothing() {

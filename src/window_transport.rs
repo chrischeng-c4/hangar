@@ -891,6 +891,7 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
         let now = self.direct.scroll_to_match(query, found);
+        self.mirror.times.moved();
         self.readers.shared.mark(self.id, false);
         now
     }
@@ -898,6 +899,7 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn clear_scrollback(&self) -> bool {
         let cleared = self.direct.clear_scrollback();
+        self.mirror.times.moved();
         self.readers.shared.mark(self.id, false);
         cleared
     }
@@ -959,6 +961,60 @@ mod tests {
             assert!(Instant::now() < end, "timeout: {what}");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The program prints nothing for a key, and only the search moves the
+    /// screen.
+    #[test]
+    fn a_search_step_is_not_the_picture_of_a_key() {
+        let base = format!("/tmp/rt-wt-{}-step", std::process::id());
+        let (path, file) = (
+            PathBuf::from(format!("{base}.sock")),
+            PathBuf::from(format!("{base}.jsonl")),
+        );
+        let _ = std::fs::remove_file(&file);
+        let server = DaemonServer::start(&path).unwrap();
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let script = "stty -echo; i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo row-$i-; done; \
+            echo ready; cat > /dev/null";
+        let options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let info = client.spawn_session(request).unwrap();
+        let readers = Readers::start(&client, || {}, |_| {}).unwrap();
+        let record = Record::with(file.clone(), || false, || false).unwrap();
+        readers.record_to(record.clone());
+        let tab = WindowTransport::attach(&client, &readers, &info, Arc::default(), Arc::default());
+        tab.set_shown(true);
+        until("the rows", || {
+            readers.mark(tab.id);
+            tab.is_current() && tab.snapshot().text().contains("ready")
+        });
+        let times = tab.times().unwrap();
+        times.built(times.screens());
+        type Step<'a> = &'a dyn Fn(&str, SearchMatch);
+        let steps: [(&str, Step); 2] = [
+            ("row-20-", &|query, found| {
+                tab.follow_match(query, found, Box::new(|_| {}));
+            }),
+            ("row-60-", &|query, found| {
+                assert!(tab.scroll_to_match(query, found).is_some());
+            }),
+        ];
+        for (row, step) in steps {
+            let found = client.search(tab.id, row).unwrap()[0];
+            times.key();
+            tab.write_user(b"x\r").unwrap();
+            assert!(tab.flush(Instant::now() + Duration::from_secs(20)));
+            thread::sleep(Duration::from_millis(150));
+            step(row, found);
+            until(row, || tab.snapshot().text().contains(row));
+            times.built(times.screens());
+            until("the record", || record.is_written_for_test());
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("key to picture"), "{row}: {text}");
+        }
+        let _ = std::fs::remove_file(&file);
+        server.shutdown();
     }
 
     fn attached(

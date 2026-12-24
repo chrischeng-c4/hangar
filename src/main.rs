@@ -251,7 +251,8 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
         let _ = rusterm::terminal::default_shell();
     }
     let pty_socket = default_pty_socket_path();
-    let mut config = HostConfig::new(options).with_left_option_as_meta();
+    let config = HostConfig::new(options).with_left_option_as_meta();
+    let mut config = rusterm::slow_record::with_late_frames(config);
     for font in rusterm::fonts() {
         config = config.with_font(font);
     }
