@@ -3252,6 +3252,25 @@ mod restart_command_tests {
         let args = ["rusterm".to_owned(), "restart".to_owned()];
         assert_eq!(parse_command(&args, None), Some(Ok(Command::Restart)));
     }
+
+    #[test]
+    fn help_or_an_unknown_argument_does_not_restart() {
+        let parse = |rest: &[&str]| {
+            let args = ["rusterm", "restart"].iter().chain(rest);
+            let args: Vec<String> = args.map(|arg| (*arg).to_owned()).collect();
+            parse_command(&args, None).unwrap()
+        };
+        for help in ["--help", "-h"] {
+            let Ok(Command::Help(topic)) = parse(&[help]) else {
+                panic!("{help} is no help");
+            };
+            assert!(help_text(topic).contains("rusterm restart"));
+        }
+        for wrong in [&["--force"][..], &["now"], &["--help", "now"]] {
+            let error = parse(wrong).unwrap_err();
+            assert!(error.contains("rusterm restart"), "{error}");
+        }
+    }
 }
 
 #[cfg(test)]
