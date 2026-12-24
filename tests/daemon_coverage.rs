@@ -334,7 +334,14 @@ fn in_process_quit_dialog_and_daemon_launch_error_paths() {
             sock_clone.clone(),
         )
     });
-    h_fail.draw();
+    // A thread tells why there is no shell (#298); until then the tab is
+    // starting, and counts when the window is closed.
+    let deadline = Instant::now() + PATIENCE;
+    while h_fail.runtime().dom().by_id("try-again").is_none() {
+        assert!(Instant::now() < deadline, "the reason is not shown");
+        h_fail.take_wake(Duration::from_millis(20));
+        h_fail.draw();
+    }
     assert!(h_fail.runtime().dom().by_id("terminal-grid-0").is_none());
     // With 0 live sessions (only failed tab), request_close allows immediately!
     assert!(h_fail.runtime_mut().request_close().unwrap());

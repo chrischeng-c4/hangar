@@ -13,7 +13,7 @@ use crate::control::Call;
 use crate::daemon::SessionInfo;
 use crate::later::{in_profile, OnWindow, Reply};
 use crate::profiles::Binding;
-use crate::sessions::{Asker, Sessions, Tab};
+use crate::sessions::{Asker, NoShell, Sessions, Tab};
 use crate::window_transport::said_no;
 use crate::{
     canonical_or_self, discover, expand_dir_path, git_head, has_not_started, requested_layout,
@@ -32,6 +32,14 @@ fn unused<E>(sessions: &Sessions, shell: &Option<Result<SessionInfo, E>>) {
     if let Some(Ok(info)) = shell {
         sessions.close_unused(info.id);
     }
+}
+
+/// Why a closed tab that is opened again has no shell.
+enum Missing {
+    /// It would be the same the next time.
+    Known(NoShell),
+    /// Nobody knows whether there is one.
+    Unknown(String),
 }
 
 /// A new tab with the shell that was asked for. A window without `rustermd`
@@ -143,7 +151,7 @@ pub(crate) fn tab_open(
         }),
         false => Vec::new(),
     };
-    let asker = sessions.asker(&open.tab_id, &ws_name, &open.binding)?;
+    let asker = sessions.asker(&open.tab_id, &ws_name, &open.binding);
     let counted = sessions.shell_on_the_way();
     call.exists(NO_TAB_YET);
     Ok(Reply::Then(Box::new(move |call| {
@@ -161,14 +169,19 @@ fn folder_of(sessions: &Sessions, tab: &Session) -> Option<PathBuf> {
     live.map(|live| live.folder()).or_else(|| tab.path.clone())
 }
 
-/// The second step: the folder, git, the look for a tab that can be used
-/// again, and the shell.
+/// The second step: the shell to use, the folder, git, the look for a tab that
+/// can be used again, and the start.
 fn look_and_start(
     open: &mut Open,
     tabs: Vec<PathBuf>,
     asker: Option<Asker>,
     call: &Call,
 ) -> Result<Found, String> {
+    // Before a worktree is made: without a shell to use, it would be left.
+    let ready = asker.map(Asker::ready).transpose()?;
+    if call.timed_out() {
+        return Err(NO_TAB_YET.to_owned());
+    }
     let home = open.home.as_deref();
     let base = open.workspace_folder.as_deref().or(home);
     let mut cwd = match &open.cwd {
@@ -216,8 +229,8 @@ fn look_and_start(
     let there = cwd
         .as_ref()
         .is_some_and(|want| tabs.iter().any(|tab| canonical_or_self(tab) == *want));
-    let shell = match asker {
-        Some(asker) if !there && !call.timed_out() => Some(asker.ask(cwd.as_deref(), None)),
+    let shell = match ready {
+        Some(ready) if !there && !call.timed_out() => Some(ready.ask(cwd.as_deref(), None)),
         _ => None,
     };
     Ok(Found { cwd, shell })
@@ -270,14 +283,16 @@ fn add_tab_here(
     if shell.is_none() && sessions.has_daemon() {
         // The tab that was going to be used again has gone meanwhile.
         let mut open = open;
-        let asker = sessions.asker(&open.tab_id, &ws_name, &open.binding)?;
+        let asker = sessions.asker(&open.tab_id, &ws_name, &open.binding);
         (open.cwd, open.worktree) = (None, None);
         let counted = sessions.shell_on_the_way();
         return Ok(Reply::Then(Box::new(move |call| {
-            let shell = asker
-                .filter(|_| !call.timed_out())
-                .map(|asker| asker.ask(cwd.as_deref(), None));
-            let found = Ok(Found { cwd, shell });
+            let ready = asker.map(Asker::ready).transpose();
+            let found = ready.map(|ready| {
+                let ready = ready.filter(|_| !call.timed_out());
+                let shell = ready.map(|ready| ready.ask(cwd.as_deref(), None));
+                Found { cwd, shell }
+            });
             Box::new(move |shared, sessions, call| {
                 drop(counted);
                 add_tab(shared, sessions, open, found, call)
@@ -573,28 +588,30 @@ pub(crate) fn workspace_create(
             .unwrap_or(true),
     };
     let home = sessions.home().map(Path::to_path_buf);
-    let asker = sessions.asker(&create.tab_id, "", &create.binding)?;
+    let asker = sessions.asker(&create.tab_id, "", &create.binding);
     let counted = sessions.shell_on_the_way();
     call.exists(
         "no workspace was made yet, and a shell that is still on its way is closed. Check `ws \
          list` before you try again: a second try can make a second workspace",
     );
     Ok(Reply::Then(Box::new(move |call| {
-        let made = expand_dir_path(&folder, home.as_deref(), None).map(|folder| {
+        let ready = asker.map(Asker::ready).transpose();
+        let made = ready.and_then(|ready| {
+            let folder = expand_dir_path(&folder, home.as_deref(), None)?;
             let layout = create
                 .layout
                 .unwrap_or_else(|| discover::default_layout(&folder));
             // The symlinks of this folder are followed already.
             let name = name.unwrap_or_else(|| discover::default_name(Some(&folder)));
-            let shell = asker
+            let shell = ready
                 .filter(|_| !call.timed_out())
-                .map(|asker| asker.ask(Some(&folder), Some(&name)));
-            Made {
+                .map(|ready| ready.ask(Some(&folder), Some(&name)));
+            Ok(Made {
                 folder,
                 layout,
                 name,
                 shell,
-            }
+            })
         });
         Box::new(move |shared, sessions, call| {
             drop(counted);
@@ -793,16 +810,7 @@ pub(crate) fn tab_reopen(
         .with(|h| h.workspaces[closed.workspace].key.number());
     let profile = shared.0.with(|h| h.profile.id.clone());
     let (id, folder, binding, name) = closed.to_start(shared.0);
-    let asker = match sessions.asker(&id, &name, &binding) {
-        Ok(asker) => asker,
-        // It would be the same the next time.
-        Err(error) => {
-            let mut tab = sessions.attach_spawned(&id, folder.as_deref(), Err(error));
-            tab.auth_source = binding.auth_source;
-            let reopened = crate::restore_closed_tab(shared, &ui, closed, Some(tab), focus);
-            return Ok(Reply::Now(reopened_json(&reopened, sessions)));
-        }
-    };
+    let asker = sessions.asker(&id, &name, &binding);
     let counted = sessions.shell_on_the_way();
     if asker.is_some() {
         shared.1.update(|h| h.begin_reopening(&closed));
@@ -819,9 +827,20 @@ pub(crate) fn tab_reopen(
         back: sessions.way_back(),
     };
     Ok(Reply::Then(Box::new(move |call| {
-        let shell = asker
-            .filter(|_| !call.timed_out())
-            .map(|asker| asker.ask_why(folder.as_deref(), None));
+        let shell = asker.and_then(|asker| {
+            // It would be the same the next time, as when `rustermd` says no.
+            let ready = asker.ready().map_err(std::io::Error::other);
+            if call.timed_out() {
+                return None;
+            }
+            Some(ready.and_then(|ready| ready.ask_why(folder.as_deref(), None)))
+        });
+        let shell = shell.map(|shell| {
+            shell.map_err(|error| match said_no(&error) {
+                true => Missing::Known(NoShell::new(error.to_string(), folder.as_deref())),
+                false => Missing::Unknown(error.to_string()),
+            })
+        });
         Box::new(move |shared, sessions, call| {
             drop(counted);
             // It is on its way until the tab, or the entry, takes its place
@@ -847,16 +866,19 @@ pub(crate) fn tab_reopen(
                 closed.workspace = workspace;
                 let name = state.with(|h| h.workspaces[workspace].name.clone());
                 let folder = folder.as_deref();
-                let started = match shell {
-                    // Nobody knows whether there is a shell.
-                    Some(Err(error)) if !said_no(&error) => {
+                let shell = match shell {
+                    Some(Err(Missing::Unknown(error))) => {
                         crate::keep_closed_tab(set_state, closed);
-                        return Err(error.to_string());
+                        return Err(error);
                     }
                     // The answer would be the same the next time, so the tab
                     // opens with the reason, as with the key.
+                    Some(Err(Missing::Known(why))) => Some(Err(why)),
+                    Some(Ok(info)) => Some(Ok(info)),
+                    None => None,
+                };
+                let started = match shell {
                     Some(shell) => {
-                        let shell = shell.map_err(|error| error.to_string());
                         let mut tab = sessions.attach_spawned(&id, folder, shell);
                         tab.auth_source = binding.auth_source;
                         tab
