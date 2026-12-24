@@ -57,7 +57,8 @@ The time of the last use is saved (section 10), so a restart changes nothing. A 
 - Folding changes no order. Inside a group the order is the chosen sorting. In the strip a tab stays where the user has put it.
 - A tab that has not started is quiet and keeps its moon icon. It needs no group of its own.
 - **New results:** a tab that finished since the user last showed it has a dot, also in the fold: `44 quiet · 6 new`. The dot does not keep it out of the fold. It is not kept over a restart.
-- `Fold quiet tabs` is in the list when tabs are folded, or when it is off. With it off the list has no groups.
+- `Fold quiet tabs` is in the list when tabs are folded, or when it is off. Once shown it stays until the list closes. With it off the list has no groups.
+- The list with the switch stays below its button also when the fold opens. It gets at most the room there, and its rows scroll.
 - Whether the fold is open in the list, and `Fold quiet tabs` on or off, are saved for each workspace. It is on at first. `44 quiet` in the strip opens the list with the fold open, for this time only.
 - The sidebar does not change: it counts tabs in the fold too.
 
@@ -72,7 +73,7 @@ The time of the last use is saved (section 10), so a restart changes nothing. A 
 | `⌘1`–`⌘9`, `⌃⌘1`–`⌃⌘9` (#220) | No change |
 | In the list | `↑` `↓` also stop at the fold, `→` opens and `←` closes it, Enter does either |
 
-A screen reader hears `Quiet, 44 tabs, 6 with new results, closed`. A group is read with its name and number. Opening the fold is said, and the focus stays on its line.
+A screen reader hears `Quiet, 44 tabs, 6 with new results`, and closed or open as the state of the line. A group is read with its name and number. Opening the fold is said, and the focus stays on its line.
 
 ## 7. Screens
 
@@ -128,6 +129,8 @@ One value for #279 and #241: **`last_used` of the tab**, in `Session` and in `Sa
 
 - **When it is written:** when a tab is opened, when it becomes the shown tab, and when it stops being it. The user can type only in the shown tab, so typing needs no writing of its own. The shown tab always counts as used now.
 - **Never by a program:** not by a text, a message or a change of state. `last_active_seq` stays as it is, for the sorting `Recent`. It is only an order, it also counts changes of state, and it starts again with each window.
+- **The first start after the update:** the tabs of the file have no time, so each workspace with five or more of them that are quiet folds them at once, not after 30 minutes.
+- **A copy of a workspace to another profile** keeps `Fold quiet tabs`, and its tabs have no time.
 - **In the file:** `#[serde(default, skip_serializing_if = "Option::is_none")]`, like the other fields that came later. The version of the format stays 2, because an older app leaves a file with a higher number alone. An older app reads the file and ignores the field. When it writes the file, the times are gone, and the tabs count as not used after the next upgrade.
 - **The same way in `SavedWorkspace`:** `keep_quiet_tabs` (true when folding is off) and `quiet_open`, both left out when false.
 - **Where it has to be copied:** `saved_tab_session` and the attaching of live tabs, else a restart that keeps the terminals loses it. The layout in `rustermd` is the same document and needs no change.
