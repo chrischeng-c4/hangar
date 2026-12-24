@@ -1404,7 +1404,7 @@ mod handoff {
                 // SAFETY: as above; `read` ends when the parent closes its end.
                 unsafe {
                     libc::close(go_on_fd);
-                    libc::read(wait_fd, (&mut [0u8; 1]).as_mut_ptr().cast(), 1);
+                    libc::read(wait_fd, [0u8; 1].as_mut_ptr().cast(), 1);
                     libc::_exit(0);
                 }
             }
