@@ -15,7 +15,7 @@ use crate::live::SessionId;
 use crate::names::CLI;
 use crate::resume_guard::{Answer, Guard, Places};
 use crate::resume_once::{self, Look, Pending, Place};
-use crate::sessions::{Sessions, Tab};
+use crate::sessions::{NoShell, Sessions, Tab};
 use crate::{apply_started_session, claude_session, git_head};
 use crate::{Program, Rusterm, Session, Status};
 
@@ -57,7 +57,7 @@ pub(crate) enum Told {
     /// The shell of a tab, or why there is none.
     Started {
         start: Start,
-        shell: Result<Box<SessionInfo>, String>,
+        shell: Result<Box<SessionInfo>, NoShell>,
     },
     /// The branches of the tabs that have no shell, by tab id.
     Branches(Vec<(String, String)>),
@@ -375,19 +375,13 @@ impl Rusterm {
         };
         if let Some(tx) = self.starts.tx.clone() {
             let of = start.clone();
-            let tell = move |shell: Result<SessionInfo, String>| {
+            let tell = move |shell: Result<SessionInfo, NoShell>| {
                 let shell = shell.map(Box::new);
                 tx.send(Told::Started { start: of, shell });
             };
             let path = path.as_deref();
-            match sessions.start_off_thread(tab_id, path, &workspace, &binding, tell) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => {
-                    let failed = sessions.attach_spawned(tab_id, path, Err(error));
-                    self.has_shell(place, failed, &start, sessions);
-                    return;
-                }
+            if sessions.start_off_thread(tab_id, path, &workspace, &binding, tell) {
+                return;
             }
         }
         let started = sessions.start_in(tab_id, path.as_deref(), Some(&workspace), shown, &binding);

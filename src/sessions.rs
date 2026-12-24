@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use surface::CellGridFit;
 use surface_app::Queue;
@@ -247,7 +247,7 @@ pub(crate) struct Sessions {
     /// Grace period before a soft-closed tab's PTY is reaped.
     undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
-    launch: Box<dyn Fn() -> Result<Launch, String>>,
+    launch: Arc<LaunchFn>,
     /// The switch of `claude_tab` is off.
     plain: Cell<bool>,
     clipboard: Clipboard,
@@ -306,15 +306,62 @@ pub(crate) struct Sessions {
     waiting: RefCell<Vec<(String, Waiting)>>,
 }
 
-/// What `rustermd` is going to be asked for the shell of a new tab. A thread
-/// can ask.
+/// How the shell of a new tab is chosen. A thread can ask.
+type LaunchFn = dyn Fn() -> Result<Launch, String> + Send + Sync;
+
+/// What the window knows, without the disk, of the shell of a new tab. A thread
+/// does the rest: it reads the disk, which can be late, and asks `rustermd`.
 pub(crate) struct Asker {
+    client: Arc<DaemonClient>,
+    window: Weak<()>,
+    launch: Arc<LaunchFn>,
+    claude: Option<ClaudeSetup>,
+    tab_id: String,
+    folder: Option<PathBuf>,
+    workspace: String,
+    binding: crate::profiles::Binding,
+}
+
+/// What `rustermd` is going to be asked for the shell of a new tab.
+pub(crate) struct Ready {
     client: Arc<DaemonClient>,
     window: Weak<()>,
     request: SpawnSessionRequest,
 }
 
 impl Asker {
+    /// Reads the disk. The error says why there is no shell to ask for.
+    pub(crate) fn ready(self) -> Result<Ready, String> {
+        let mut launch = (self.launch)()?;
+        if let Some(folder) = self.folder {
+            launch.options.cwd = folder;
+        }
+        crate::ensure_rush_login_arg(&mut launch);
+        if let Some(claude) = self.claude {
+            claude.apply(&mut launch.options, &self.tab_id, &self.binding);
+        }
+        tab_id::set_in(&mut launch.options.env, &self.tab_id);
+        let mut request =
+            SpawnSessionRequest::from_options(self.workspace, launch.options, launch.fallback);
+        request.binding = self.binding;
+        // The disk can be late: the next window starts the tab itself.
+        if self.window.strong_count() == 0 {
+            return Err("the window was closed meanwhile".to_owned());
+        }
+        Ok(Ready {
+            client: self.client,
+            window: self.window,
+            request,
+        })
+    }
+
+    /// Both steps, for the folder of the tab or for `folder`.
+    pub(crate) fn ask(self, folder: Option<&Path>) -> Result<SessionInfo, String> {
+        self.ready()?.ask(folder, None)
+    }
+}
+
+impl Ready {
     /// Waits for as long as the window is there. `folder` and `workspace` take
     /// the place of what was not known when the request was made.
     pub(crate) fn ask(
@@ -347,10 +394,61 @@ impl Asker {
     }
 }
 
+/// Why a tab has no shell, and what the tab then shows of its folder.
+#[derive(Debug)]
+pub(crate) struct NoShell {
+    why: String,
+    branch: Option<String>,
+}
+
+impl NoShell {
+    /// Reads the branch of `folder` from the disk, so it is not for the thread
+    /// of the window.
+    pub(crate) fn new(why: String, folder: Option<&Path>) -> Self {
+        let branch = folder.and_then(git_head::branch_for);
+        Self { why, branch }
+    }
+}
+
+/// What a new shell gets for Claude Code. The folders and the switch are those
+/// at the start of the tab.
+struct ClaudeSetup {
+    data: PathBuf,
+    folders: Option<crate::context_usage::Folders>,
+    on: bool,
+    /// When the start began.
+    since: SystemTime,
+}
+
+impl ClaudeSetup {
+    /// Reads the disk.
+    fn apply(
+        self,
+        options: &mut crate::terminal::SpawnOptions,
+        tab_id: &str,
+        binding: &crate::profiles::Binding,
+    ) {
+        // Not one that could not be written.
+        let plugin = claude_tab::plugin_in(&self.data);
+        claude_tab::apply(options, plugin.as_deref(), self.on, |name| {
+            std::env::var_os(name)
+        });
+        let settings = self.folders.and_then(|folders| {
+            // What an earlier shell of this tab left. Without the connection
+            // nothing would replace it.
+            crate::context_usage::remove_record_before(&folders.data, tab_id, self.since);
+            let user = binding.config(&folders.home).join("settings.json");
+            let exe = std::env::current_exe().ok()?;
+            crate::context_usage::launch_settings(&exe, Some(&user))
+        });
+        claude_tab::connect(options, settings, self.on);
+    }
+}
+
 impl Sessions {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
-        launch: impl Fn() -> Result<Launch, String> + 'static,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
         clipboard: Clipboard,
         woken: Sender<SessionId>,
         answered: Sender<Answer>,
@@ -372,7 +470,7 @@ impl Sessions {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_daemon(
-        launch: impl Fn() -> Result<Launch, String> + 'static,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
         clipboard: Clipboard,
         woken: Sender<SessionId>,
         answered: Sender<Answer>,
@@ -531,7 +629,7 @@ impl Sessions {
             flushed: Cell::new(false),
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
-            launch: Box::new(launch),
+            launch: Arc::new(launch),
             plain: Cell::new(false),
             clipboard,
             copies: Copies::default(),
@@ -988,36 +1086,19 @@ impl Sessions {
         self.set_plain_terminal(saved.plain_terminal);
     }
 
-    fn set_up_claude(
-        &self,
-        options: &mut crate::terminal::SpawnOptions,
-        tab_id: &str,
-        binding: &crate::profiles::Binding,
-    ) {
-        // Without a data folder there is no installation to speak of.
-        let Some(data) = crate::restart_window::data_dir() else {
-            return;
-        };
-        let on = !self.plain.get();
-        // Not one that could not be written.
-        let plugin = claude_tab::plugin_in(&data);
-        claude_tab::apply(options, plugin.as_deref(), on, |name| {
-            std::env::var_os(name)
-        });
-        let settings = crate::context_usage::folders().and_then(|folders| {
-            // What an earlier shell of this tab left. Without the connection
-            // nothing would replace it.
-            crate::context_usage::remove_record(&folders.data, tab_id);
-            let user = binding.config(&folders.home).join("settings.json");
-            let exe = std::env::current_exe().ok()?;
-            crate::context_usage::launch_settings(&exe, Some(&user))
-        });
-        claude_tab::connect(options, settings, on);
+    /// `None` without a data folder: there is no installation to speak of then.
+    fn claude_setup(&self) -> Option<ClaudeSetup> {
+        Some(ClaudeSetup {
+            data: crate::restart_window::data_dir()?,
+            folders: crate::context_usage::folders(),
+            on: !self.plain.get(),
+            since: SystemTime::now(),
+        })
     }
 
     /// Starts a shell in `rustermd` and waits for it. The three steps are also
     /// for a caller that must not wait: the first and the last belong to the
-    /// thread of the window, the request between them to any thread.
+    /// thread of the window, what is between them to any thread.
     fn open_in_daemon(
         &self,
         tab_id: &str,
@@ -1025,45 +1106,47 @@ impl Sessions {
         workspace: &str,
         binding: &crate::profiles::Binding,
     ) -> Session {
-        let Some(daemon) = &self.daemon else {
+        let Some(asker) = self.asker_for(tab_id, folder, workspace, binding) else {
             unreachable!("checked by caller");
         };
-        let spawned = self
-            .prepare_spawn(tab_id, folder, workspace, binding)
-            .and_then(|request| {
-                let spawned = daemon.client.spawn_session(request);
-                spawned.map_err(|error| error.to_string())
-            });
+        let spawned = asker.ready().and_then(|ready| {
+            let spawned = ready.client.spawn_session(ready.request);
+            spawned.map_err(|error| error.to_string())
+        });
+        let spawned = spawned.map_err(|why| NoShell::new(why, folder));
         self.attach_spawned(tab_id, folder, spawned)
     }
 
     /// Starts a shell in `rustermd` on a thread of its own, which waits for as
-    /// long as the window is there. `false` without a `rustermd`. An error when
-    /// there is nothing to ask for: no thread tells of it.
+    /// long as the window is there. `false` without a `rustermd`.
     pub(crate) fn start_off_thread(
         &self,
         tab_id: &str,
         folder: Option<&Path>,
         workspace: &str,
         binding: &crate::profiles::Binding,
-        tell: impl FnOnce(Result<SessionInfo, String>) + Send + 'static,
-    ) -> Result<bool, String> {
-        let Some(asker) = self.asker_for(tab_id, folder, workspace, binding)? else {
-            return Ok(false);
+        tell: impl FnOnce(Result<SessionInfo, NoShell>) + Send + 'static,
+    ) -> bool {
+        let Some(asker) = self.asker_for(tab_id, folder, workspace, binding) else {
+            return false;
         };
+        let folder = folder.map(Path::to_path_buf);
         let worker = std::thread::Builder::new().name("tab-start".into());
-        let started = worker.spawn(move || tell(asker.ask(None, None)));
+        let started = worker.spawn(move || {
+            let shell = asker.ask(None);
+            tell(shell.map_err(|why| NoShell::new(why, folder.as_deref())));
+        });
         started.expect("a thread for the start of a tab");
-        Ok(true)
+        true
     }
 
-    /// The request for the shell of a tab. `None` without a `rustermd`.
+    /// Who can ask for the shell of a tab. `None` without a `rustermd`.
     pub(crate) fn asker(
         &self,
         tab_id: &str,
         workspace: &str,
         binding: &crate::profiles::Binding,
-    ) -> Result<Option<Asker>, String> {
+    ) -> Option<Asker> {
         self.asker_for(tab_id, None, workspace, binding)
     }
 
@@ -1073,15 +1156,18 @@ impl Sessions {
         folder: Option<&Path>,
         workspace: &str,
         binding: &crate::profiles::Binding,
-    ) -> Result<Option<Asker>, String> {
-        let Some(daemon) = &self.daemon else {
-            return Ok(None);
-        };
-        Ok(Some(Asker {
+    ) -> Option<Asker> {
+        let daemon = self.daemon.as_ref()?;
+        Some(Asker {
             client: Arc::clone(&daemon.client),
             window: Arc::downgrade(&self.window),
-            request: self.prepare_spawn(tab_id, folder, workspace, binding)?,
-        }))
+            launch: Arc::clone(&self.launch),
+            claude: self.claude_setup(),
+            tab_id: tab_id.to_owned(),
+            folder: folder.map(Path::to_path_buf),
+            workspace: workspace.to_owned(),
+            binding: binding.clone(),
+        })
     }
 
     /// Counts a shell that is asked for and has no tab yet, until it is
@@ -1139,37 +1225,12 @@ impl Sessions {
         });
     }
 
-    /// What `rustermd` is asked for the shell of a tab.
-    fn prepare_spawn(
-        &self,
-        tab_id: &str,
-        folder: Option<&Path>,
-        workspace: &str,
-        binding: &crate::profiles::Binding,
-    ) -> Result<SpawnSessionRequest, String> {
-        let mut launch = (self.launch)()?;
-        if let Some(folder) = folder {
-            launch.options.cwd = folder.to_path_buf();
-        }
-        crate::ensure_rush_login_arg(&mut launch);
-        self.set_up_claude(&mut launch.options, tab_id, binding);
-        tab_id::set_in(&mut launch.options.env, tab_id);
-        let mut request = SpawnSessionRequest::from_options(
-            workspace.to_owned(),
-            launch.options,
-            launch.fallback,
-        );
-        request.binding = binding.clone();
-        Ok(request)
-    }
-
-    /// The tab for the answer to [`Self::prepare_spawn`]. An error is shown in
-    /// the tab.
+    /// The tab for the answer to an [`Asker`]. An error is shown in the tab.
     pub(crate) fn attach_spawned(
         &self,
         tab_id: &str,
         folder: Option<&Path>,
-        spawned: Result<SessionInfo, String>,
+        spawned: Result<SessionInfo, NoShell>,
     ) -> Session {
         match spawned {
             Ok(info) => {
@@ -1179,16 +1240,15 @@ impl Sessions {
                 self.tab_ids.borrow_mut().insert(info.id, tab_id.to_owned());
                 session
             }
-            Err(error) => {
+            Err(NoShell { why, branch }) => {
                 // rustermd gives the next number to the next shell.
                 let id = self.next_own.get();
                 self.next_own.set(id - 1);
                 let path = folder.map(Path::to_path_buf);
-                let branch = path.as_deref().and_then(git_head::branch_for);
                 let shown = path
                     .as_deref()
                     .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
-                self.tabs.borrow_mut().insert(id, Tab::Failed(error.into()));
+                self.tabs.borrow_mut().insert(id, Tab::Failed(why.into()));
                 let mut session =
                     Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
                 session.tab_id = tab_id.to_owned();
@@ -1214,7 +1274,9 @@ impl Sessions {
         binding: &crate::profiles::Binding,
     ) -> Result<Tab, String> {
         let mut launch = (self.launch)()?;
-        self.set_up_claude(&mut launch.options, tab_id, binding);
+        if let Some(claude) = self.claude_setup() {
+            claude.apply(&mut launch.options, tab_id, binding);
+        }
         if let Some(folder) = folder {
             launch.options.cwd = folder.to_path_buf();
         }
@@ -1884,6 +1946,78 @@ mod tests {
             },
         );
         assert!(ran.load(Ordering::SeqCst), "the window closure did not run");
+    }
+
+    /// #298: a tab is closed and opened again while its first start still
+    /// waits for the disk. The record that the second shell has written by the
+    /// time the first start reads the disk stays.
+    #[test]
+    fn a_late_start_leaves_the_record_of_a_newer_shell() {
+        use crate::context_usage::{read_record, write_record, Record};
+        use std::time::{Duration, SystemTime};
+
+        let data = std::env::temp_dir().join(format!("rt-late-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let sock = PathBuf::from(format!("/tmp/hg-late-record-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let state = Arc::new(crate::daemon::DaemonState::new());
+        let server =
+            crate::daemon::DaemonServer::start_with_state(&sock, state).expect("daemon start");
+        let client = DaemonClient::connect(&sock).expect("daemon connect");
+        crate::restart_window::set_test_dir(Some(data.clone()));
+
+        let _app = weave_desktop::WeaveApp::new(|| {}, {
+            let data = data.clone();
+            move |cx| {
+                let (woken_tx, _) = cx.channel::<SessionId>();
+                let (answered_tx, _) = cx.channel::<Answer>();
+                let (telem_tx, _) = cx.channel::<TelemetrySnapshot>();
+                let (sys_tx, _) = cx.channel::<SystemMetrics>();
+                let sessions = Sessions::new_with_daemon(
+                    || {
+                        Ok(Launch {
+                            options: crate::terminal::SpawnOptions::new("/bin/sh", "/tmp"),
+                            fallback: false,
+                        })
+                    },
+                    Clipboard::memory(),
+                    woken_tx,
+                    answered_tx,
+                    telem_tx,
+                    sys_tx,
+                    Arc::new(|_, _| {}),
+                    Some(Arc::new(client)),
+                );
+                let tab = crate::tab_id::new();
+                let record = Record::from_status(br#"{"session_id":"s"}"#, 0).unwrap();
+                let written = |at: SystemTime| {
+                    write_record(&data, &tab, &record).unwrap();
+                    let file = data.join("context").join(format!("{tab}.json"));
+                    let file = std::fs::File::options().write(true).open(file).unwrap();
+                    file.set_modified(at).unwrap();
+                };
+                let start = || {
+                    sessions
+                        .asker(&tab, "ws", &crate::profiles::Binding::default())
+                        .expect("a rustermd")
+                };
+
+                written(SystemTime::now() - Duration::from_secs(60));
+                start().ready().map(drop).expect("ready");
+                assert_eq!(read_record(&data, &tab), None, "of an earlier shell");
+
+                let late = start();
+                written(SystemTime::now());
+                late.ready().map(drop).expect("ready");
+                assert!(read_record(&data, &tab).is_some(), "of a newer shell");
+
+                move || surface_app::View::new(surface::Node::new(surface::Role::Group, "test"))
+            }
+        });
+        crate::restart_window::set_test_dir(None);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

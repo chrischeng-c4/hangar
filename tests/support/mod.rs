@@ -9,8 +9,8 @@ pub mod fake_claude;
 pub mod slow_app;
 pub mod slow_daemon;
 
-use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rusterm::terminal::SpawnOptions;
@@ -59,10 +59,9 @@ impl Window {
     /// The last one serves all further tabs.
     pub fn tabs(scripts: &[&str]) -> Self {
         let options: Vec<SpawnOptions> = scripts.iter().map(|script| sh(script)).collect();
-        let next = Cell::new(0);
+        let next = AtomicUsize::new(0);
         Self::launching(move || {
-            let index = next.get().min(options.len() - 1);
-            next.set(index + 1);
+            let index = next.fetch_add(1, Ordering::Relaxed).min(options.len() - 1);
             Ok(Launch {
                 options: options[index].clone(),
                 fallback: false,
@@ -73,11 +72,10 @@ impl Window {
     /// Like [`Window::tabs`] with an explicit soft-close `undo_grace`.
     pub fn tabs_with_undo_grace(scripts: &[&str], undo_grace: Duration) -> Self {
         let options: Vec<SpawnOptions> = scripts.iter().map(|script| sh(script)).collect();
-        let next = Cell::new(0);
+        let next = AtomicUsize::new(0);
         Self::launching_with_undo_grace(
             move || {
-                let index = next.get().min(options.len() - 1);
-                next.set(index + 1);
+                let index = next.fetch_add(1, Ordering::Relaxed).min(options.len() - 1);
                 Ok(Launch {
                     options: options[index].clone(),
                     fallback: false,
@@ -87,7 +85,7 @@ impl Window {
         )
     }
 
-    pub fn launching(launch: impl Fn() -> Result<Launch, String> + 'static) -> Self {
+    pub fn launching(launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static) -> Self {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
@@ -98,7 +96,7 @@ impl Window {
 
     /// Like [`Window::launching`] with an explicit soft-close `undo_grace`.
     pub fn launching_with_undo_grace(
-        launch: impl Fn() -> Result<Launch, String> + 'static,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
         undo_grace: Duration,
     ) -> Self {
         let clipboard = Clipboard::memory();
@@ -117,7 +115,10 @@ impl Window {
     }
 
     /// A window that keeps its workspaces in `file`.
-    pub fn keeping(launch: impl Fn() -> Result<Launch, String> + 'static, file: PathBuf) -> Self {
+    pub fn keeping(
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+        file: PathBuf,
+    ) -> Self {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1000., 600., move |wake| {
@@ -128,7 +129,7 @@ impl Window {
 
     /// Like [`Window::keeping`] with an explicit soft-close `undo_grace`.
     pub fn keeping_with_undo_grace(
-        launch: impl Fn() -> Result<Launch, String> + 'static,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
         file: PathBuf,
         undo_grace: Duration,
     ) -> Self {
@@ -149,7 +150,7 @@ impl Window {
 
     /// [`Window::launching`] with a say before the dialog reads a folder.
     pub fn reading(
-        launch: impl Fn() -> Result<Launch, String> + 'static,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
         before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
     ) -> Self {
         let clipboard = Clipboard::memory();

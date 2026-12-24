@@ -3,11 +3,10 @@
 
 mod support;
 
-use std::cell::Cell;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,7 +69,7 @@ impl Window {
 
     fn launching(
         file: Option<PathBuf>,
-        launch: impl Fn() -> Result<Launch, String> + 'static,
+        launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     ) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let socket = PathBuf::from(format!("/tmp/hg-tid-{}-{n}.sock", std::process::id()));
@@ -323,10 +322,9 @@ fn a_reopened_tab_keeps_its_id() {
 
 #[test]
 fn a_shell_that_is_tried_again_keeps_the_id() {
-    let tries = Cell::new(0);
+    let tries = AtomicUsize::new(0);
     let mut window = Window::launching(None, move || {
-        tries.set(tries.get() + 1);
-        match tries.get() {
+        match tries.fetch_add(1, Ordering::Relaxed) + 1 {
             1 => Err("not yet".to_owned()),
             _ => Ok(shell()),
         }
