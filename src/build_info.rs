@@ -73,9 +73,41 @@ pub(crate) fn rush_version() -> Option<String> {
 
     probe(&shell.program)
 }
+/// A program did not answer in time. This says nothing about its version.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Late;
+
+/// How long the app waits for a program or a daemon that answers one question.
+/// A test that is not about time sets [`TEST_LIMIT`] for its own thread, so that
+/// it does not depend on how fast a stand-in gets to run.
+pub(crate) fn limit(usual: Duration) -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = TEST_LIMIT.get() {
+        return limit;
+    }
+    usual
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LIMIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn probe(path: &std::path::Path) -> Option<String> {
-    let line = read_version(path, true, &[]).or_else(|| read_version(path, false, &[]))?;
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+    ask(path).ok().flatten()
+}
+fn ask(path: &std::path::Path) -> Result<Option<String>, Late> {
+    // The second try after a late answer asks for the same: macOS looks at a new
+    // program before its first run, and the line for people has no commit.
+    let json = read_version(path, true, &[]).or_else(|Late| read_version(path, true, &[]))?;
+    let line = match json {
+        Some(line) => Some(line),
+        None => read_version(path, false, &[])?,
+    };
+    Ok(line.and_then(|line| version_of(&line)))
+}
+fn version_of(line: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
         let version = validate(v["version"].as_str()?)?;
         let sha = v["git_sha"].as_str()?;
         if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -92,23 +124,63 @@ pub(crate) fn probe(path: &std::path::Path) -> Option<String> {
     }
     validate(
         line.strip_suffix('\n')
-            .unwrap_or(&line)
+            .unwrap_or(line)
             .strip_prefix("rush ")?,
     )
 }
 /// The commit that the rush at `path` reports, with `-dirty` when it was built
 /// from changed files.
 pub(crate) fn revision(path: &std::path::Path) -> Option<String> {
-    probe(path)?
-        .split_once('@')
-        .map(|(_, commit)| commit.to_owned())
+    ask_revision(path).ok().flatten()
 }
-fn read_version(path: &std::path::Path, json: bool, env: &[(&str, &str)]) -> Option<String> {
+/// As [`revision`], and tells a program that did not answer in time from one
+/// that is not there or names no commit.
+pub(crate) fn ask_revision(path: &std::path::Path) -> Result<Option<String>, Late> {
+    let version = ask(path)?;
+    Ok(version.and_then(|v| v.split_once('@').map(|(_, commit)| commit.to_owned())))
+}
+fn read_version(
+    path: &std::path::Path,
+    json: bool,
+    env: &[(&str, &str)],
+) -> Result<Option<String>, Late> {
+    let Some((mut child, reader)) = start_version(path, json, env) else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + limit(Duration::from_millis(500));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            state => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return if state.is_ok() { Err(Late) } else { Ok(None) };
+            }
+        }
+    }
+    let mut line = Vec::new();
+    match reader.take(1024).read_to_end(&mut line) {
+        // The program has ended, so its answer is complete. Another one still has
+        // the output open: a descendant, or a program that another thread started
+        // before the socket was marked to be closed for it.
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(_) => return Ok(None),
+        Ok(_) => {}
+    }
+    Ok(String::from_utf8(line).ok())
+}
+fn start_version(
+    path: &std::path::Path,
+    json: bool,
+    env: &[(&str, &str)],
+) -> Option<(std::process::Child, UnixStream)> {
     // A wrapper may hang, flood stdout or leave it open in a descendant.
     // A version fits in the socket buffer. Read only after exit, without blocking.
     let (reader, writer) = UnixStream::pair().ok()?;
     reader.set_nonblocking(true).ok()?;
-    let mut child = Command::new(path)
+    let child = Command::new(path)
         .arg("--version")
         .args(json.then_some("--json"))
         .env_clear()
@@ -119,24 +191,7 @@ fn read_version(path: &std::path::Path, json: bool, env: &[(&str, &str)]) -> Opt
         .stdout(OwnedFd::from(writer))
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                status.success().then_some(())?;
-                break;
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut line = String::new();
-    reader.take(1024).read_to_string(&mut line).ok()?;
-    Some(line)
+    Some((child, reader))
 }
 fn validate(version: &str) -> Option<String> {
     // Only display a short version, never arbitrary output or control sequences.
@@ -207,7 +262,8 @@ pub(crate) fn version_json(rush: Option<&str>, rustermd_protocol: u32) -> serde_
 /// does not answer in time, exits with an error or reports no protocol is
 /// `None`.
 pub(crate) fn probe_installed(path: &std::path::Path) -> Option<crate::restart::InstalledBuild> {
-    crate::restart::parse_version(&read_version(path, true, &[(SKIP_RUSH_ENV, "1")])?)
+    let answer = read_version(path, true, &[(SKIP_RUSH_ENV, "1")]).ok()?;
+    crate::restart::parse_version(&answer?)
 }
 
 #[cfg(test)]
@@ -331,13 +387,24 @@ mod revision_tests {
             r#"mkdir "$0.asked" 2>/dev/null && exec sleep 5"#,
             "",
         );
-        assert_eq!(revision(&path), Some("c".repeat(40)));
+        // Only the first answer is late. When the machine is so busy that the next
+        // one is late too, the app asks again, and so does this.
+        let commit = std::iter::repeat_with(|| ask_revision(&path)).find_map(Result::ok);
+        assert_eq!(commit, Some(Some("c".repeat(40))));
+    }
+
+    #[test]
+    fn a_program_that_is_late_is_told_from_one_that_is_not_there() {
+        let path = rush("stuck", "exec sleep 5", "");
+        assert_eq!(ask_revision(&path), Err(Late));
+        assert_eq!(ask_revision(&path.with_extension("gone")), Ok(None));
     }
 
     /// Any program that the app starts at the same moment on another thread can
     /// get a copy of the open output, and keeps it for as long as it runs.
     #[test]
     fn an_answer_counts_while_another_program_holds_the_output_open() {
+        TEST_LIMIT.set(Some(Duration::from_secs(60)));
         let path = rush("held", "", "sleep 5 &");
         assert_eq!(revision(&path), Some("c".repeat(40)));
     }

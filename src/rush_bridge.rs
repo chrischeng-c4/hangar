@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_info::limit;
 use crate::live::SessionId;
 use crate::terminal::SpawnOptions;
 
@@ -582,8 +583,8 @@ fn rpc_roundtrip(runtime_dir: &Path, request: &serde_json::Value) -> io::Result<
 
 fn rpc_roundtrip_uds(sock: &Path, request_line: &str) -> io::Result<String> {
     let stream = UnixStream::connect(sock)?;
-    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(limit(RPC_TIMEOUT)));
+    let _ = stream.set_write_timeout(Some(limit(RPC_TIMEOUT)));
     rpc_on_stream(stream, request_line)
 }
 
@@ -615,7 +616,7 @@ fn rpc_roundtrip_fifo(runtime_dir: &Path, request: &serde_json::Value) -> io::Re
         req_file.write_all(line.as_bytes())?;
     }
 
-    let deadline = Instant::now() + RPC_TIMEOUT;
+    let deadline = Instant::now() + limit(RPC_TIMEOUT);
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 4096];
     let fd = reply_file.as_raw_fd();

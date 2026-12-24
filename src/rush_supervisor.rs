@@ -1,12 +1,24 @@
 // Runs on the single RushBridge polling thread, never on the UI or PTY threads.
 use super::*;
-use crate::build_info::revision;
+use crate::build_info::{ask_revision, limit, Late};
+#[cfg(test)]
+use crate::build_info::{revision, TEST_LIMIT};
 use serde_json::{json, Value};
+
+/// How often the versions are compared.
+const COMPARE: Duration = Duration::from_secs(30);
+/// How soon a program that did not answer in time is asked again. The wait
+/// doubles while it stays silent.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Supervisor {
     pub(super) active_id: String,
     check: Option<Instant>,
+    /// How long after `check` the next one comes.
+    wait: Duration,
+    /// How many times in a row a program did not answer in time.
+    late: u32,
     state: String,
     failed: bool,
 }
@@ -30,7 +42,7 @@ fn start(dir: &Path, path: &Path, sha: &str, candidate: bool) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + limit(Duration::from_secs(5));
     while Instant::now() < until {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
@@ -76,23 +88,44 @@ impl Supervisor {
         }
         if self.failed
             || (s.build["build_id"] == self.active_id.as_str()
-                && self
-                    .check
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30)))
+                && self.check.is_some_and(|t| t.elapsed() < self.wait))
         {
             return self.state.clone();
         }
-        self.active_id = s.build["build_id"].as_str().unwrap_or_default().into();
+        let id = s.build["build_id"].as_str().unwrap_or_default();
+        let known = self.active_id == id && !self.state.is_empty();
+        self.active_id = id.into();
         self.check = Some(Instant::now());
-        self.state = self.check_build(dir, program, s).into();
+        match self.check_build(dir, program, s) {
+            Ok(state) => {
+                self.state = state.into();
+                self.wait = COMPARE;
+                self.late = 0;
+            }
+            // No answer is no state: what was known about this daemon still holds.
+            Err(Late) => {
+                if !known {
+                    self.state = "Unavailable".into();
+                }
+                self.wait = (ASK_AGAIN * 2u32.pow(self.late)).min(COMPARE);
+                self.late = (self.late + 1).min(4);
+            }
+        }
         self.state.clone()
     }
-    fn check_build(&mut self, dir: &Path, program: &Path, s: &TelemetrySnapshot) -> &'static str {
+    /// The state of the daemon, or `Late` when a program did not say in time
+    /// which version it is.
+    fn check_build(
+        &mut self,
+        dir: &Path,
+        program: &Path,
+        s: &TelemetrySnapshot,
+    ) -> Result<&'static str, Late> {
         let Some(old) = s.build["build_id"].as_str() else {
-            return "Restart required";
+            return Ok("Restart required");
         };
-        let Some(new) = revision(program) else {
-            return "Unavailable";
+        let Some(new) = ask_revision(program)? else {
+            return Ok("Unavailable");
         };
         let manifest = fs::read_to_string(program.with_extension("sha")).ok();
         let expected = manifest
@@ -103,42 +136,44 @@ impl Supervisor {
             .is_ok_and(|s| s.starts_with(&format!("Failed {new},")))
         {
             self.failed = true;
-            return "Mismatch";
+            return Ok("Mismatch");
         }
         if expected.is_some_and(|id| id != new) || !s.state_ok {
-            return "Mismatch";
+            return Ok("Mismatch");
         }
         if old == new {
-            return if new.ends_with("-dirty") {
+            return Ok(if new.ends_with("-dirty") {
                 "Mismatch"
             } else {
                 "Synced"
-            };
+            });
         }
         let previous = program.with_extension("previous");
         if expected.is_none()
             || new.ends_with("-dirty")
-            || revision(&previous).as_deref() != Some(old)
             || s.build["state_schema_version"] != 1
+            || ask_revision(&previous)?.as_deref() != Some(old)
         {
-            return "Restart required";
+            return Ok("Restart required");
         }
         if !rpc(dir, "prepare_upgrade", s.daemon_pid) {
-            return "Update pending";
+            return Ok("Update pending");
         }
-        if revision(program).as_deref() != Some(&new)
+        let still = ask_revision(program);
+        if still.as_ref().map(Option::as_ref) != Ok(Some(&new))
             || !rpc(dir, "shutdown_for_upgrade", s.daemon_pid)
         {
             rpc(dir, "cancel_upgrade", s.daemon_pid);
-            return "Update pending";
+            still?;
+            return Ok("Update pending");
         }
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + limit(Duration::from_secs(5));
         while dir.join("daemon.pid").exists() && Instant::now() < until {
             thread::sleep(Duration::from_millis(25))
         }
         if !dir.join("daemon.pid").exists() && start(dir, program, &new, true) {
             self.active_id = new;
-            return "Synced";
+            return Ok("Synced");
         }
         self.failed = true;
         let restored = fetch_status(dir).is_ok_and(|s| s.build["build_id"] == old)
@@ -147,11 +182,7 @@ impl Supervisor {
             dir.join("upgrade-error"),
             format!("Failed {new}, rollback {old}, restored={restored}\n"),
         );
-        if restored {
-            "Mismatch"
-        } else {
-            "Unavailable"
-        }
+        Ok(if restored { "Mismatch" } else { "Unavailable" })
     }
 }
 #[cfg(test)]
@@ -176,10 +207,18 @@ fn real_upgrade_and_rollback() {
     check_handoff(&old, &new, Duration::from_millis(10300));
 }
 
+/// These tests are about the order of a handover, not about how fast a stand-in
+/// gets to run: the limits only end a test that hangs.
+#[cfg(test)]
+fn no_hurry() {
+    TEST_LIMIT.set(Some(Duration::from_secs(60)));
+}
+
 /// Exercise the same supervisor paths on CI without downloading an external build.
 #[cfg(test)]
 #[test]
 fn protocol_handoff_and_rollback() {
+    no_hurry();
     let dir = PathBuf::from(format!("/tmp/hv1-bin-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&dir).unwrap();
     check_handoff(&stand_in(&dir, "a"), &stand_in(&dir, "b"), Duration::ZERO);
@@ -210,22 +249,28 @@ fn a_rush_that_answers_late_changes_no_state_and_is_asked_again_soon() {
         PathBuf::from(mark)
     };
     let soon = Instant::now().checked_sub(Duration::from_secs(3));
+    let usual = || TEST_LIMIT.set(None);
 
+    no_hurry();
     let mut supervisor = Supervisor::default();
     assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
     for program in [&new, &previous] {
         fs::write(late(program), "").unwrap();
         supervisor.check = None;
+        usual();
         let state = supervisor.tick(&dir, &new, &running);
         assert_eq!(state, "Update pending", "{} is late", program.display());
         fs::remove_file(late(program)).unwrap();
+        no_hurry();
     }
 
     // Late at the first question: nothing is known yet.
     let mut supervisor = Supervisor::default();
     fs::write(late(&new), "").unwrap();
+    usual();
     assert_eq!(supervisor.tick(&dir, &new, &running), "Unavailable");
     fs::remove_file(late(&new)).unwrap();
+    no_hurry();
     supervisor.check = soon;
     assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
     fs::remove_dir_all(dir).unwrap();
@@ -264,6 +309,7 @@ exec /usr/bin/python3 -I '{}' {sha} "$@"
 #[cfg(test)]
 #[test]
 fn the_copies_of_the_app_hand_the_daemon_over_and_back() {
+    no_hurry();
     let dir = PathBuf::from(format!("/tmp/hv1-copies-{}", std::process::id()));
     DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let runtime = dir.join("run");
@@ -274,17 +320,7 @@ fn the_copies_of_the_app_hand_the_daemon_over_and_back() {
         let bin = dir.join("bin");
         crate::app_rush::install_bytes(&bytes, &bin, &commit, None, &revision).unwrap()
     };
-    // A busy machine can take longer than one request waits.
-    let status = || {
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            match fetch_status(&runtime) {
-                Ok(status) => return status,
-                Err(error) => assert!(Instant::now() < until, "{error}"),
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    };
+    let status = || fetch_status(&runtime).unwrap();
     assert!(start(&runtime, &copy("a"), &"a".repeat(40), false));
     for name in ["b", "a"] {
         let program = copy(name);
