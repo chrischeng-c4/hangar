@@ -161,6 +161,37 @@ A tab that the window runs and a tab of `rustermd` behave the same.
   - Both `terminal-input` and `terminal-screen` opt into Surface's `translate_command_keys()`. When the IME reports a non-ASCII or unidentified key, macOS supplies the matching key from the last ASCII-capable layout.
   - `Live::key` handles `⌘C` and `⌘V` once. Copy uses the grid selection and paste respects the terminal's bracketed paste mode. Search and dialog fields retain their editor actions. During active composition, the IME owns the keys.
 
+### ⌘V with a picture (`Live::paste`)
+
+Issue [#301](https://github.com/chrischeng-c4/rusterm/issues/301). A terminal can only type text, so a picture cannot go to a program as such. Claude Code takes the picture from the clipboard itself when it gets an **empty bracketed paste** (`ESC[200~ESC[201~`).
+
+| ⌘V, and the clipboard has | What is written |
+|---|---|
+| Text, also when a picture is there too | The text, as before |
+| No text, or an empty text | An empty bracketed paste when the program has bracketed paste on, otherwise nothing |
+| It cannot be read | Nothing, and the log says why |
+
+- **Rusterm does not ask whether there is a picture.** It knows only that there is no text. The program decides what an empty paste means, and it looks at the clipboard itself anyway. So nothing of a picture is read or decoded, on no thread, and no second way to the clipboard is needed beside the one of Surface, which gives text only. The price is that a clipboard without a picture and without text gives an empty paste too. That adds no text in any program that was measured (below).
+- **The program reads the clipboard later than ⌘V.** Rusterm cannot hold a picture back as it holds a text. When the clipboard changes before the program takes the paste, it gets the newer content.
+- A ⌘C that is on its way is the text, as before. When it brings nothing, the clipboard counts as it was at ⌘V, so without a text the empty paste is written. When it fails, nothing is written.
+- In a tab that still starts nothing is kept for a ⌘V without text: only its shell could take it, and a shell has no use for a picture.
+- An empty paste adds no letters, so it does not make a half written line in Codex or Antigravity ([message-and-draft.md](message-and-draft.md)).
+- `⌃V` goes to the program as `0x16`, as before. Claude Code reads a picture with it, and Codex asks for one.
+
+Measured on 2026-12-24, each program in a pseudo terminal of its own, without a message sent. For the runs marked with * the program could not reach the clipboard at all, so the clipboard of the user was not touched. They show whether a program *asks* for a picture (`⌃V` gives an error or a notice then), not what it does with one.
+
+| Program | An empty bracketed paste |
+|---|---|
+| Claude Code 2.1.358, a PNG and no text on the clipboard | `[Image #1]` |
+| Claude Code 2.1.358 * | `Pasting…` for a moment, then nothing. The draft stays, and the next letters are taken |
+| Codex 0.178.0 * | Nothing. It does not ask for the clipboard: `⌃V` says `Failed to paste image: clipboard unavailable`, the empty paste says nothing. So ⌘V brings no picture into Codex, and `⌃V` is the way there; with a picture it was not tried |
+| Antigravity (`agy`) 1.6.0 | **Not known.** Without an account it stops at its sign-in page, and with the settings of the user write-protected it took no keys |
+| `zsh` 5.9, `rush` * | Nothing, also in the middle of a line |
+| `bash` 3.2 of macOS * | It has no bracketed paste, so nothing is written |
+| `vim` of macOS * | The text, the cursor and the undo list stay. In normal mode the last row says `-- INSERT --` until the next command, although the mode is normal |
+
+**A file that was copied in Finder** is not part of this. Its clipboard has a text, the name of the file, so ⌘V types that name without its folder; of several files only the first name, because Surface reads the first text. That is by reading the code, not measured. The full path needs a clipboard that gives files and a rule for quoting paths, and Rusterm has neither: it takes no dropped files today.
+
 ### Claude Code `! <long shell>` Smart Paste (`paste_for_app` / `unwrap_bang_command`)
 
 When pasting text (`⌘V`) or `⌘+Click`-ing a `! <cmd>` block:
