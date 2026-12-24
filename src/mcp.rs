@@ -796,7 +796,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "rusterm_reopen_tab",
-            "description": "Reopen the most recently closed tab across workspaces (LIFO). Revives the live PTY instantaneously if still within the undo grace window, or opens a fresh tab at the original folder and runs 'claude --resume <id>' when a Claude session ID was recorded.",
+            "description": "Reopen the most recently closed tab across workspaces (LIFO). Revives the live PTY instantaneously if still within the undo grace window, or opens a fresh tab at the original folder and runs 'claude --resume <id>' when a Claude session ID was recorded. When the shell did not start, for example because the folder is gone, the tab is open without a shell and 'shell_error' has the reason; the next call takes the next older tab.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

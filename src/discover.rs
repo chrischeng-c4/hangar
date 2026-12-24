@@ -28,7 +28,9 @@ const GUARDED: [&str; 7] = [
 
 /// How long git may work for one command.
 pub(crate) const GIT_LIMIT: Duration = Duration::from_secs(60);
-/// The hook of a worktree that is older than this is done.
+/// A worktree that is younger than this can still have its hook running. An
+/// older one is taken for done: longer than [`GIT_LIMIT`], but `wt new` and git
+/// by hand have no limit, so a very slow hook can still run in it.
 const NEW: Duration = Duration::from_secs(10 * 60);
 
 /// Structural discovery result for a workspace root directory.
@@ -416,6 +418,13 @@ fn existing_worktree(
 /// The git folder that all checkouts of the repository at `checkout` share.
 pub(crate) fn common_git_dir(checkout: &Path) -> Option<PathBuf> {
     resolve_repo_dirs(checkout).map(|(_, common)| common)
+}
+
+/// Whether the worktree is complete, and is taken only when no worktree of its
+/// repository is being made.
+pub(crate) fn is_there_but_new(base_repo: &Path, wt_path: &Path, branch: Option<&str>) -> bool {
+    let there = existing_worktree(base_repo, wt_path, branch);
+    matches!(there, Ok(Some(there)) if is_new(&there))
 }
 
 /// Whether git made the worktree a short time ago. It writes the file `.git`

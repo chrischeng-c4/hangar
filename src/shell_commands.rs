@@ -184,14 +184,21 @@ fn look_and_start(
             .as_deref()
             .ok_or("cannot create worktree without a workspace or cwd path")?;
         let branch = open.branch.as_deref().unwrap_or(name);
-        if let Ok((_, place)) = discover::worktree_target(repo, name, open.layout) {
-            call.exists(format!(
-                "git still works on the worktree {} (branch {branch}); `git worktree list` in {} \
-                 shows it. Check `tab list` before you try again: a second try can make a second \
-                 tab",
-                place.display(),
-                repo.display()
-            ));
+        if let Ok((base, place)) = discover::worktree_target(repo, name, open.layout) {
+            let (path, repo) = (place.display(), repo.display());
+            call.exists(
+                match discover::is_there_but_new(&base, &place, open.branch.as_deref()) {
+                    true => format!(
+                        "the worktree {path} is there. The call waits because a worktree of this \
+                         repository is being made; {NO_TAB_YET}"
+                    ),
+                    false => format!(
+                        "git still works on the worktree {path} (branch {branch}); `git worktree \
+                         list` in {repo} shows it. Check `tab list` before you try again: a second \
+                         try can make a second tab"
+                    ),
+                },
+            );
         }
         let made = discover::ensure_worktree(
             repo,
