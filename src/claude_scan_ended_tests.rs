@@ -86,6 +86,7 @@ fn timed_passes_with_an_ended_tab_read_no_process_table() {
             assert!(scanner.periodic().is_empty(), "{label}");
         }
         assert_eq!(scanner.walks(), 1, "{label}");
+        assert_eq!(value(&a), None, "{label}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -191,6 +192,45 @@ fn an_ended_tab_keeps_its_conversation_while_the_folder_cannot_be_listed() {
     assert_eq!(scanner.periodic(), vec![1]);
     assert_eq!(value(&a), None);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The value and the word to the window belong together: a tab that was changed
+/// and not told would show its old conversation on and on.
+#[test]
+fn a_pass_without_a_process_table_changes_no_tab_and_the_next_one_tells() {
+    let dir = scratch("ended-no-table");
+    let empty = scratch("ended-no-table-empty");
+    fs::write(dir.join("301.json"), br#"{"sessionId":"sess-c"}"#).unwrap();
+    let read = Arc::new(AtomicBool::new(false));
+    let table: Table = {
+        let read = Arc::clone(&read);
+        Arc::new(move || {
+            let edges = vec![(300, 1), (301, 300)];
+            read.load(Ordering::SeqCst)
+                .then_some(edges)
+                .unwrap_or_default()
+        })
+    };
+    let shells = listed(&[(1, 900, ENDED), (2, 901, ENDED), (3, 300, None)]);
+    let scanner = Scanner::new(shells, table);
+    scanner.set_dir(dir.clone());
+    let own = info("own", None);
+    let (a, b, c) = (slot(Some(own.clone())), slot(Some(own.clone())), slot(None));
+    scanner.register(1, Arc::clone(&a));
+    // A folder that needs no table.
+    scanner.register_in(2, Arc::clone(&b), Some(empty.clone()));
+    scanner.register(3, Arc::clone(&c));
+    assert!(scanner.scan().is_empty());
+    assert_eq!((value(&a), value(&b)), (Some(own.clone()), Some(own)));
+    assert!(scanner.unknown(1) && scanner.unknown(2));
+
+    read.store(true, Ordering::SeqCst);
+    let mut told = scanner.periodic();
+    told.sort_unstable();
+    assert_eq!(told, vec![1, 2, 3]);
+    assert_eq!((value(&a), value(&b)), (None, None));
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&empty).unwrap();
 }
 
 /// The end of a real shell reaches the scanner through `rustermd`.
