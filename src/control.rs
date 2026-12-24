@@ -134,6 +134,8 @@ pub(crate) struct Call {
     told: Arc<AtomicBool>,
     /// What exists by now, for the error of a time-out.
     note: Arc<Mutex<String>>,
+    /// Claude Code did not work in the last look before the message was sent.
+    pub(crate) idle: Arc<AtomicBool>,
     /// Dropped when nobody has the call any more.
     work: Arc<OnceLock<InWork>>,
 }
