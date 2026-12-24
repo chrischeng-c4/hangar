@@ -339,3 +339,52 @@ fn a_search_that_is_never_answered_ends_as_a_failure() {
     );
     let _ = std::fs::remove_file(socket);
 }
+
+/// The view stays on its lines, and `rustermd` answers for this tab and others.
+#[test]
+fn a_tab_that_is_scrolled_up_stays_while_a_part_of_the_screen_scrolls() {
+    let socket = PathBuf::from(format!("/tmp/hg-fc-{}-part.sock", std::process::id()));
+    let server = DaemonServer::start(&socket).expect("daemon");
+    let client = DaemonClient::connect(&socket).expect("connect");
+    let open = |script: &str| {
+        let options = sh(script).size(40, 10);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        client.spawn_session(request).expect("spawn").id
+    };
+    let until = |id, title: &str| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let screen = client.snapshot(id).expect("a screen");
+            if screen.title.as_deref() == Some(title) {
+                return screen;
+            }
+            assert!(Instant::now() < deadline, "{title}:\n{}", screen.text());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // A file says when to go on: a key would move the view itself.
+    let go_on = socket.with_extension("go-on");
+    let _ = std::fs::remove_file(&go_on);
+    let id = open(&format!(
+        "i=1; while [ $i -le 15 ]; do echo line$i; i=$((i+1)); done; \
+         printf '\\033]0;ready\\007'; until [ -e {} ]; do sleep 0.02; done; \
+         printf '\\033[3;8r\\033[8;1H'; \
+         i=1; while [ $i -le 2000 ]; do echo part$i; i=$((i+1)); done; \
+         printf '\\033]0;done\\007'; read x",
+        go_on.display()
+    ));
+    until(id, "ready");
+    client.scroll(id, 2).expect("scroll");
+    let before = client.snapshot(id).expect("before");
+    assert_eq!((before.history, before.scroll_offset), (6, 2));
+    std::fs::write(&go_on, "").unwrap();
+    let after = until(id, "done");
+    let _ = std::fs::remove_file(&go_on);
+    assert_eq!((after.history, after.scroll_offset), (6, 2));
+    assert_eq!(after.row_text(0), before.row_text(0));
+    assert_eq!(after.row_text(1), before.row_text(1));
+    let other = open("printf '\\033]0;other\\007'; read x");
+    until(other, "other");
+    server.shutdown();
+    server.join();
+}
