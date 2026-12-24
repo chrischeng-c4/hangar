@@ -296,16 +296,12 @@ fn a_screen_is_read_without_an_allocation_for_each_cell() {
         // The line and the list of cells grow a few times each, and each mark
         // is made and then shared.
         let limit = 100 + 2 * marks;
-        let ways: [(
-            &str,
-            &mut dyn FnMut(&mut RpcConn) -> io::Result<DaemonResponse>,
-        ); 2] = [
-            ("call", &mut |conn| conn.call(&ASK)),
-            ("call_patiently", &mut ask_patiently),
-        ];
-        for (way, ask) in ways {
+        for way in ["call", "call_patiently"] {
             answers.send(line.clone().into_bytes()).unwrap();
-            let (count, answer) = allocations(|| ask(&mut conn));
+            let (count, answer) = allocations(|| match way {
+                "call" => conn.call(&ASK),
+                _ => ask_patiently(&mut conn),
+            });
             let DaemonResponse::Snapshot { snapshot } = answer.unwrap() else {
                 panic!("{name}, {way}: not a screen");
             };
@@ -447,24 +443,30 @@ fn an_answer_that_ends_early_or_is_no_text_is_an_error() {
     assert_eq!(kind(conn.call(&ASK)), io::ErrorKind::InvalidData);
 }
 
-/// The answer read straight into its type.
-#[derive(serde::Deserialize)]
-struct Straight<'a> {
-    kind: &'a str,
-    snapshot: Snapshot,
-}
-
+/// The screen as the window reads it.
 fn straight(line: &str) -> Snapshot {
-    let answer: Straight = serde_json::from_str(line).unwrap();
-    assert_eq!(answer.kind, "snapshot");
-    answer.snapshot
+    match ASK.read_answer(line).unwrap() {
+        DaemonResponse::Snapshot { snapshot } => snapshot,
+        other => panic!("not a screen: {other:?}"),
+    }
 }
 
+/// The screen read as the enum, as it was before (#314).
 fn tagged(line: &str) -> Snapshot {
     match serde_json::from_str(line).unwrap() {
         DaemonResponse::Snapshot { snapshot } => snapshot,
         other => panic!("not a screen: {other:?}"),
     }
+}
+
+/// The whole question as it was before (#314), on a connection that stays.
+fn asked_as_the_enum(conn: &mut RpcConn, id: SessionId) -> Snapshot {
+    let mut question = serde_json::to_vec(&DaemonRequest::Snapshot { id }).unwrap();
+    question.push(b'\n');
+    conn.writer.write_all(&question).unwrap();
+    let mut line = String::new();
+    conn.reader.read_line(&mut line).unwrap();
+    tagged(line.trim())
 }
 
 /// The median and the 90 % value of the time of a step.
@@ -524,6 +526,7 @@ fn measure_the_answer_with_a_screen() {
     let printed = socket.with_extension("screen");
     let server = DaemonServer::start(&socket).unwrap();
     let client = DaemonClient::connect(&socket).unwrap();
+    let mut before = RpcConn::connect(&socket).unwrap();
     for (name, made_up) in [
         ("120x40", plain(120, 40)),
         ("200x60", plain(200, 60)),
@@ -556,15 +559,18 @@ fn measure_the_answer_with_a_screen() {
         let other = straight(&line);
 
         let load_before = load();
-        let mut times: [Times; 5] = Default::default();
-        let [whole, tag, typed, write, compare] = &mut times;
+        let mut times: [Times; 6] = Default::default();
+        let [whole_tag, whole, tag, typed, write, compare] = &mut times;
         for round in 0..300 {
-            whole.of(|| client.snapshot(id).unwrap());
             // Neither of the two always goes first.
             if round % 2 == 0 {
+                whole_tag.of(|| asked_as_the_enum(&mut before, id));
+                whole.of(|| client.snapshot(id).unwrap());
                 tag.of(|| tagged(&line));
                 typed.of(|| straight(&line));
             } else {
+                whole.of(|| client.snapshot(id).unwrap());
+                whole_tag.of(|| asked_as_the_enum(&mut before, id));
                 typed.of(|| straight(&line));
                 tag.of(|| tagged(&line));
             }
@@ -578,6 +584,7 @@ fn measure_the_answer_with_a_screen() {
         );
         println!("  allocations: enum {by_tag}, straight {by_type}, whole question {question}");
         let names = [
+            "whole question, read as enum",
             "whole question",
             "read as enum",
             "read straight",

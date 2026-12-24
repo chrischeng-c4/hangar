@@ -320,7 +320,7 @@ impl RpcConn {
                 concat!(crate::names::daemon!(), " closed RPC connection"),
             ));
         }
-        serde_json::from_str(line.trim())
+        req.read_answer(line.trim())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
@@ -382,7 +382,12 @@ impl RpcConn {
                 Err(err) => go_on(err, true)?,
             }
         }
-        serde_json::from_slice(&line).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        match std::str::from_utf8(&line) {
+            Ok(line) => req.read_answer(line),
+            // Says where it is no text.
+            Err(_) => serde_json::from_slice(&line),
+        }
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 

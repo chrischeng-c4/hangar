@@ -80,7 +80,7 @@ So the answer to the question for a screen, and only that one, is read straight 
 
 - What is sent does not change. A `rustermd` that already runs, such as one of 0.8.1, needs nothing new.
 - Both ways to ask do this: the readers of the window, and the queue of a tab that looks before it types.
-- Fields that this version does not know are skipped, as before. One difference: what is inside such a field is not looked at any more. Before, a number like `1e999`, half of a surrogate pair or more than 128 levels in there made the whole answer an error. `rustermd` never writes these.
+- Fields that this version does not know are skipped, as before. One difference: what is inside such a field is not looked at any more. Before, a number like `1e999`, half of a surrogate pair or a very deep nesting (128 levels, counted from the start of the line) in there made the whole answer an error. `rustermd` never writes these.
 
 `src/daemon_answer_tests.rs` counts the allocations, compares every kind of answer and thousands of broken lines with the reading in two steps, and has the measurement (`measure_the_answer_with_a_screen`, not part of the suite).
 
