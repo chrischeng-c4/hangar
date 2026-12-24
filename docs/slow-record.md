@@ -1,0 +1,72 @@
+# The record of slow moments
+
+Rusterm writes one line when the window, a key or a picture was late (#296). It is always on, because a stall that comes now and then cannot be caught from outside: a request over the control socket sees only the window's thread, and a sample sees only its own few seconds.
+
+## Where it is and how to read it
+
+`slow.jsonl` in the data folder of the channel, next to `workspaces.json` (`~/Library/Application Support/rusterm/` or `rusterm-preview/`). One JSON object in each line, the newest last. At 256 KB the file becomes `slow.1.jsonl`, which replaces the one before it, so the two never take more than 512 KB. Only the user can read them. Both can be deleted at any time.
+
+```sh
+tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
+```
+
+```json
+{"at":"2026-12-24T16:20:57.123+08:00","stage":"turn","ms":312,"load":74.2,"parts":{"control tab.list":250,"view":40},"rest":22}
+{"at":"2026-12-24T16:20:58.004+08:00","stage":"key to rustermd","ms":420,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417}
+{"at":"2026-12-24T16:20:58.301+08:00","stage":"key to picture","ms":717,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417,"program":20,"reader":260,"window":17}
+{"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
+```
+
+`at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
+
+**`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `parts` has up to four names with the most time, each without the parts inside it:
+
+| Name | What it is |
+| --- | --- |
+| `control <method>` | A command over the control socket. A method that Rusterm does not know is `control other`. |
+| `tab news` | Output, a report or another state of a tab. |
+| `answer`, `start of a tab`, `back from a thread` | Results of work that ran on another thread. |
+| `metrics`, `telemetry`, `hive`, `pull request` | News of these parts of the window. |
+| `save`, `layout for rustermd` | The look whether something has to be kept. The writing is on other threads. |
+| `key` | What a key or a typed text does in the terminal. |
+| `view` | The build of the view. |
+| `lock` | The wait for a lock that another thread held. |
+| `rest` | Everything else: layout, drawing and handing over the frame in Surface, macOS itself, and what has no name here yet. |
+
+**`key to rustermd`**: from a key to the answer of `rustermd` that its bytes are written. `before` is the time from the key press, as macOS stamped it, until the terminal got the key. `queue` is the wait for what was typed before, `rustermd` the time until the answer.
+
+**`key to picture`**: from a key to the first build of the view with a screen that was read after the key arrived. `program` is the time until the program printed something, `reader` until the new screen was read from `rustermd`, `window` until the view was built with it. A late key has both lines. A large `program` means that the program in the tab was slow, not Rusterm.
+
+**`tab to picture`**: from the change to a tab until the view was built with its current screen.
+
+A stage for the frame itself, with `gpu` and `drawable`, follows with the hook of chrischeng-c4/surface#614.
+
+## What it cannot say
+
+- Whether the picture reached the screen. Both `picture` stages end when the view is built. What Surface does after that, and a GPU or a display that is late, needs a hook there (chrischeng-c4/surface#614). A window that stands still without any line here points to that.
+- For a key, the picture is the first new screen after it. A program that prints all the time gives one at once, whether or not it is the echo.
+- A key after which the program prints nothing for 2 s has no `key to picture` line. That is a password, or a program that ignores the key.
+- While one key of a tab is measured, the next ones are not. The wheel, the pointer and pasted text are not measured.
+- Keys and tabs are measured only in tabs of `rustermd`, which is what the app uses.
+- A time while the Mac slept does not count: the clock stands still. Nothing is written for a moment in which nobody could see the window: hidden, minimized, fully covered, on another Space, with the screen locked or the display asleep. macOS slows such an app down. Measurements that were open then are dropped.
+
+## What is never in it
+
+Only numbers and names from a fixed list in the code. No text or title of a tab, no key, no path, no conversation id, no name of a workspace. The type of a line has no place for a text that is made at run time.
+
+## How it works
+
+`src/slow_record.rs` has all of it. The limit is 100 ms for each stage.
+
+- **A turn** is measured by an observer of the run loop (`CFRunLoopObserver`), so it also covers what Surface and macOS do, without a hook in them. It starts after the wait and ends before the next one, behind the observer of winit, which draws there. winit registers its own observer when the event loop is made, before the window, and equal ones run in the order in which they were registered. The end of one run of the loop is not the end of a turn: AppKit handles an event after it. A dialog of macOS runs a loop inside the turn. Each of its turns counts for itself, and what began before it counts only from there.
+- **Parts** are guards on the stack (`part("view")`). On a thread without a turn they do nothing. The lock of the readers is tried first, so a free one costs nothing more.
+- **Keys and tabs** have one small record in the mirror of each tab. The window, the queue and the reader each write their time into it. A key is found again by counting: the queue carries out its changes in order, so the key is done when as many changes are done as were put in up to it.
+- **Writing** is on a thread of its own behind a queue of 64 lines. When it is full, lines are dropped and counted. So a disk that does not answer costs lines and never time of the window.
+- **Hidden** is read at the end of each turn (`NSApplication.occlusionState`). A change of it wakes the loop, so the value is current.
+- **Locked** is asked by the thread that writes (`CGSessionCopyCurrentDictionary`, `CGDisplayIsAsleep`), because the answer can take some milliseconds. A line that began before the last moment in which the screen was found locked is dropped too.
+
+## Tests
+
+`tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a turn that waits. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, the size of the files, and a disk that does not answer (a named pipe that nobody reads). The cost of a frame is compared with and without the record in a test that is ignored by default.
+
+No test opens a real window or locks the screen, so the order behind the observer of winit is read from its source (0.30.13), and what macOS says of a hidden window and a locked screen is not tested.

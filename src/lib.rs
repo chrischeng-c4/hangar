@@ -96,6 +96,10 @@ pub mod rush_bridge;
 mod sample;
 mod sessions;
 mod shell_commands;
+#[doc(hidden)]
+pub mod slow_record;
+#[cfg(test)]
+mod slow_record_tests;
 pub mod sort;
 pub mod start_claude;
 #[cfg(test)]
