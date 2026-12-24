@@ -125,6 +125,8 @@ pub(crate) mod counted {
         pub(crate) static READS: Cell<usize> = const { Cell::new(0) };
         /// Maps from a process to its children built.
         pub(crate) static MAPS: Cell<usize> = const { Cell::new(0) };
+        /// Tables of all processes of this Mac read.
+        pub(crate) static TABLES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(what: &'static std::thread::LocalKey<Cell<usize>>) {
@@ -164,8 +166,14 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
     if folder.files.is_empty() {
         return None;
     }
-    let tree = Children::of(&list_pid_ppid()).under(shell_pid);
-    match detect(&folder, &tree, &process_args, &mut Transcripts::default()) {
+    shown_under(&folder, shell_pid, &list_pid_ppid())
+}
+
+/// [`for_process_tree_in`] with the session files and a process table that was
+/// read after them.
+fn shown_under(folder: &Folder, shell_pid: u32, table: &[(u32, u32)]) -> Option<ClaudeSessionInfo> {
+    let tree = Children::of(table).under(shell_pid);
+    match detect_in_table(folder, &tree, &process_args, &mut Transcripts::default()) {
         Detection::Found(info) => Some(info),
         Detection::Unsure(before) => before,
         _ => None,
@@ -179,8 +187,9 @@ pub(crate) enum Detection {
     Found(ClaudeSessionInfo),
     /// No Claude Code session runs under the shell.
     Gone,
-    /// A session file of the shell's tree exists but cannot be read, so
-    /// nothing is known: whatever was known before still holds.
+    /// A session file of the shell's tree exists but cannot be read, or the
+    /// process that has its id now cannot be shown to be the one that wrote it,
+    /// so nothing is known: whatever was known before still holds.
     Unknown,
     /// Claude runs in the terminal, and its conversation is elsewhere and
     /// cannot be told. It has the one the terminal had before, if any.
@@ -251,7 +260,7 @@ pub(crate) fn detect_trees(
                 } else if nothing {
                     Detection::Gone
                 } else {
-                    detect(folder, &children.under(shell), &args, transcripts)
+                    detect_in_table(folder, &children.under(shell), &args, transcripts)
                 }
             })
             .collect(),
@@ -351,6 +360,25 @@ pub(crate) struct Folder {
     files: HashMap<u32, Result<Option<SessionFile>, ()>>,
     /// The folder is there and cannot be listed: nothing is known.
     unreadable: bool,
+    /// What is asked about the start of a process once the table is read.
+    starts: Starts,
+}
+
+/// When the process with an id started, in seconds since 1970. `None` when it
+/// cannot be asked.
+pub(crate) type Starts = Arc<dyn Fn(u32) -> Option<i64> + Send + Sync>;
+
+/// Asks the processes of this Mac.
+#[cfg(not(test))]
+pub(crate) fn starts() -> Starts {
+    Arc::new(process_start)
+}
+
+/// The tables of tests name processes that this Mac does not have: nothing is
+/// said against these, unless a test does.
+#[cfg(test)]
+pub(crate) fn starts() -> Starts {
+    Arc::new(|pid| process_start(pid).or(Some(0)))
 }
 
 impl Folder {
@@ -382,9 +410,16 @@ impl Folder {
                 .join("projects"),
             files: pids.into_iter().map(|pid| (pid, read(pid))).collect(),
             unreadable,
+            starts: starts(),
         };
         files.0.insert(sessions_dir.to_owned(), kept);
         folder
+    }
+
+    /// This folder, with another way to ask for the start of a process.
+    pub(crate) fn asking(mut self, starts: &Starts) -> Self {
+        self.starts = Arc::clone(starts);
+        self
     }
 
     /// Whether there is no session file.
@@ -421,6 +456,14 @@ impl Folder {
             }
         }
         Some(found)
+    }
+
+    /// Whether the process that has `pid` now can be the one that wrote `file`.
+    /// The id can have been free when the file was read, or since the table was.
+    fn wrote(&self, pid: u32, file: &SessionFile) -> bool {
+        (self.starts)(pid)
+            .and_then(|start| u64::try_from(start).ok())
+            .is_some_and(|start| !is_of_before(&file.path, Some(&file.json), start))
     }
 
     /// Whether the terminal of `pid` shows a conversation that cannot be told.
@@ -481,6 +524,8 @@ pub(crate) fn opened_session(args: &[String]) -> Option<String> {
 /// One `<pid>.json`, as far as it matters here. The fields beside the id are
 /// not documented: one that is missing or of another form counts as absent.
 struct SessionFile {
+    path: PathBuf,
+    json: Arc<Value>,
     info: ClaudeSessionInfo,
     started_at: u64,
     /// A job of the background service, which belongs to no process tree.
@@ -551,6 +596,7 @@ fn session_file(
         return Err(());
     };
     Ok(Some(SessionFile {
+        path: path.to_owned(),
         info: ClaudeSessionInfo {
             id: id.to_owned(),
             name: text("name").map(str::to_owned),
@@ -564,6 +610,7 @@ fn session_file(
         spare: json
             .get("spare")
             .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))),
+        json,
     }))
 }
 
@@ -764,6 +811,31 @@ fn detect(
     args: &dyn Fn(u32) -> Vec<String>,
     transcripts: &mut Transcripts,
 ) -> Detection {
+    detect_if(folder, tree, args, transcripts, &|_, _| true)
+}
+
+/// As [`detect`], for a tree from the process table. The table and the session
+/// files are not of one moment, so the process whose file is taken is asked
+/// again.
+fn detect_in_table(
+    folder: &Folder,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Detection {
+    let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
+    detect_if(folder, tree, args, transcripts, &wrote)
+}
+
+/// As [`detect`]. Nothing is known when `wrote` does not hold for the process
+/// whose file is taken.
+fn detect_if(
+    folder: &Folder,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+    wrote: &dyn Fn(u32, &SessionFile) -> bool,
+) -> Detection {
     let mut own: Option<((u64, usize), u32, &SessionFile)> = None;
     let mut helpers = Vec::new();
     let mut unreadable = false;
@@ -785,6 +857,10 @@ fn detect(
     }
     if let Some((_, pid, file)) = own {
         let resumed = opened_session(&args(pid));
+        // After its arguments, so that these are of the same process.
+        if !wrote(pid, file) {
+            return Detection::Unknown;
+        }
         let found = |info: ClaudeSessionInfo| {
             Detection::Found(ClaudeSessionInfo {
                 resumed: resumed.clone(),
@@ -981,9 +1057,13 @@ pub(crate) fn mac_start() -> Option<u64> {
 /// written, but only from before the start of the Mac: these are not exact, and
 /// a conversation that runs must not count as gone.
 fn of_an_earlier_process(path: &Path, json: Option<&Value>, pid: u32) -> bool {
-    let Some(start) = process_start(pid).and_then(|s| u64::try_from(s).ok()) else {
-        return false;
-    };
+    process_start(pid)
+        .and_then(|start| u64::try_from(start).ok())
+        .is_some_and(|start| is_of_before(path, json, start))
+}
+
+/// [`of_an_earlier_process`] for a process that started at `start`.
+fn is_of_before(path: &Path, json: Option<&Value>, start: u64) -> bool {
     if let Some(written) = json.and_then(|j| j["procStart"].as_str()) {
         return !crate::old_install::same_start(written, start * 1_000_000);
     }
@@ -1147,6 +1227,8 @@ fn pairs(answer: &[u8], asker: &Asker, answers: impl Fn(u32) -> bool) -> Option<
 
 /// Lists `(pid, ppid)` for the living processes of this user.
 pub(crate) fn list_pid_ppid() -> Vec<(u32, u32)> {
+    #[cfg(test)]
+    counted::add(&counted::TABLES);
     list_from(process_table())
 }
 
@@ -2018,6 +2100,229 @@ mod tests {
         assert_eq!(for_process_tree_in(0, &dir), None);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// No Mac gives a process an id this high: it is free when the files are
+    /// read, and the test says what has it when the table is read.
+    const SHELL: u32 = 300_100;
+    const TERMINAL: u32 = 300_101;
+    const COMMAND: u32 = 300_102;
+    const HELPER: u32 = 300_103;
+    const JOB: u32 = 300_111;
+    /// A second in 2023, and one long after it.
+    const THEN: i64 = 1_700_000_000;
+    const LATER: i64 = 1_800_000_000;
+
+    /// `procStart` of a process that started at `second`.
+    fn written_at(second: i64) -> String {
+        crate::old_install::ps_time(u64::try_from(second).unwrap() * 1_000_000)
+    }
+
+    /// The session files of one terminal, loaded while its id is free.
+    fn loaded_while_free(label: &str, body: &str) -> (PathBuf, Folder) {
+        let dir = claude_folder(label, &[(TERMINAL, body)], &[]);
+        let folder = Folder::load(&dir);
+        (dir, folder)
+    }
+
+    /// The shell runs the terminal, which runs all others of `under`.
+    fn look(folder: &Folder, under: &[u32]) -> (Option<Vec<Detection>>, Option<ClaudeSessionInfo>) {
+        let mut table = vec![(SHELL, 1), (TERMINAL, SHELL)];
+        table.extend(under.iter().map(|pid| (*pid, TERMINAL)));
+        let found = detect_trees_in(
+            &[SHELL],
+            folder,
+            || table.to_vec(),
+            |_| Vec::new(),
+            &mut Transcripts::default(),
+        );
+        (found, shown_under(folder, SHELL, &table))
+    }
+
+    fn unknown() -> (Option<Vec<Detection>>, Option<ClaudeSessionInfo>) {
+        (Some(vec![Detection::Unknown]), None)
+    }
+
+    #[test]
+    fn a_process_that_got_the_id_after_the_files_were_read_takes_no_conversation() {
+        // A killed Claude left the file. Its id is free when the files are
+        // read, and a command of the tab has it when the table is read.
+        let by_start = format!(
+            r#"{{"sessionId":"old","procStart":"{}"}}"#,
+            written_at(THEN)
+        );
+        // Without `procStart`: from before the start of the Mac.
+        let by_age = r#"{"sessionId":"old","startedAt":1000000000001}"#;
+        for (label, body) in [("race-start", by_start.as_str()), ("race-age", by_age)] {
+            let (dir, mut folder) = loaded_while_free(label, body);
+            folder.starts = Arc::new(|_| Some(LATER));
+            assert_eq!(look(&folder, &[]), unknown(), "{body}");
+            fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_asked_gives_no_conversation() {
+        let body = r#"{"sessionId":"old","parkedJobId":"gone"}"#;
+        let (dir, mut folder) = loaded_while_free("race-unasked", body);
+        folder.starts = Arc::new(|_| None);
+        assert_eq!(look(&folder, &[]), unknown());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_ended_process_that_is_still_in_the_table_gives_no_conversation() {
+        // Asked as outside of tests.
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = ended.id();
+        ended.wait().unwrap();
+        let dir = claude_folder("race-ended", &[(pid, r#"{"sessionId":"old"}"#)], &[]);
+        let mut folder = Folder::load(&dir);
+        folder.starts = Arc::new(process_start);
+        let found = detect_trees_in(
+            &[pid],
+            &folder,
+            || vec![(pid, 1)],
+            |_| Vec::new(),
+            &mut Transcripts::default(),
+        );
+        assert_eq!(found, Some(vec![Detection::Unknown]));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_process_that_wrote_the_file_keeps_its_conversation() {
+        let body = format!(
+            r#"{{"sessionId":"own","procStart":"{}"}}"#,
+            written_at(THEN)
+        );
+        let (dir, mut folder) = loaded_while_free("race-own", &body);
+        folder.starts = Arc::new(|_| Some(THEN));
+        let own = info("own", None);
+        assert_eq!(
+            look(&folder, &[]),
+            (Some(vec![Detection::Found(own.clone())]), Some(own))
+        );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_the_terminal_of_the_tab_is_asked_again_and_its_job_is_found() {
+        let dir = claude_folder(
+            "race-job",
+            &[
+                (TERMINAL, r#"{"sessionId":"fg-a","parkedJobId":"aaaa"}"#),
+                (
+                    JOB,
+                    r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","name":"job"}"#,
+                ),
+                (HELPER, r#"{"sessionId":"p","entrypoint":"sdk-cli"}"#),
+            ],
+            &["bg-a"],
+        );
+        transcript(
+            dir.as_path(),
+            "fg-a",
+            &[said("user"), moved("fg-a", "bg-a")],
+        );
+        let mut folder = Folder::load(&dir);
+        folder.starts = Arc::new(|pid| (pid == TERMINAL).then_some(THEN));
+        let job = info("bg-a", Some("job"));
+        assert_eq!(
+            look(&folder, &[HELPER, JOB]),
+            (Some(vec![Detection::Found(job.clone())]), Some(job))
+        );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_that_moved_is_not_followed_for_another_process() {
+        let dir = claude_folder(
+            "race-moved",
+            &[(TERMINAL, r#"{"sessionId":"fg-a"}"#), (JOB, JOB_A)],
+            &["bg-a"],
+        );
+        // One that can be followed, and one that cannot be told.
+        for last in [moved("fg-a", "bg-a"), r#"{"type":"continued-in"}"#.into()] {
+            transcript(&dir, "fg-a", &[said("user"), last]);
+            let mut folder = Folder::load(&dir);
+            assert_ne!(look(&folder, &[]), unknown());
+            folder.starts = Arc::new(|_| None);
+            assert_eq!(look(&folder, &[]), unknown());
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_doubt_about_the_newest_file_does_not_give_an_older_one() {
+        let old = format!(
+            r#"{{"sessionId":"old","startedAt":2,"procStart":"{}"}}"#,
+            written_at(THEN)
+        );
+        let own = r#"{"sessionId":"own","startedAt":1}"#;
+        let dir = claude_folder("race-two", &[(TERMINAL, own), (COMMAND, &old)], &[]);
+        let mut folder = Folder::load(&dir);
+        folder.starts = Arc::new(|_| Some(LATER));
+        assert_eq!(look(&folder, &[COMMAND]), unknown());
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_look_at_this_mac_reads_one_table_and_asks_one_process_again() {
+        // This process is the shell and has a file, and so has its child.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let (own, helper) = (std::process::id(), child.id());
+        let dir = claude_folder(
+            "one-table",
+            &[
+                (own, r#"{"sessionId":"own"}"#),
+                (helper, r#"{"sessionId":"p","entrypoint":"sdk-cli"}"#),
+            ],
+            &[],
+        );
+        let tables = || counted::TABLES.with(std::cell::Cell::get);
+        let mut folder = Folder::load(&dir);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        folder.starts = Arc::new(move |pid| {
+            seen.lock().unwrap().push(pid);
+            process_start(pid)
+        });
+        let before = tables();
+        let found = detect_trees_in(
+            &[own],
+            &folder,
+            list_pid_ppid,
+            |_| Vec::new(),
+            &mut Transcripts::default(),
+        );
+        let (read, asked) = (tables() - before, asked.lock().unwrap().clone());
+        let before = tables();
+        let again = for_process_tree_in(own, &dir);
+        let read_again = tables() - before;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(found, self::found("own"));
+        assert_eq!((read, asked), (1, vec![own]));
+        assert_eq!((again, read_again), (Some(info("own", None)), 1));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_guard_of_a_resume_still_takes_a_doubtful_terminal_as_one() {
+        // It has no table of a tab: a terminal in doubt stays in doubt.
+        let (dir, mut folder) = loaded_while_free("race-guard", r#"{"sessionId":"fg"}"#);
+        transcript(
+            dir.as_path(),
+            "fg",
+            &[r#"{"type":"continued-in"}"#.to_owned()],
+        );
+        folder.starts = Arc::new(|_| None);
+        assert!(folder.unsure(TERMINAL, &|_| Vec::new(), &mut Transcripts::default()));
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -30,6 +30,7 @@ A build with debug assertions counts the requests that this thread makes, and th
 | Tab writer (`tab-input`) | 1 for each tab with work, ends 2 s after its queue is empty | Sends the queue of one tab in order |
 | Layout, Auto-Ask switches | 1 each while there is something to send | Sends the newest value; values in between are skipped |
 | Control worker | 1 for each command that has to wait | `tab read`, `tab send`, `tab open` and so on |
+| `awake` | 1 | Tells macOS while there is work, so that a hidden window is not held back ([app-nap](app-nap.md)) |
 
 Two screen readers, so that the tab the user switches to is fetched also while the answer for the tab before is late. A tab has at most one fetch on its way.
 

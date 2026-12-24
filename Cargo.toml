@@ -10,7 +10,7 @@ base64 = "0.22"
 security-framework = "3.7"
 zeroize = "1.9"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle", "NSProcessInfo"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView",
     "NSSecureTextField", "NSTextField", "NSResponder", "NSWorkspace",

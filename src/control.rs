@@ -8,6 +8,7 @@
 //! - Response: `{"id":1,"ok":true,"result":{...}}\n`
 //!   or `{"id":1,"ok":false,"error":"..."}\n`
 
+use crate::awake::InWork;
 use crate::names::APP;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
@@ -16,7 +17,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -120,9 +121,16 @@ pub(crate) struct Call {
     told: Arc<AtomicBool>,
     /// What exists by now, for the error of a time-out.
     note: Arc<Mutex<String>>,
+    /// Dropped when nobody has the call any more.
+    work: Arc<OnceLock<InWork>>,
 }
 
 impl Call {
+    /// The window stays awake until the caller and the window are done.
+    pub(crate) fn keep(&self, work: InWork) {
+        let _ = self.work.set(work);
+    }
+
     /// Called before the first thing that cannot be taken back. `false`: the
     /// caller has given up, so nothing may be done.
     pub(crate) fn begin(&self) -> bool {
