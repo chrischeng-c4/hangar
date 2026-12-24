@@ -3958,10 +3958,22 @@ fn while_starting(
         h.settle_starts(sessions);
     });
     let free = state.with(|h| {
-        !h.shown_is_starting() && !h.has_modal_open() && !h.filter_focused.get() && !h.search_open
+        !h.shown_is_starting()
+            && !h.has_modal_open()
+            && !h.filter_focused.get()
+            && (!h.search_open || sessions.start_has_keyboard.get())
     });
     if before && free {
         sessions.focus(state.with(Rusterm::shown_live));
+    }
+    // `show` had no terminal yet to search in.
+    let found = state.with(|h| {
+        let arrived = before && !h.shown_is_starting() && h.search_open;
+        let live = sessions.live(h.shown_live().filter(|_| arrived)?)?;
+        Some(live.set_search(&h.search_query))
+    });
+    if let Some(found) = found {
+        set_state.update(|h| h.search_match = found);
     }
 }
 
@@ -5560,6 +5572,9 @@ fn perform_close_workspace(set_state: WriteSignal<Rusterm>, ui: &Ui, index: usiz
     let mut to_close = Vec::new();
     set_state.update(|rusterm| {
         to_close = rusterm.close_workspace(index);
+        if let Some(sessions) = ui {
+            sessions.drop_kept_of_closed(rusterm);
+        }
     });
     if let Some(sessions) = ui {
         for id in to_close {
@@ -5587,6 +5602,9 @@ fn open_search((_, set_state): Shared, ui: &Ui, focus: &FocusQueue) -> Action {
         if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
             let matched = live.set_search(&query);
             set_state.update(|rusterm| rusterm.search_match = matched);
+        }
+        if let Some(sessions) = &ui {
+            sessions.start_has_keyboard.set(false);
         }
         if !telemetry_open {
             focus_node(&focus, "terminal-search-input");
@@ -7091,6 +7109,7 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        sessions.drop_kept(&session.tab_id, None);
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
             snapshot_live_session(&mut session, sessions);

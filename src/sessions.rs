@@ -297,6 +297,9 @@ pub(crate) struct Sessions {
     on_the_way: Arc<()>,
     /// What is typed in new tabs before their shells run, by tab id.
     pub(crate) kept: RefCell<std::collections::HashMap<String, crate::typed_ahead::Kept>>,
+    /// The keyboard went to a shown tab that has no shell yet, and the user has
+    /// not gone to the search bar since.
+    pub(crate) start_has_keyboard: Cell<bool>,
     /// How a thread gets something done in the window.
     way_back: RefCell<Option<Sender<OnWindow>>>,
     /// What goes on when a tab has its shell, in the order it began to wait.
@@ -552,6 +555,7 @@ impl Sessions {
             looked: RefCell::default(),
             on_the_way: Arc::default(),
             kept: RefCell::default(),
+            start_has_keyboard: Cell::new(false),
             way_back: RefCell::default(),
             waiting: RefCell::default(),
         }
@@ -1624,6 +1628,7 @@ impl Sessions {
         if self.background_request.get() {
             return;
         }
+        self.start_has_keyboard.set(id.is_none());
         let Some(id) = id else {
             self.focus_node(crate::typed_ahead::FIELD);
             return;

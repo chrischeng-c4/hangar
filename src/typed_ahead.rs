@@ -19,7 +19,7 @@ use crate::names::CLI;
 use crate::sessions::Sessions;
 use crate::terminal::{KeyboardFlags, INPUT_LIMIT};
 use crate::view::V;
-use crate::{Program, Session, Status};
+use crate::{Program, Rusterm, Session, Status};
 
 /// The field that has the keyboard while a new tab starts.
 pub(crate) const FIELD: &str = "starting-input";
@@ -143,6 +143,12 @@ impl Sessions {
         }
     }
 
+    /// A workspace has gone with its tabs.
+    pub(crate) fn drop_kept_of_closed(&self, rusterm: &Rusterm) {
+        let mut kept = self.kept.borrow_mut();
+        kept.retain(|tab_id, _| rusterm.place_of(tab_id).is_some());
+    }
+
     pub(crate) fn drop_all_kept(&self, why: &'static str) {
         for (_, mut kept) in self.kept.borrow_mut().drain() {
             kept.why = why;
@@ -183,7 +189,9 @@ fn keep_key(sessions: &Rc<Sessions>, tab_id: &str, press: &KeyPress) -> Option<A
 }
 
 /// The nodes that take the keyboard while a new tab starts.
-pub(crate) fn keys_view(sessions: &Rc<Sessions>, tab_id: &str) -> [V; 2] {
+/// `on_press` gives the keyboard to the field: an input method writes only
+/// into a text field.
+pub(crate) fn keys_view(sessions: &Rc<Sessions>, tab_id: &str, on_press: Action) -> [V; 2] {
     let fill = Insets::all(0.);
     let screen = Node::new(Role::Group, "Terminal screen")
         .id(SCREEN)
@@ -193,6 +201,7 @@ pub(crate) fn keys_view(sessions: &Rc<Sessions>, tab_id: &str) -> [V; 2] {
         .styled(Style::default().absolute(fill));
     let (of, id) = (Rc::clone(sessions), tab_id.to_owned());
     let screen = View::new(screen)
+        .on_press_then_focus(on_press, FIELD)
         .translate_command_keys()
         .on_key(move |press: &KeyPress| {
             if let Some(act) = keep_key(&of, &id, press) {

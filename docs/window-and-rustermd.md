@@ -125,7 +125,9 @@ A window without `rustermd` starts the shell at once, in the window, as before: 
 The terminal area of a starting tab takes the keyboard. In a tab that has no conversation to resume, a key, committed text of an input method and ⌘V are kept in the order in which they came. When the shell is there, they go into the queue of the tab before anything else that waits for it, such as a `tab send` or the line of `--cmd`, so they are not lost, not typed twice and not typed out of order. The keys are encoded then, with the modes of the program that reads them.
 
 - ⌘V takes the clipboard as it is when it is pressed. A ⌘C that is on its way counts as it does in a running tab.
-- A composition of an input method is not drawn while the tab starts, only its result is kept, in its place between the keys. A composition goes on when the shell arrives: the terminal is shown, the input field of the start stays, unseen, until the terminal takes its first key, and the committed text goes into the shell once. The keyboard moves to the terminal when the composition has ended. A composition also goes on when another starting tab is shown, and its text goes to the tab that is shown then, as keys do. With a running tab shown it ends, as between two running tabs.
+- A composition of an input method is not drawn while the tab starts, only its result is kept, in its place between the keys. A composition goes on when the shell arrives: the terminal is shown, the input field of the start stays, unseen, until the terminal takes its first key, and the committed text goes into the shell once. The keyboard moves to the terminal when the composition has ended. A composition also goes on when another starting tab is shown, and its text goes to the tab that is shown then, as keys do. With a running tab shown it ends, as between two running tabs. Surface does not tell the app when a composition has ended, so this field cannot go earlier; until the first key a screen reader finds two fields named `Terminal input`.
+- A click on the starting tab gives the keyboard back to its field.
+- With the search bar open the new tab has the keyboard too, and its terminal gets it when the shell arrives, with the open query searched in it. When the user opens or clicks the search bar while the tab starts, the keyboard stays there.
 - Other shortcuts act on the window as usual. Nothing that is kept is shown before the shell shows it.
 - At most `INPUT_LIMIT` (16 MB) is kept for a tab, as in its queue. More is refused and written to the log.
 - A tab that resumes a conversation takes no keys, as for #217: a key before the resume line would stop the resume. This is so for a reopened Claude tab, and for *Try again* in a saved Claude tab whose shell did not start.
@@ -136,7 +138,8 @@ Kept input is not saved. Whenever it is dropped, one line goes to the log with t
 | While a tab starts | What happens |
 |---|---|
 | The tab is closed with ⌘W | The kept input is dropped. The shell is closed when it arrives, as for #217. The conversation of a resuming tab stays in the list of closed tabs, and ⌘⇧T starts it with a new shell |
-| Its workspace is closed, or its profile is removed | The same. A tab with a shell that is on its way counts as in use when a profile is removed |
+| It is closed by a command, or with its workspace | The same |
+| Its profile is to be removed | The removal is refused: a tab with a shell that is on its way counts as in use |
 | The tab or its workspace is moved or renamed | The answer finds the tab by its id, so nothing changes |
 | Another tab or profile is shown | The keys that follow go to that one. The kept input stays with its tab and is typed when its shell is there; the answer does not take the keyboard |
 | Two or more new tabs one after the other | Each has its own start and its own kept input |
