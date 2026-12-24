@@ -31,6 +31,19 @@ fn showing(text: &str) -> Window {
     window(&format!("{}echo READY; read x", print(text)))
 }
 
+/// Runs `script` when the terminal has the size of the window. It starts with
+/// another one, so a script that reads the size at once can get that.
+fn sized(script: &str) -> Window {
+    let mut window = window(&format!(
+        "stty -echo; echo READY; read x; printf '\\033[H\\033[2J'; {script}"
+    ));
+    window.enter();
+    window.see("SIZED");
+    window.settle(Duration::from_millis(100));
+    window.draw();
+    window
+}
+
 /// What the box says to a screen reader, and what it draws, line by line.
 fn shown(window: &Window) -> Option<String> {
     if !window.has(BOX) {
@@ -289,9 +302,9 @@ fn a_file_is_shown_decoded_and_opens_as_a_path_in_the_text_does() {
 fn the_box_is_below_the_link_or_above_it_at_the_bottom_and_all_of_it_is_there() {
     let long = format!("https://example.org/{}end", "0123456789/".repeat(30));
     let short = "https://example.org/short";
-    let mut window = window(&format!(
+    let mut window = sized(&format!(
         "{}n=$(($(stty size | cut -d' ' -f1) - 3)); \
-         i=0; while [ $i -lt $n ]; do echo; i=$((i + 1)); done; echo READY; printf '%b' '{}'; read x",
+         i=0; while [ $i -lt $n ]; do echo; i=$((i + 1)); done; echo SIZED; printf '%b' '{}'; read x",
         print(&osc(&long, "at the top")),
         osc(&long, "at the bottom"),
     ));
@@ -389,9 +402,9 @@ fn a_link_whose_text_is_its_address_has_an_underline_and_no_box() {
 #[test]
 fn a_long_address_that_claude_code_breaks_opens_whole_from_both_rows() {
     let whole = "https://example.com/team/project/pull/112/files?diff=unified&w=1&page=2";
-    let mut window = window(&format!(
+    let mut window = sized(&format!(
         "c=$(stty size | cut -d' ' -f2); printf \"%$((c - 51))s\" ''; {}printf '  '; {}\
-         echo READY; read x",
+         echo SIZED; read x",
         print(&osc(
             whole,
             "https://example.com/team/project/pull/112/files?dif"
