@@ -170,10 +170,21 @@ pub trait Processes {
     fn args(&self, pid: u32) -> Option<Vec<String>>;
     /// The program file of `pid`.
     fn program(&self, pid: u32) -> Option<PathBuf>;
+    /// When `pid` started, in microseconds since 1970. `None` when that is not
+    /// known, also when no such process is there.
+    fn start(&self, pid: u32) -> Option<u64> {
+        let list = self.list()?;
+        known_start(list.iter().find(|p| p.pid == pid)?)
+    }
     /// Waits before a file is read again.
     fn pause(&self, time: Duration) {
         std::thread::sleep(time);
     }
+}
+
+/// The start of `process`, which the system does not say of one of another user.
+fn known_start(process: &Process) -> Option<u64> {
+    Some(process.started_us).filter(|&at| at > 0)
 }
 
 /// What a process of the old program does, by its first argument.
@@ -1110,6 +1121,8 @@ impl MacProcesses {
 
 impl Processes for MacProcesses {
     fn list(&self) -> Option<Vec<Process>> {
+        #[cfg(test)]
+        claude_session::counted::add(&claude_session::counted::TABLES);
         // All ids, also those of other users, for which `list_pid_ppid` of
         // `claude_session` has nothing.
         // SAFETY: a null buffer asks for the count only.
@@ -1128,6 +1141,11 @@ impl Processes for MacProcesses {
 
     fn args(&self, pid: u32) -> Option<Vec<String>> {
         Some(claude_session::process_args(pid)).filter(|args| !args.is_empty())
+    }
+
+    /// Without the list of all processes.
+    fn start(&self, pid: u32) -> Option<u64> {
+        known_start(&self.one(pid)?)
     }
 
     fn program(&self, pid: u32) -> Option<PathBuf> {
