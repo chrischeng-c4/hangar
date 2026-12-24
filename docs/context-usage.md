@@ -47,6 +47,7 @@ They are summed over all main answers of the conversation file:
 - **Input** is `input_tokens` + `cache_creation_input_tokens`; **output** is `output_tokens`. Input read from the cache is left out, because every request reads the whole conversation again. Input written to the cache counts: Claude Code writes nearly all new input to the cache. In a real file of 7,662 answers `input_tokens` alone was 17 thousand and the cache writes 18.5 million, so without them the number would say nothing.
 - **Subagents are not in it.** Their answers are in files of their own.
 - **Whole or nothing.** The file is read from its start in steps of at most 32 MiB, and after that only what was added. No total is shown until the end was reached once. There is also no total for a file over 1 GiB, for a line over 16 MiB, or when a whole line of an answer cannot be read, because the sum would be partial. A last line without its line end is not counted yet. A file that became shorter or was replaced is read again from its start.
+- **Little is kept.** After a step only the sums, the tokens of each answer and the start of a last line without its line end stay in memory. The buffer of the step is given back: it can be as large as the step, and what was read of 16 conversations or a few more is kept ([#321](https://github.com/chrischeng-c4/rusterm/issues/321)).
 
 ### 1.4 What the cost covers
 
@@ -182,7 +183,8 @@ All tests use a stand-in for `claude` and made-up files. No test reads the real 
 | `--settings` reaches Claude only with the switch on | `settings_argument_on_off`, `a_new_tab_gets_the_plugin_when_on_and_nothing_when_off`, `the_settings_of_the_tab_reach_claude` (`wt new`), `claude_shim_lets_only_the_status_line_through`, `an_api_key_profile_has_one_settings_argument`. The part of Rush is tested in Rush | unit and integration |
 | Record matches the tab | `record_of_other_session_ignored`, `a_changed_record_changes_the_row`, `a_new_shell_drops_the_record_of_the_last_one` | unit |
 | Cost and effort (approved design) | `record_takes_only_the_allowed_fields`, `cost_words_are_an_estimate`, `no_cost_is_never_guessed`, `model_without_effort_shows_only_its_name`, `cost_and_token_rows_without_the_status_line` | unit and window |
-| Totals of the conversation | `totals_count_each_answer_once`, `totals_leave_out_cache_reads_and_subagents`, `totals_grow_with_the_file`, `totals_are_whole_or_nothing`, `totals_start_again_for_a_shorter_file` | unit |
+| Totals of the conversation | `totals_count_each_answer_once`, `totals_leave_out_cache_reads_and_subagents`, `totals_grow_with_the_file`, `totals_are_whole_or_nothing`, `totals_start_again_for_a_shorter_file`, `totals_start_again_for_a_file_cut_in_an_unfinished_line`, `totals_count_an_answer_across_two_steps`, `totals_read_only_what_was_added` | unit |
+| Memory of the totals | `totals_keep_no_read_buffer`; `tests/window_memory.rs` counts the bytes of the window for each conversation | unit, window |
 | No conversation text is kept | `record_has_only_allowed_fields` | unit |
 | A test reads nothing of the user (#183) | `a_window_without_the_folders_reads_and_removes_nothing` | window |
 | `docs/inspector.md` describes it | This file, linked from sections 1.1 and 8 of `docs/inspector.md` | review |

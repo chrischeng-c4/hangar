@@ -88,6 +88,18 @@ When the subscription fails, the window tries again after 1 s, for as long as it
 | `⌘+Click` on a link or a file | Does nothing while the old screen of a tab that was just shown is in view. |
 | Search | The answer already comes from another thread. The jump to a match becomes a request with a later answer, and an answer for an older query is dropped. |
 
+### How the answer with a screen is read (#314)
+
+An answer of `rustermd` is one line of JSON, an object whose `kind` says what it is. Serde reads such an enum in two steps: first the whole object into a buffer of its own, then the type out of the buffer. For most answers that costs nothing. A screen has one object for each cell, and the buffer made 12,025 allocations for a plain screen of 200x60 where 16 are enough, and took about half of the time of reading.
+
+So the answer to the question for a screen, and only that one, is read straight into its type first. If that does not succeed for whatever reason (an error answer, another kind, a line that is broken or cut), the same line is read as every other answer is, and that result counts. An answer that is not a screen therefore means what it always meant, with the same error text.
+
+- What is sent does not change. A `rustermd` that already runs, such as one of 0.8.1, needs nothing new.
+- Both ways to ask do this: the readers of the window, and the queue of a tab that looks before it types.
+- Fields that this version does not know are skipped, as before. One difference: what is inside such a field is not looked at any more. Before, a number like `1e999`, half of a surrogate pair or a very deep nesting (128 levels, counted from the start of the line) in there made the whole answer an error. `rustermd` never writes these.
+
+`src/daemon_answer_tests.rs` counts the allocations, compares every kind of answer and thousands of broken lines with the reading in two steps, and has the measurement (`measure_the_answer_with_a_screen`, not part of the suite).
+
 ## Keys (part 2, first pull request)
 
 Each tab has one queue for everything that changes it: keys, pastes, mouse reports, text of control commands, size, scrolling, clearing, the acknowledgement, and the checked line of the resume guard. One writer sends them one after the other and waits for each answer. So the order is the order in which the window took them, across all these kinds.
