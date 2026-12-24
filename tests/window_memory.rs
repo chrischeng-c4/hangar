@@ -18,9 +18,9 @@ static HEAP: heap::Counting = heap::Counting;
 const TABS: usize = 2;
 /// The size of each conversation file.
 const FILE: usize = 6 << 20;
-/// What a tab may add: its terminal and its screens, the view, and the numbers
-/// of the conversation. The file is several times as large.
-const MOST: usize = 2 << 20;
+/// What one more conversation may keep: its numbers, and what the view needs for
+/// them. The file is several times as large.
+const MOST: usize = 1 << 20;
 
 /// A conversation with answers and, between them, what the tools said.
 fn conversation() -> String {
@@ -87,10 +87,14 @@ fn a_conversation_that_was_looked_at_keeps_only_its_numbers() {
     let talks = home.join(".claude/projects/-work");
     std::fs::create_dir_all(&talks).unwrap();
     let mut window = window(&home);
-    let mut held = Vec::new();
+    // Both tabs run before anything is counted: a terminal has memory of its own.
     for n in 0..TABS {
         window.press(&format!("session-{n}"));
         window.wait("Claude in the tab", |w| w.has("inspector-status"));
+    }
+    let mut held = Vec::new();
+    for n in 0..TABS {
+        window.press(&format!("session-{n}"));
         // After the start, as Claude writes it.
         std::fs::write(talks.join(format!("talk-{n}.jsonl")), conversation()).unwrap();
         window.wait("the tokens of the conversation", |w| {
