@@ -145,8 +145,14 @@ fn put(row: &mut [Cell], column: usize, cell: Cell) {
 }
 
 impl Composed {
-    /// Draws `composition` over `screen`, from the cell `start` on.
-    pub fn over(screen: &CellGrid, composition: &Composition, start: (u16, u16)) -> Self {
+    /// Draws `composition` over `screen`, from the cell `start` on. A program
+    /// that has `ended` takes no keys and gets no cursor.
+    pub fn over(
+        screen: &CellGrid,
+        composition: &Composition,
+        start: (u16, u16),
+        ended: bool,
+    ) -> Self {
         let (columns, rows) = (screen.columns(), screen.rows());
         let column = u32::from(start.0).min(columns - 1);
         let first = u32::from(start.1).min(rows - 1);
@@ -211,7 +217,7 @@ impl Composed {
         // cursor is drawn.
         let cursor = shown(text.cursor).unwrap_or((columns - 1, rows - 1));
         // Without a place from the input method there is no cursor.
-        let drawn = composition.selection.map(|_| {
+        let drawn = composition.selection.filter(|_| !ended).map(|_| {
             if text.cursor == text.end {
                 draw(cursor, blank());
             }

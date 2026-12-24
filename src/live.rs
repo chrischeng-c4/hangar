@@ -2233,7 +2233,10 @@ impl Live {
                 }),
         );
         if command_actions {
-            for (idx, row) in overlay_rows(&shown).into_iter().enumerate() {
+            for (idx, row) in overlay_rows(&shown, composed.as_ref())
+                .into_iter()
+                .enumerate()
+            {
                 if let Some(row) = row {
                     let block = &shown.bang_blocks[idx];
                     children.push(self.bang_overlay_view(idx, block, row, &shown));
@@ -2279,6 +2282,7 @@ impl Live {
             shown.grid.as_ref()?,
             composition.as_ref()?,
             start,
+            shown.snapshot.exit.is_some(),
         ))
     }
 
@@ -2623,14 +2627,21 @@ const OVERLAY_REACH: f32 = 92.;
 
 /// Where the buttons of each block go so that they cover no text: `Some(None)`
 /// on the block, `Some(Some(row))` on a free row beside it, `None` nowhere.
-fn overlay_rows(shown: &Shown) -> Vec<Option<Option<u16>>> {
+fn overlay_rows(shown: &Shown, composed: Option<&Composed>) -> Vec<Option<Option<u16>>> {
     let size = shown.snapshot.size;
     let reach = (OVERLAY_REACH / shown.cell.width).ceil() as u16;
     let first = usize::from(size.columns.saturating_sub(reach));
     let free = |row: u16| {
+        let blank = |character| matches!(character, ' ' | '\0');
         shown.snapshot.row(row)[first..]
             .iter()
-            .all(|cell| matches!(cell.character, ' ' | '\0'))
+            .all(|cell| blank(cell.character))
+            // Text that is being composed is not covered either.
+            && composed.is_none_or(|composed| {
+                composed.grid.row(row.into())[first..]
+                    .iter()
+                    .all(|cell| blank(cell.character))
+            })
     };
     let mut taken = Vec::new();
     shown

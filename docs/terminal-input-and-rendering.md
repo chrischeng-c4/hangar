@@ -154,7 +154,7 @@ A tab that the window runs and a tab of `rustermd` behave the same.
   - Printable `Option+<key>` is left to the macOS keyboard layout (`encode_with_modes` returns `None` so `on_input` commits the layout character).
   - `Option+Left` / `Option+Right` emit `\x1bb` / `\x1bf` (when not in `application_cursor` / `kitty_keyboard`); `Option+Backspace` emits `\x1b\x7f`; `Option+Enter` emits `\x1b\r` (or `\x1b[13;{p}u` in Kitty mode).
 - **`terminal-screen` focus recovery (`on_key` in `src/live.rs`)**:
-  - Clicking `terminal-screen` gives focus to the hidden `terminal-input` (`Role::TextInput`) positioned at the terminal cursor so macOS IME candidate windows appear at the exact cursor cell.
+  - Clicking `terminal-screen` gives focus to the hidden `terminal-input` (`Role::TextInput`) positioned at the terminal cursor so macOS IME candidate windows appear at the exact cursor cell. While text is composed they appear at the part that is changing, see "Text being composed".
   - If keyboard focus ever lands on `terminal-screen` itself (e.g. via Tab traversal or window restore), its `on_key` handler captures both control/special keys and plain `Space`/`Character` presses, forwards them to the PTY, and immediately calls `live.focus()` to restore focus to `terminal-input`.
 - **Copy and paste with Zhuyin (`src/live.rs`)**
   - A focused text field reserves clipboard chords. The hidden terminal editor has no selection of its own, so window shortcuts alone cannot copy the grid.
@@ -169,8 +169,8 @@ While an input method composes, for example Zhuyin, Rusterm draws the text in th
 
 - **Cells** are those of the terminal (`unicode-width`): a Chinese character or a Zhuyin symbol (U+3105–U+312F) takes two, a Latin letter or a space one, and a tone mark `ˊ ˇ ˋ ˙` one. A mark without a width stays with the letter before it.
 - **Look**: the composed cells are opaque, with the terminal foreground and a thin underline. The part that the input method names with a range has the selection colour behind it and a thick underline in the cursor colour.
-- **Cursor**: the cursor of the terminal, with the shape that the program set, at the place that the input method names, or at the start of the range when it names one. The program's cursor is hidden meanwhile. When the program hides its cursor, as agent interfaces do, the cursor of the composition is a block. When the input method names no place, there is no cursor.
-- **Covered text**: the composition covers what the program drew under it, and so does its cursor behind the last character. Nothing is moved or sent. A wide character of the program that loses one half is not drawn.
+- **Cursor**: the cursor of the terminal, with the shape that the program set, at the place that the input method names, or at the start of the range when it names one. The program's cursor is hidden meanwhile. When the program hides its cursor, as agent interfaces do, the cursor of the composition is a block. When the input method names no place, there is no cursor, and macOS is told no new place for the candidate window. A program that has ended gets no cursor either.
+- **Covered text**: the composition covers what the program drew under it, and so does its cursor behind the last character. Nothing is moved or sent. A wide character of the program that loses one half is not drawn. The buttons of a `! <cmd>` block move away from the text as they do from output.
 - **End of line**: it wraps to the next row from the left edge. A wide character that does not fit leaves the last cell blank. When it would pass the last row, the whole block is drawn higher by the rows that are missing. When the text is longer than the screen, the row of the cursor stays in view.
 - **Candidate window**: macOS draws it, at the start of the part that is changing. That is the start of the range. When the input method names only a cursor, it is the start of the text in the row of the cursor, as rows a and d of the artboard show.
 - **Confirm, cancel, change of tab**: only the confirmed text is sent. Cancel or a change of tab leaves nothing.
@@ -182,6 +182,7 @@ Limits:
 - The characters stay in place after Enter when the program echoes them where its cursor is. A program that lays out its own input box can wrap a long line at another place.
 - Between Enter and the echo of the program the text is not drawn, because only the program knows where it goes.
 - A program that filled a row to its last cell has its cursor still on that cell. The text then starts on it, and after Enter the program goes on in the next row.
+- A program that set an underline as its cursor: inside the part with the thick underline the two have the same colour, so the cursor is hard to see there.
 - When the view is in the history and the cursor is not in it, the text is at the top left of the terminal.
 - A cursor on the second half of a wide character counts as one on the character, so the text starts one cell further left than its echo. A mark without a width at the very start gets a cell of its own here; the program puts it on the letter before the cursor. Neither is expected with a real input method.
 
