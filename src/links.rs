@@ -341,6 +341,42 @@ fn address_at(snapshot: &Snapshot, cwd: &Path, row: u16, column: u16) -> Option<
     }
 }
 
+/// Where a link of the program's own goes, when its text says something else.
+/// The window shows `shown`, and a click opens that same string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Destination {
+    shown: String,
+    is_file: bool,
+}
+
+impl Destination {
+    pub fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.is_file
+    }
+
+    pub fn target(&self) -> LinkTarget {
+        if self.is_file {
+            LinkTarget::File {
+                path: PathBuf::from(&self.shown),
+                line: None,
+                column: None,
+            }
+        } else {
+            LinkTarget::Url(self.shown.clone())
+        }
+    }
+}
+
+/// The one string that is shown and opened for `uri`, or `None` when it is
+/// refused. Whether a file exists is not known here.
+pub(crate) fn destination(_uri: &str) -> Option<Destination> {
+    None
+}
+
 /// The OSC 8 link whose run is `index`, when the window may open it: the text
 /// of the link is the address itself. The destination is not shown yet, so a
 /// link with any other text is not opened.
@@ -2469,6 +2505,193 @@ mod tests {
             underlines(40, 8, root, &osc(long, long)),
             ["https://a.example/0123456789012345678901|234567890123456789"]
         );
+    }
+
+    /// The shown string is what the program that opens is given, for every
+    /// destination that is accepted.
+    #[test]
+    fn an_accepted_destination_is_shown_as_it_is_opened() {
+        let long = format!("https://a.example/{}", "x".repeat(2000));
+        for (uri, wanted) in [
+            ("https://a.example", "https://a.example"),
+            (
+                "http://a.example:8080/x?y=1&z=%2F#w",
+                "http://a.example:8080/x?y=1&z=%2F#w",
+            ),
+            ("https://127.0.0.1:3000/", "https://127.0.0.1:3000/"),
+            ("http://[::1]:3000/", "http://[::1]:3000/"),
+            ("http://localhost", "http://localhost"),
+            ("https://a_b.a-b.example?q", "https://a_b.a-b.example?q"),
+            ("https://xn--fsq.example/", "https://xn--fsq.example/"),
+            (long.as_str(), long.as_str()),
+            // An at sign after the host names no user.
+            ("https://a.example/@me?m=a@b", "https://a.example/@me?m=a@b"),
+            (
+                "https://a.example/中?中#中",
+                "https://a.example/%E4%B8%AD?%E4%B8%AD#%E4%B8%AD",
+            ),
+            (
+                "https://a.example/\u{202e}gpj",
+                "https://a.example/%E2%80%AEgpj",
+            ),
+            (
+                "https://a.example/a\u{200b}b",
+                "https://a.example/a%E2%80%8Bb",
+            ),
+            ("https://a.example/a\u{a0}b", "https://a.example/a%C2%A0b"),
+            (
+                "https://a.example/<\">^`{|}",
+                "https://a.example/%3C%22%3E%5E%60%7B%7C%7D",
+            ),
+        ] {
+            let to = destination(uri).unwrap_or_else(|| panic!("{uri:?} is refused"));
+            assert_eq!(to.shown(), wanted);
+            assert!(to.shown().bytes().all(|b| b.is_ascii_graphic()), "{uri:?}");
+            assert_eq!(to.target(), LinkTarget::Url(to.shown().to_owned()));
+            assert!(!to.is_file());
+        }
+        for (uri, wanted) in [
+            ("file:///etc/hosts", "/etc/hosts"),
+            ("file://localhost/etc/hosts", "/etc/hosts"),
+            ("file:///a%20b/%E4%B8%AD.md", "/a b/中.md"),
+            ("file:///a/中.md", "/a/中.md"),
+            ("file:///a/100%25%3F%23.md", "/a/100%?#.md"),
+            ("file:///network.txt", "/network.txt"),
+            ("file:///home/net/x", "/home/net/x"),
+        ] {
+            let to = destination(uri).unwrap_or_else(|| panic!("{uri:?} is refused"));
+            assert_eq!(to.shown(), wanted);
+            let path = PathBuf::from(to.shown());
+            let (line, column) = (None, None);
+            assert_eq!(to.target(), LinkTarget::File { path, line, column });
+            assert!(to.is_file());
+        }
+    }
+
+    #[test]
+    fn a_destination_that_could_deceive_is_refused() {
+        for (why, uris) in [
+            ("over a limit", vec![""]),
+            (
+                "another scheme",
+                vec![
+                    "ftp://a.example/",
+                    "javascript:alert(1)",
+                    "ssh://a.example",
+                    "mailto:a@b.example",
+                    "x-man-page://ls",
+                    "HTTPS://a.example",
+                    "//a.example",
+                    "a.example",
+                    "/etc/hosts",
+                    "https:a.example",
+                    "https:/a.example",
+                ],
+            ),
+            (
+                "no host",
+                vec![
+                    "https://",
+                    "https:///a.example",
+                    "https://?a.example",
+                    "https://:80/",
+                ],
+            ),
+            (
+                "a user name",
+                vec![
+                    "https://good.example@evil.example",
+                    "https://a:b@evil.example/",
+                    "https://@evil.example/",
+                ],
+            ),
+            (
+                "a host that is not plain ASCII",
+                vec![
+                    "https://ex\u{430}mple.org/",
+                    "https://中.example/",
+                    "https://a\u{200b}.example/",
+                    "https://\u{202e}elpmaxe.a/",
+                    "https://\u{5d0}.example/",
+                    "https://good.example\u{3002}evil.example/",
+                    "https://good.example\u{2215}evil.example/",
+                    "https://good.example%2eevil.example/",
+                    "https://good.example%00.evil.example/",
+                ],
+            ),
+            (
+                "a backslash, a blank or a control character",
+                vec![
+                    "https://good.example\\.evil.example/",
+                    "https://a.example/a\\b",
+                    "https://a.example/a b",
+                    "https://a.example/a\nb",
+                    "https://a.example/a\u{7f}",
+                    "https://a.example/a\tb",
+                    "file:///a b",
+                    "file:///a\\b",
+                    "file:///a\nb",
+                ],
+            ),
+            (
+                "another host",
+                vec![
+                    "file://a.example/etc/hosts",
+                    "file://127.0.0.1/etc/hosts",
+                    "file://localhost.a/x",
+                ],
+            ),
+            (
+                "no absolute path",
+                vec![
+                    "file://",
+                    "file://localhost",
+                    "file:etc/hosts",
+                    "file:/etc/hosts",
+                ],
+            ),
+            (
+                "a part that is no path",
+                vec!["file:///a?b", "file:///a#L4"],
+            ),
+            ("not UTF-8", vec!["file:///a%FF", "file:///a%E4%B8"]),
+            (
+                "no escape",
+                vec!["file:///a%", "file:///a%2", "file:///a%zz", "file:///a%+1"],
+            ),
+            (
+                "a character that is not seen",
+                vec![
+                    "file:///a%00",
+                    "file:///a%0Ab",
+                    "file:///a%1Bb",
+                    "file:///a%E2%80%AEb",
+                    "file:///a%E2%80%8Bb",
+                    "file:///a%C2%A0b",
+                    "file:///a%20",
+                    "file:///a\u{202e}b",
+                    "file:///a%C2%85b",
+                ],
+            ),
+            (
+                "a path that can ask a server",
+                vec![
+                    "file:///net/a.example/x",
+                    "file:///Network/x",
+                    "file:////net/a.example",
+                    "file:///./net/a",
+                    "file:///NET/a",
+                    "file:///%6Eet/a",
+                    "file:///net",
+                    "file:///etc/../net/a",
+                    "file:///System/Volumes/Data/net/a",
+                ],
+            ),
+        ] {
+            for uri in uris {
+                assert_eq!(destination(uri), None, "{why}: {uri:?}");
+            }
+        }
     }
 
     /// Text right against a link of the program: the link opens nothing. A
