@@ -116,7 +116,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// The window closes. In-process programs (both active and soft-closed/parked)
 /// are told to end before any is waited for, so that ones that ignore SIGHUP
 /// cost half a second together, not each. When backed by `rustermd`, dropping
-/// detaches cleanly without sending SIGHUP.
+/// detaches cleanly without sending SIGHUP; only closed tabs end.
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.flush();
@@ -793,16 +793,30 @@ impl Sessions {
             .count()
     }
 
-    /// The window is about to end: waits once until `rustermd` has what was
-    /// typed, the tabs that were closed and the last layout, for
-    /// [`LAST_WORDS`] at the most.
+    /// Ends the terminal of a tab that the window before this one had closed.
+    /// It waits, as the first layout does.
+    pub(crate) fn end_closed(&self, id: SessionId) -> std::io::Result<()> {
+        match &self.daemon {
+            Some(daemon) => daemon.client.close_session(id),
+            None => Err(std::io::ErrorKind::NotConnected.into()),
+        }
+    }
+
+    /// The window is about to end: ends the closed tabs, which nobody can
+    /// reopen after it, and waits once until `rustermd` has that, what was
+    /// typed and the last layout, for [`LAST_WORDS`] at the most.
     pub(crate) fn flush(&self) {
         let Some(daemon) = &self.daemon else { return };
         if self.flushed.replace(true) {
             return;
         }
         let end = Instant::now() + LAST_WORDS;
-        for live in self.all_live().iter().chain(&self.all_parked_live()) {
+        for (tab, _) in std::mem::take(&mut *self.parked.borrow_mut()).into_values() {
+            if let Tab::Running { live, .. } = tab {
+                self.end(live);
+            }
+        }
+        for live in self.all_live() {
             live.transport().flush(end);
         }
         for live in self.closing.take() {

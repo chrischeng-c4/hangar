@@ -20,6 +20,7 @@ mod claude_scan;
 pub mod claude_session;
 mod claude_tab;
 pub mod cli;
+mod closed_tabs;
 pub(crate) mod context_usage;
 #[cfg(test)]
 mod context_usage_tests;
@@ -1909,7 +1910,7 @@ impl Rusterm {
     /// restores exact workspace ordering, selection, and live session IDs.
     fn daemon_layout(&self) -> DaemonLayout {
         DaemonLayout {
-            snapshot: serde_json::to_value(self.saved()).ok(),
+            snapshot: self.snapshot(),
             selected: self.selected,
             workspaces: self
                 .profiles
@@ -1988,16 +1989,21 @@ impl Rusterm {
             .collect();
         for desk in &mut self.profiles {
             for tab in desk.workspaces.iter_mut().flat_map(|w| &mut w.sessions) {
-                // The daemon's record of the tab comes first.
-                let id = by_id
-                    .values()
-                    .find(|i| i.tab_id.as_deref() == Some(tab.tab_id.as_str()))
-                    .map(|i| i.id)
-                    .or_else(|| slots.get(&tab.tab_id).copied());
-                let Some(info) = id.and_then(|id| by_id.get(&id)).copied().filter(|i| {
+                let fits = |i: &&daemon::SessionInfo| {
                     i.binding.profile_id == desk.profile.id
                         && i.binding.auth_source == tab.auth_source
-                }) else {
+                };
+                // The daemon's record of the tab comes first. Of two terminals
+                // with its id, the tab showed the one that the layout names.
+                let slot = slots.get(&tab.tab_id).copied();
+                let info = by_id
+                    .values()
+                    .copied()
+                    .filter(|i| i.tab_id.as_deref() == Some(tab.tab_id.as_str()))
+                    .filter(fits)
+                    .max_by_key(|i| (Some(i.id) == slot, i.exit.is_none(), i.id))
+                    .or_else(|| by_id.get(&slot?).copied().filter(fits));
+                let Some(info) = info else {
                     continue;
                 };
                 by_id.remove(&info.id);
@@ -2041,8 +2047,25 @@ impl Rusterm {
                     self.profiles.push(p);
                     self.profiles.len() - 1
                 });
+            let mut attached = sessions.attach_existing(info);
+            let mut tabs = self
+                .profiles
+                .iter()
+                .flat_map(|p| &p.workspaces)
+                .flat_map(|w| &w.sessions);
+            // A tab id names one tab.
+            if let Some(tab) = tabs.find(|tab| tab.tab_id == attached.tab_id) {
+                let other = tab
+                    .live
+                    .map_or_else(|| "none".to_owned(), |id| id.to_string());
+                eprintln!(
+                    "{CLI}: terminal {} has the tab id {} of another tab (terminal {other}); \
+                     it is shown as a tab with a new id",
+                    info.id, tab.tab_id
+                );
+                attached.tab_id = tab_id::new();
+            }
             let list = &mut self.profiles[index].workspaces;
-            let attached = sessions.attach_existing(info);
             if let Some(ws) = list.iter_mut().find(|w| w.name == info.workspace) {
                 // A daemon that keeps no tab ids: the file's tab in the same folder.
                 if by_folder && info.tab_id.is_none() {
@@ -3268,7 +3291,10 @@ fn window(
             .map(restart_window::tab_ids)
             .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
-        let daemon_status = sessions.daemon_status();
+        let mut daemon_status = sessions.daemon_status();
+        if let Some(status) = &mut daemon_status {
+            closed_tabs::end(status, kept.as_ref(), |id| sessions.end_closed(id));
+        }
         let mut rusterm = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
             Rusterm::reattach_from_daemon(&status, &sessions, kept.as_ref())
         } else {

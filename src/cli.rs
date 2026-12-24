@@ -137,6 +137,7 @@ pub enum HelpTopic {
     Pipeline,
     Agent,
     Tty,
+    Restart,
     Worktree,
     Workspace,
     Tab,
@@ -571,7 +572,13 @@ pub fn parse_command(
     match sub {
         "help" | "--help" | "-h" => Some(parse_help(rest)),
         "version" | "--version" | "-V" => Some(parse_version(rest)),
-        "restart" => Some(Ok(Command::Restart)),
+        "restart" => Some(match rest {
+            [] => Ok(Command::Restart),
+            [help] if matches!(help.as_str(), "--help" | "-h") => {
+                Ok(Command::Help(HelpTopic::Restart))
+            }
+            _ => Err(help_text(HelpTopic::Restart).trim_end().to_owned()),
+        }),
         "move-in" => Some(match rest {
             [] => Ok(Command::MoveIn { yes: false }),
             [yes] if yes == "--yes" => Ok(Command::MoveIn { yes: true }),
@@ -2959,6 +2966,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("Hive pipelines are off in this ", crate::names::app!(), ". Use scripts/hive-preview to try them.\n")
         }
         HelpTopic::Pipeline => crate::hive::cli::HELP,
+        HelpTopic::Restart => concat!(
+            "Usage: ", crate::names::cli!(), " restart\n\n",
+            "Restarts the ", crate::names::app!(), " window and waits until its tabs are back. ",
+            "Tabs in rustermd keep running. When tabs would end, the window asks first.\n",
+        ),
         HelpTopic::Main => concat!(
             concat!(crate::names::cli!(), " — terminal for running many AI coding agents side by side\n\n"),
             "USAGE:\n",
@@ -2968,6 +2980,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab <subcommand>         Manage terminal tabs\n"),
             concat!("  ", crate::names::cli!(), " ", crate::new_work::group!(), " ", crate::new_work::verb!(), " <name>            New worktree, tab and agent (help ", crate::new_work::group!(), ")\n"),
             concat!("  ", crate::names::cli!(), " tty -- <program> [args]  Wait for an interactive command in a temporary tab\n"),
+            concat!("  ", crate::names::cli!(), " restart                  Restart the window; the tabs keep running\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),
             concat!("  ", crate::names::cli!(), " help [ws|tab|mcp]        Show help\n\n"),
