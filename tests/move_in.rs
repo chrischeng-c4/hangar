@@ -842,6 +842,27 @@ fn a_command_with_the_id_of_a_killed_claude_does_not_bring_its_conversation() {
     assert!(!new.contains(&conversation(7)), "{new}");
 }
 
+#[test]
+fn a_claude_whose_file_has_its_start_brings_its_conversation() {
+    let sim = Sim::new();
+    sim.transcript(7);
+    let started = 1_700_000_000_000_000;
+    sim.world().of(claude(1)).started_us = started;
+    write(
+        &sim.session_file(claude(1)),
+        json!({
+            "pid": claude(1),
+            "sessionId": conversation(7),
+            "procStart": rusterm::old_install::ps_time(started),
+        })
+        .to_string(),
+    );
+    let mut mover = sim.mover();
+    moved(&drive(&mut mover));
+    let tab = &read_json(&sim.new_file())["workspaces"][0]["tabs"][0];
+    assert_eq!(tab["claude_session_id"], conversation(7));
+}
+
 // ----- interruptions --------------------------------------------------------
 
 const STEPS: [Step; 10] = [

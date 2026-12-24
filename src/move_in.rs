@@ -436,6 +436,9 @@ impl Processes for Mac {
     fn program(&self, pid: u32) -> Option<PathBuf> {
         old_install::MacProcesses.program(pid)
     }
+    fn start(&self, pid: u32) -> Option<u64> {
+        old_install::MacProcesses.start(pid)
+    }
 }
 
 impl Machine for Mac {

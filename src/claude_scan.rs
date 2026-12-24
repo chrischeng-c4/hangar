@@ -573,7 +573,7 @@ pub(crate) fn save_ids_at(
     sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
     table: Table,
     args: &dyn Fn(u32) -> Vec<String>,
-    _starts: Starts,
+    starts: Starts,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
@@ -600,7 +600,7 @@ pub(crate) fn save_ids_at(
         };
         let folder = folders
             .entry(dir)
-            .or_insert_with_key(|dir| Folder::load(dir));
+            .or_insert_with_key(|dir| Folder::load(dir).asking(&starts));
         let Some(detection) =
             claude_session::detect_trees(&[pid], folder, &children, args, &mut transcripts)
                 .and_then(|mut found| found.pop())

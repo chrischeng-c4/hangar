@@ -416,6 +416,12 @@ impl Folder {
         folder
     }
 
+    /// This folder, with another way to ask for the start of a process.
+    pub(crate) fn asking(mut self, starts: &Starts) -> Self {
+        self.starts = Arc::clone(starts);
+        self
+    }
+
     /// Whether there is no session file.
     pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()
