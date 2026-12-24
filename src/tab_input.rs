@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
 use crate::deliver::{half_written_after, try_now, Answer, Message, Tab};
 use crate::live::SessionId;
 use crate::names::CLI;
+use crate::slow_record::lock;
 use crate::terminal::{Prompt, SearchMatch, INPUT_LIMIT};
 use crate::transport::{ClearDone, FollowDone, Hold, MakeSteps, Now, SentDone, Steps};
 
@@ -24,10 +25,6 @@ const LINGER: Duration = Duration::from_secs(2);
 const WAITS_LONG: Duration = Duration::from_secs(5);
 /// Why input is lost, for the log.
 const CLOSED: &str = "the tab was closed";
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// One change, in the order in which the window took it.
 pub(crate) enum Change {

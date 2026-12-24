@@ -36,6 +36,11 @@ pub fn empty_home() {
     });
 }
 
+thread_local! {
+    /// How long the window's thread takes to find the shell of a new tab.
+    pub static LAUNCH_TAKES: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 pub struct App {
     pub harness: Harness,
     pub daemon: SlowDaemon,
@@ -68,6 +73,7 @@ impl App {
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 || {
+                    std::thread::sleep(LAUNCH_TAKES.get());
                     Ok(Launch {
                         options: sh(ECHO),
                         fallback: false,

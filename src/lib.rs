@@ -136,6 +136,8 @@ use std::time::{Duration, Instant};
 use surface_app::{CloseDecision, Key, Modifiers, Queue, Shortcut};
 use surface_platform::Clipboard;
 use weave_desktop::{action, Action, Setup, WeaveApp};
+
+use crate::slow_record::part;
 use weave_reactive::{effect, signal, ReadSignal, WriteSignal};
 
 /// The Rusterm Preview bundle installs its real executable as rusterm-preview.
@@ -3240,6 +3242,12 @@ fn window(
                 }
             }
         });
+        let record = file
+            .as_ref()
+            .and_then(|file| slow_record::Record::start(file.with_file_name("slow.jsonl")));
+        if let Some(record) = &record {
+            slow_record::watch(record);
+        }
         let sessions = Rc::new(
             Sessions::new_with_daemon(
                 launch,
@@ -3253,6 +3261,7 @@ fn window(
             )
             .with_folder_picker(pick_folder)
             .with_control_server(control_server)
+            .with_record(record.as_ref())
             .with_undo_grace(undo_grace),
         );
         // Read before the window is there, so it holds up no use of it.
@@ -3324,6 +3333,7 @@ fn window(
         });
         let start_sessions = Rc::clone(&sessions);
         cx.receive(starts, move |told| {
+            let _part = part("start of a tab");
             while_starting((state, set_state), &start_sessions, |h| {
                 h.heard_of_start(told, &start_sessions);
             });
@@ -3345,6 +3355,7 @@ fn window(
         });
         let back_sessions = Rc::clone(&sessions);
         cx.receive(came_back, move |then| {
+            let _part = part("back from a thread");
             redraws::arrived("control command");
             then((state, set_state), &back_sessions);
             later::run_waiting((state, set_state), &back_sessions);
@@ -3426,6 +3437,7 @@ fn window(
         let asked_key = RefCell::new(None::<(PathBuf, Option<String>)>);
         let asking = Rc::clone(&pulls);
         effect(move || {
+            let _part = part("pull request");
             let key = state.with(Rusterm::pull_key);
             if *asked_key.borrow() != key {
                 let line = key.as_ref().and_then(|(folder, branch)| {
@@ -3437,6 +3449,7 @@ fn window(
         });
         let answering = Rc::clone(&pulls);
         cx.receive(wakes, move |()| {
+            let _part = part("pull request");
             redraws::arrived("pull request");
             let key = state.with(Rusterm::pull_key);
             let line = key
@@ -3491,6 +3504,7 @@ fn window(
             let layout_sessions = Rc::clone(&sessions);
             let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
             effect(move || {
+                let _part = part("layout for rustermd");
                 let next = state.with(Rusterm::daemon_layout);
                 let mut last = last_layout.borrow_mut();
                 if last.as_ref() != Some(&next) {
@@ -3504,6 +3518,7 @@ fn window(
             // Saver when the persisted workspace/tab state actually changed.
             let last = std::cell::RefCell::new(kept_for_dedupe);
             effect(move || {
+                let _part = part("save");
                 let next = state.with(|rusterm| next_if_changed(&mut last.borrow_mut(), rusterm));
                 if let Some(next) = next {
                     saver.save(next);
@@ -3520,6 +3535,7 @@ fn window(
         ));
         let notify_sink = Arc::clone(&notifier);
         let heard = Rc::new(move |id| {
+            let _part = part("tab news");
             // A closed or parked session may still have a wake on the way.
             let Some(live) = woken_sessions.live(id) else {
                 redraws::arrived("closed tab");
@@ -3648,10 +3664,12 @@ fn window(
         });
         let asked = Rc::clone(&sessions);
         cx.receive(answers, move |answer| {
+            let _part = part("answer");
             redraws::arrived("answer");
             take_answer((state, set_state), &asked, answer)
         });
         cx.receive(telemetry_rx, move |mut snapshot| {
+            let _part = part("telemetry");
             redraws::arrived("telemetry");
             set_state.update(|rusterm| {
                 rusterm.wanted.correct(&mut snapshot);
@@ -3662,11 +3680,13 @@ fn window(
             set_state.update(|h| profile_view::receive(h, reply))
         });
         cx.receive(hive_rx, move |reply| {
+            let _part = part("hive");
             redraws::arrived("hive");
             set_state.update(|rusterm| hive_view::receive(rusterm, reply));
         });
         let reap_sessions = Rc::clone(&sessions);
         cx.receive(sys_rx, move |snapshot| {
+            let _part = part("metrics");
             redraws::arrived("system metrics");
             reap_sessions.reap_expired_parked(Instant::now());
             reap_sessions.take_details().into_iter().for_each(&*heard);
@@ -3677,6 +3697,7 @@ fn window(
         });
         let ctl_sessions = Rc::clone(&sessions);
         cx.receive(control_rx, move |envelope| {
+            let _part = part(slow_record::control_part(&envelope.request.method));
             redraws::arrived("control command");
             handle_control_request((state, set_state), &ctl_sessions, envelope);
         });

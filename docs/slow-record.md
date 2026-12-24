@@ -44,8 +44,9 @@ A stage for the frame itself, with `gpu` and `drawable`, follows with the hook o
 ## What it cannot say
 
 - Whether the picture reached the screen. Both `picture` stages end when the view is built. What Surface does after that, and a GPU or a display that is late, needs a hook there (chrischeng-c4/surface#614). A window that stands still without any line here points to that.
+- What an action outside the terminal does, such as a click on a tab or a shortcut, has no name of its own yet. It is in `rest`, apart from the parts inside it.
 - For a key, the picture is the first new screen after it. A program that prints all the time gives one at once, whether or not it is the echo.
-- A key after which the program prints nothing for 2 s has no `key to picture` line. That is a password, or a program that ignores the key.
+- A key after which the program prints nothing for 2 s has no `key to picture` line. That is a password, or a program that ignores the key. Output that does not change the screen does not count.
 - While one key of a tab is measured, the next ones are not. The wheel, the pointer and pasted text are not measured.
 - Keys and tabs are measured only in tabs of `rustermd`, which is what the app uses.
 - A time while the Mac slept does not count: the clock stands still. Nothing is written for a moment in which nobody could see the window: hidden, minimized, fully covered, on another Space, with the screen locked or the display asleep. macOS slows such an app down. Measurements that were open then are dropped.
@@ -67,6 +68,6 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 
 ## Tests
 
-`tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a turn that waits. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, the size of the files, and a disk that does not answer (a named pipe that nobody reads). The cost of a frame is compared with and without the record in a test that is ignored by default.
+`tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a command that takes long. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, the size of the files, and a disk that does not answer (a named pipe that nobody reads). `the_cost_of_a_frame` is ignored by default. It compares a window with the record and one without: in a debug build at a load of 30 to 40, both took 1.1 to 1.4 ms for a frame (median of 2000, four rounds each), and neither was faster in all of them.
 
 No test opens a real window or locks the screen, so the order behind the observer of winit is read from its source (0.30.13), and what macOS says of a hidden window and a locked screen is not tested.

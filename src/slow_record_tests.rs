@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::slow_record::{control_part, part, turn, watch, Record, LIMIT, MOST_BYTES};
+use crate::slow_record::{control_part, part, turn, watch, Record, Times, LIMIT, MOST_BYTES};
 
 const LATE: Duration = Duration::from_millis(150);
 
@@ -135,6 +135,36 @@ fn a_turn_inside_a_turn_counts_for_itself() {
     let line = first(&folder.file());
     let all = ms(&line["ms"]);
     assert!(all >= LATE.as_millis() && all < 400, "{line}");
+}
+
+/// What comes much later is not the picture of the key.
+#[test]
+fn output_that_changes_nothing_is_not_the_picture_of_a_key() {
+    let folder = Folder::new("nothing");
+    let record = Record::start(folder.file()).unwrap();
+    let key = |times: &Times| {
+        times.key();
+        times.put(true);
+        times.done(false);
+        times.printed();
+    };
+    let tabs = [
+        Times::new(1, Some(record.clone())),
+        Times::new(2, Some(record)),
+    ];
+    key(&tabs[0]);
+    tabs[0].screen(Instant::now(), false, false);
+    sleep(Duration::from_millis(2100));
+    // The other tab has its picture late, but it has one.
+    key(&tabs[1]);
+    sleep(LATE);
+    for times in &tabs {
+        times.printed();
+        times.screen(Instant::now(), true, false);
+        times.built(times.screens());
+    }
+    assert_eq!(first(&folder.file())["tab"], 2);
+    assert_eq!(read(&folder.file()).len(), 1);
 }
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -287,7 +317,8 @@ fn a_turn_of_the_run_loop_is_measured_without_its_waits() {
         unsafe {
             let at = CFAbsoluteTimeGetCurrent() + 0.4;
             let none = std::ptr::null();
-            let timer = CFRunLoopTimerCreate(none, at, 0., 0, 0, slow, none);
+            // It comes again, so that the loop has something to wait for.
+            let timer = CFRunLoopTimerCreate(none, at, 60., 0, 0, slow, none);
             CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.9, 0);
             CFRelease(timer);

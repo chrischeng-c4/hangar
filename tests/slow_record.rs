@@ -12,7 +12,7 @@ use surface_platform::Clipboard;
 
 mod support;
 
-use support::slow_app::{command, empty_home, grid, wait, App};
+use support::slow_app::{command, empty_home, grid, wait, App, LAUNCH_TAKES};
 use support::{sh, PATIENCE};
 
 const LATE: Duration = Duration::from_millis(300);
@@ -74,6 +74,17 @@ impl Recorded {
             }
             assert!(Instant::now() < end, "no {stage}: {}", self.text());
             self.app.serve(Duration::from_millis(10));
+        }
+    }
+
+    fn turn(&self) -> Value {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            if let Some(line) = self.lines("turn").pop() {
+                return line;
+            }
+            assert!(Instant::now() < end, "no turn");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -189,28 +200,21 @@ fn a_change_to_a_tab_whose_screen_comes_late_is_recorded() {
     assert!(grid(&window.app.harness, 0).contains("got-unseen"));
 }
 
-/// The commands of the control socket run in a turn of the window's thread.
 #[test]
-fn a_command_that_waits_for_the_window_is_named() {
+fn a_command_that_takes_long_is_named() {
     let mut window = Recorded::open("command");
-    let asked = window.app.begin("tab.list", serde_json::json!({}));
-    let odd = window.app.begin("secret.method", serde_json::json!({}));
-    std::thread::sleep(Duration::from_millis(200));
-    rusterm::slow_record::turn(|| {
-        std::thread::sleep(LATE);
-        window.app.serve(Duration::from_millis(200));
-    });
-    window.app.end(&asked).expect("the list");
-    assert!(window.app.end(&odd).is_err());
-    let end = Instant::now() + PATIENCE;
-    while window.lines("turn").is_empty() {
-        assert!(Instant::now() < end, "no turn");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let line = window.lines("turn").remove(0);
+    let folder = serde_json::json!({ "path": "/" });
+    let asked = window.app.begin("tab.open", folder);
+    LAUNCH_TAKES.set(LATE);
+    rusterm::slow_record::turn(|| window.app.end(&asked)).expect("a tab");
+    LAUNCH_TAKES.set(Duration::ZERO);
+    let line = window.turn();
     let parts = line["parts"].as_object().expect("parts");
-    assert!(parts.contains_key("view"), "{line}");
-    assert!(ms(&line, "rest") >= AT_LEAST, "{line}");
+    let command = parts.iter().find(|(name, time)| {
+        let control = *name == "control tab.open" || *name == "back from a thread";
+        control && time.as_u64() >= Some(AT_LEAST)
+    });
+    assert!(command.is_some(), "{line}");
 }
 
 /// Every stage is late once, with texts that would be found.
@@ -231,11 +235,7 @@ fn no_text_gets_into_the_file() {
         window.app.serve(Duration::from_millis(100));
     });
     assert!(window.app.end(&asked).is_err());
-    let end = Instant::now() + PATIENCE;
-    while window.lines("turn").is_empty() {
-        assert!(Instant::now() < end, "no turn");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    window.turn();
     let text = window.text();
     let names = [
         "at", "stage", "ms", "load", "tab", "parts", "rest", "lost", "before", "queue", "rustermd",
@@ -256,28 +256,37 @@ fn no_text_gets_into_the_file() {
 #[test]
 #[ignore = "prints numbers, checks nothing"]
 fn the_cost_of_a_frame() {
-    let mut window = Recorded::open("cost");
-    let mut round = |inside: bool| {
-        let mut times: Vec<Duration> = (0..2000)
-            .map(|_| {
-                let start = Instant::now();
-                let harness = &mut window.app.harness;
-                if inside {
-                    rusterm::slow_record::turn(|| harness.runtime_mut().wake());
-                } else {
-                    harness.runtime_mut().wake();
+    // Without a file there is no record. Each window has its own thread, as a
+    // turn belongs to one, and they take turns, so that a busy moment hits both.
+    let turns = std::sync::Barrier::new(2);
+    let rounds = |name: &str, first: bool, mut app: App| {
+        for _ in 0..4 {
+            for mine in [first, !first] {
+                turns.wait();
+                if !mine {
+                    continue;
                 }
-                harness.draw();
-                start.elapsed()
-            })
-            .collect();
-        times.sort_unstable();
-        (times[1000], times[1980])
+                let mut times: Vec<Duration> = (0..2000)
+                    .map(|_| {
+                        let start = Instant::now();
+                        rusterm::slow_record::turn(|| {
+                            app.harness.runtime_mut().wake().expect("a wake");
+                            app.harness.draw();
+                        });
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                println!("{name}: median {:?}, 99 % {:?}", times[1000], times[1980]);
+            }
+        }
     };
-    // Turn about, so that a busy moment hits both.
-    for n in 0..6 {
-        let (middle, late) = round(n % 2 == 1);
-        let what = if n % 2 == 1 { "measured" } else { "plain   " };
-        println!("{what}: median {middle:?}, 99 % {late:?}");
-    }
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut app = App::open("cost-plain");
+            app.settle();
+            rounds("plain   ", true, app);
+        });
+        scope.spawn(|| rounds("measured", false, Recorded::open("cost").app));
+    });
 }

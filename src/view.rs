@@ -288,6 +288,7 @@ fn sessions_label(count: usize) -> String {
 }
 
 pub fn window(app: &Rusterm, state: Shared, ui: &Ui) -> V {
+    let _part = crate::slow_record::part("view");
     if let Some(sessions) = ui {
         sessions.show(app.shown_live());
     }

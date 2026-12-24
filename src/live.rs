@@ -28,6 +28,7 @@ use crate::claude_session::ClaudeSessionInfo;
 use crate::control::Call;
 use crate::copies::{Copied, Copies};
 use crate::deliver::steps;
+use crate::slow_record::{part, Times};
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
@@ -228,6 +229,8 @@ struct Shown {
     past_edge: Option<PointerInput>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
+    /// [`Times::screens`] just before `snapshot` was taken.
+    screens: u64,
 }
 
 impl Shown {
@@ -256,6 +259,7 @@ impl Shown {
             bang_blocks,
             past_edge: None,
             redraws: 0,
+            screens: 0,
         }
     }
 
@@ -870,8 +874,10 @@ impl Live {
     /// Takes the screen without drawing it. True when it is another one, and
     /// then an open search is out of date.
     fn take_snapshot(&self) -> bool {
+        let screens = self.transport.times().map_or(0, Times::screens);
         let snapshot = self.transport.snapshot();
         let mut shown = self.shown.borrow_mut();
+        shown.screens = screens;
         if Arc::ptr_eq(&snapshot, &shown.snapshot) {
             return false;
         }
@@ -1462,7 +1468,9 @@ impl Live {
         let bytes = input::encode(press, application_cursor, keyboard_flags)?;
         let press = press.clone();
         Some(action(move || {
+            let _part = part("key");
             if live.transport.is_current() {
+                live.is_a_key();
                 live.send(&bytes);
                 return;
             }
@@ -1479,9 +1487,18 @@ impl Live {
         }))
     }
 
+    /// What is sent next is measured on its way.
+    fn is_a_key(&self) {
+        if let Some(times) = self.transport.times() {
+            times.key();
+        }
+    }
+
     /// Text that was typed or that an input method committed.
     pub fn text(&self, text: &str) {
         if !text.is_empty() {
+            let _part = part("key");
+            self.is_a_key();
             self.send(&input::paste(text, false));
         }
     }
@@ -2121,6 +2138,9 @@ impl Live {
     ) -> V {
         let on_terminal_focus = Rc::new(on_terminal_focus);
         let shown = self.shown.borrow();
+        if let Some(times) = self.transport.times() {
+            times.built(shown.screens);
+        }
         let fill = Insets::all(0.);
         let mut children = Vec::new();
         if let Some(grid) = &shown.grid {
