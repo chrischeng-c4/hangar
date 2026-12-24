@@ -1103,13 +1103,17 @@ struct Asker {
 /// The size of a `struct kinfo_proc` of macOS, which `libc` does not have, and
 /// where its fields are that matter here (`sys/sysctl.h`, 64 bit).
 const KINFO: usize = 648;
+const KINFO_FLAGS: usize = 32;
 const KINFO_STATE: usize = 36;
 const KINFO_PID: usize = 40;
 const KINFO_UID: usize = 420;
 const KINFO_PPID: usize = 560;
+/// `P_WEXIT` of `sys/proc.h`: the process has begun to exit.
+const EXITS: u32 = 0x2000;
 
 /// The pairs in the answer of the kernel, without what single questions do not
-/// give: processes of other users, unless root asks, and those that ended.
+/// give: processes of other users, unless root asks, and those that ended or
+/// have begun to exit, which can take a while.
 /// `None` when the answer has not the expected form, or the asker is not in it
 /// as expected: then the places of the fields may be others.
 fn pairs(answer: &[u8], asker: &Asker) -> Option<Vec<(u32, u32)>> {
@@ -1128,7 +1132,8 @@ fn pairs(answer: &[u8], asker: &Asker) -> Option<Vec<(u32, u32)>> {
         if pid == asker.pid {
             asks = ppid == asker.ppid && uid == asker.uid;
         }
-        let ended = u32::from(one[KINFO_STATE]) == libc::SZOMB;
+        let exits = number(KINFO_FLAGS)? & EXITS != 0;
+        let ended = exits || u32::from(one[KINFO_STATE]) == libc::SZOMB;
         if pid > 0 && !ended && (uid == asker.uid || asker.uid == 0) {
             found.push((pid, ppid));
         }
