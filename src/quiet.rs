@@ -81,6 +81,13 @@ impl Session {
         self.may_stay_folded(shown) && !used
     }
 
+    /// This tab takes the place of `tab`, as the same one with its shell.
+    pub(crate) fn keep_use_of(&mut self, tab: &Session) {
+        self.last_used = tab.last_used;
+        self.folded = tab.folded;
+        self.new_result = tab.new_result;
+    }
+
     pub(crate) fn needs_the_user(&self) -> bool {
         self.status.needs_attention() || self.has_failed_start()
     }
@@ -109,7 +116,8 @@ impl Workspace {
         let quiet: Vec<bool> = tabs
             .map(|(index, tab)| tab.is_quiet(index == selected, now))
             .collect();
-        let enough = quiet.iter().filter(|quiet| **quiet).count() >= FEWEST;
+        let count = quiet.iter().filter(|quiet| **quiet).count();
+        let enough = count >= FEWEST && !self.keep_quiet_tabs;
         for (tab, quiet) in self.sessions.iter_mut().zip(quiet) {
             tab.folded = enough && quiet;
         }
@@ -235,6 +243,15 @@ impl Rusterm {
         matches!(before, Status::Running | Status::Waiting)
             && after == Status::Done
             && self.used_tab.as_deref() != Some(tab_id)
+    }
+
+    /// The switch of the shown workspace: whether quiet tabs are folded.
+    pub(crate) fn set_folding(&mut self, on: bool) {
+        self.strip_hold.due = false;
+        if let Some(workspace) = self.current_mut() {
+            workspace.keep_quiet_tabs = !on;
+            workspace.fold_quiet(now());
+        }
     }
 
     pub(crate) fn pointer_on_strip(&self) -> bool {

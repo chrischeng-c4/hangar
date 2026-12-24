@@ -435,8 +435,8 @@ fn order_as_listed(workspaces: &mut [Workspace], sort: bool) -> u64 {
     clock
 }
 
-/// The settings of a tab that the file keeps: its pin, its name and its
-/// Auto-Ask override. Both start paths apply them, so a setting added to
+/// The settings of a tab that the file keeps: its pin, its name, its Auto-Ask
+/// override and when the user last used it. Both start paths apply them, so a setting added to
 /// `SavedTab` is added here once.
 fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
     session.pinned = saved.pinned;
@@ -451,16 +451,19 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .clone()
         .or_else(|| session.session_name.clone());
     session.features = saved.features;
+    session.last_used = saved.last_used;
 }
 
 /// The settings of a workspace that the file keeps: its folder for new tabs,
-/// its pin, its tab sort and its Auto-Ask override.
+/// its pin, its tab sort, its Auto-Ask override and how quiet tabs are shown.
 fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorkspace) {
     workspace.folder.clone_from(&saved.folder);
     workspace.pinned = saved.pinned;
     workspace.tab_sort = saved.tab_sort;
     workspace.worktree_layout = saved.worktree_layout;
     workspace.features = saved.features;
+    workspace.keep_quiet_tabs = saved.keep_quiet_tabs;
+    workspace.quiet_open = saved.quiet_open;
 }
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
@@ -1256,6 +1259,8 @@ pub struct Rusterm {
     strip_hold: quiet::Hold,
     /// The groups of the open list of all tabs, when tabs are folded.
     tab_groups: Option<quiet_list::Groups>,
+    /// The open list has the switch `Fold quiet tabs`.
+    fold_switch: bool,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
@@ -1367,6 +1372,7 @@ impl Rusterm {
             used_tab: None,
             strip_hold: quiet::Hold::default(),
             tab_groups: None,
+            fold_switch: false,
             picker: None,
             telemetry: None,
             wanted: Default::default(),
@@ -2034,6 +2040,7 @@ impl Rusterm {
                 attached.tab_id.clone_from(&tab.tab_id);
                 attached.last_active_seq = tab.last_active_seq;
                 attached.pinned = tab.pinned;
+                attached.keep_use_of(tab);
                 attached.features = tab.features;
                 attached.claude_session_id = tab.claude_session_id.take();
                 attached.waiting_claude_session_id = tab.waiting_claude_session_id.take();
@@ -2085,6 +2092,7 @@ impl Rusterm {
                         let mut attached = attached;
                         attached.features = tab.features;
                         attached.pinned = tab.pinned;
+                        attached.keep_use_of(tab);
                         *tab = attached;
                         continue;
                     }
@@ -2278,7 +2286,7 @@ impl Rusterm {
                 .map(|status| status_str(status).to_owned()),
             task_summary: session.task_summary.clone(),
             features: session.features,
-            last_used: None,
+            last_used: session.last_used,
         };
         let workspace = |workspace: &Workspace| {
             let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
@@ -2301,8 +2309,8 @@ impl Rusterm {
                 tab_sort: workspace.tab_sort,
                 features: workspace.features,
                 tabs,
-                keep_quiet_tabs: false,
-                quiet_open: false,
+                keep_quiet_tabs: workspace.keep_quiet_tabs,
+                quiet_open: workspace.quiet_open,
             }
         };
         SavedDesk {

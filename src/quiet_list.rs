@@ -9,7 +9,7 @@ use surface_app::{CursorStyle, Key, Modifiers, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
-use crate::look::{DIALOG, DONE, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE};
+use crate::look::{DIALOG, DONE, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SURFACE};
 use crate::view::{
     control, gap, group, icon, medium, open_tab_list, pad, spacer, status_look, symbol, tab_row,
     TAB_ROW_HEIGHT, V,
@@ -19,6 +19,8 @@ use crate::{Rusterm, Session, Shared, Status, Ui, Workspace};
 const GROUP_LINE: f32 = 26.;
 /// Between the groups and the line of the fold.
 const FOLD_GAP: f32 = 4.;
+/// The switch with the line above it.
+pub(crate) const SWITCH_ROW: f32 = 37.;
 
 /// In the order of the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,15 +93,15 @@ impl Rusterm {
         self.workspace_menu = None;
         self.workspace_sort_menu = false;
         self.tab_list = true;
-        self.tab_groups = self.current().and_then(|workspace| {
-            Some(Groups {
-                workspace: workspace.key.number(),
-                rows: sorted(workspace)?,
-                open: at_fold || workspace.quiet_open,
-                changed: false,
-                starts_at_fold: at_fold,
-            })
-        });
+        self.tab_groups = self.current().and_then(|w| Groups::of(w, at_fold));
+        // It stays until the list closes, also when nothing is left to fold.
+        let kept = self.current().is_some_and(|w| w.keep_quiet_tabs);
+        self.fold_switch = kept || self.tab_groups.is_some();
+    }
+
+    fn switch_folding(&mut self, on: bool) {
+        self.set_folding(on);
+        self.tab_groups = self.current().and_then(|w| Groups::of(w, false));
     }
 
     /// The user has chosen another sorting in the open list.
@@ -132,6 +134,16 @@ impl Rusterm {
 }
 
 impl Groups {
+    fn of(workspace: &Workspace, at_fold: bool) -> Option<Self> {
+        Some(Self {
+            workspace: workspace.key.number(),
+            rows: sorted(workspace)?,
+            open: at_fold || workspace.quiet_open,
+            changed: false,
+            starts_at_fold: at_fold,
+        })
+    }
+
     /// The tabs of each group, by their places in the workspace. A tab that
     /// was opened after the list was is in use.
     fn places(&self, workspace: &Workspace) -> Vec<(Group, Vec<usize>)> {
@@ -333,6 +345,58 @@ fn fold_line(counts: &Counts, open: bool, state: Shared) -> V {
             };
             (turns && press.modifiers == Modifiers::default()).then(|| set_fold(state, !open))
         })
+}
+
+/// Below the rows: whether this workspace folds its quiet tabs.
+pub(crate) fn fold_switch(on: bool, state: Shared) -> V {
+    let style = Style::row()
+        .height(Length::Px(SWITCH_ROW - 5.))
+        .radius(8.)
+        .align(Align::Center)
+        .state_layer(ON_SURFACE);
+    let node = Node::new(Role::MenuItem, "Fold quiet tabs")
+        .id("fold-quiet-tabs")
+        .checked(on)
+        .styled(style);
+    let set_state = state.1;
+    let row = View::new(node)
+        .children([
+            pad(8.),
+            medium("Fold quiet tabs", 12.5, ON_SURFACE),
+            spacer(),
+            switch(on),
+            pad(8.),
+        ])
+        .cursor(CursorStyle::Pointer)
+        .on_press(action(move || set_state.update(|h| h.switch_folding(!on))));
+    let style = Style::column().height(Length::Px(SWITCH_ROW)).gap(4.);
+    group("", style, [crate::view::menu_line(), row])
+}
+
+/// Only drawn: the row around it is what is pressed.
+fn switch(on: bool) -> V {
+    let knob = Style::default()
+        .width(Length::Px(14.))
+        .height(Length::Px(14.))
+        .radius(7.)
+        .background(if on { SURFACE } else { ON_SURFACE_VARIANT });
+    let mut track = Style::row()
+        .width(Length::Px(34.))
+        .height(Length::Px(20.))
+        .radius(10.)
+        .align(Align::Center);
+    track = if on {
+        track.background(PRIMARY)
+    } else {
+        track.border(1., OUTLINE)
+    };
+    let knob = group("", knob, []);
+    let parts = if on {
+        vec![spacer(), knob, pad(3.)]
+    } else {
+        vec![pad(3.), knob, spacer()]
+    };
+    group("", track, parts)
 }
 
 /// In the strip: how many tabs are folded, and how many of them need the user

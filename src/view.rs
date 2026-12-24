@@ -27,7 +27,7 @@ use crate::look::{
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
     WAITING, WARNING_CONTAINER,
 };
-use crate::quiet_list::{dot, quiet_button};
+use crate::quiet_list::{dot, fold_switch, quiet_button, SWITCH_ROW};
 use crate::sessions::Tab;
 use crate::sort::SortOrder;
 use crate::strip::{FADE, GAP};
@@ -1563,16 +1563,22 @@ fn tab_list_sort_header(active: SortOrder, width: f32, state: Shared) -> V {
     group("", Style::column().gap(4.), [bar, divider])
 }
 
+/// With or without the line above it.
+fn reopen_footer_height(line: bool) -> f32 {
+    TAB_LIST_REOPEN_FOOTER_HEIGHT - if line { 0. } else { 5. }
+}
+
+/// The line above the last rows of `#tab-list`.
+pub(crate) fn menu_line() -> V {
+    let line = Style::default()
+        .height(Length::Px(1.))
+        .background(Color(255, 255, 255, 24));
+    group("", line, [])
+}
+
 /// Compact footer action row rendered at the bottom of `#tab-list` when at
 /// least one recently closed tab is available to reopen.
-fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
-    let divider = group(
-        "",
-        Style::default()
-            .height(Length::Px(1.))
-            .background(Color(255, 255, 255, 24)),
-        [],
-    );
+fn tab_list_reopen_footer(line: bool, state: Shared, ui: &Ui) -> V {
     let row_style = Style::row()
         .height(Length::Px(32.))
         .radius(8.)
@@ -1600,9 +1606,9 @@ fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
     group(
         "",
         Style::column()
-            .height(Length::Px(TAB_LIST_REOPEN_FOOTER_HEIGHT))
+            .height(Length::Px(reopen_footer_height(line)))
             .gap(4.),
-        [divider, row],
+        line.then(menu_line).into_iter().chain([row]),
     )
 }
 
@@ -1641,11 +1647,13 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         }
     };
     let has_closed = !app.closed_tabs.is_empty();
-    let footer_height = if has_closed {
-        TAB_LIST_REOPEN_FOOTER_HEIGHT
-    } else {
-        0.
-    };
+    let mut footer_height = 0.;
+    if app.fold_switch {
+        footer_height += SWITCH_ROW;
+    }
+    if has_closed {
+        footer_height += reopen_footer_height(!app.fold_switch);
+    }
     let menu_padding = menu_compact_padding();
     let sort_header_height = tab_list_sort_header_height();
     let desired_height = 2. * menu_padding + sort_header_height + all + footer_height;
@@ -1686,8 +1694,11 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         tab_list_sort_header(workspace.tab_sort, inner_width, state),
         list,
     ];
+    if app.fold_switch {
+        sections.push(fold_switch(!workspace.keep_quiet_tabs, state));
+    }
     if has_closed {
-        sections.push(tab_list_reopen_footer(state, ui));
+        sections.push(tab_list_reopen_footer(!app.fold_switch, state, ui));
     }
     let content_height = sort_header_height + height + footer_height;
     let content = group(

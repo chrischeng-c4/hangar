@@ -3,7 +3,7 @@
 use super::*;
 use crate::quiet_tests::{
     between, bounds, change, click, command, folded, has, middle, move_to, not_started, said,
-    shown, tab, window, workspace, NOW,
+    shown, tab, window, workspace, LONG_AGO, NOW,
 };
 use surface_app::{EditKey, Event, KeyPress};
 use weave_desktop::testing::Harness;
@@ -465,7 +465,13 @@ fn a_restart_keeps_the_times_the_fold_and_the_switch() {
     );
     // The first look at the window folds what was folded before.
     again.note_use(NOW + 60);
-    assert_eq!(folded(&again.workspaces[0]), folded(&rusterm.workspaces[0]));
+    let ids = |rusterm: &Rusterm| -> Vec<String> {
+        let tabs = rusterm.workspaces[0].sessions.iter();
+        let folded = tabs.filter(|tab| tab.folded);
+        folded.map(|tab| tab.tab_id.clone()).collect()
+    };
+    assert_eq!(ids(&again).len(), 6);
+    assert_eq!(ids(&again), ids(&rusterm));
     again.select_workspace(1);
     again.note_use(NOW + 60);
     assert_eq!(folded(&again.workspaces[1]), [""; 0]);
@@ -524,7 +530,7 @@ fn a_tab_that_gets_its_running_shell_back_keeps_its_time() {
         (Rusterm::new(vec![workspace(6)]), ui)
     });
     let sessions = ui.expect("sessions");
-    let mut rusterm = state.0.with(|h| restarted(h));
+    let mut rusterm = state.0.with(restarted);
     rusterm.note_use(NOW);
     let tab = rusterm.workspaces[0].sessions[2].clone();
     assert!(tab.folded);
@@ -549,6 +555,32 @@ fn a_tab_that_gets_its_running_shell_back_keeps_its_time() {
     assert_eq!(attached.tab_id, tab.tab_id);
     assert_eq!(attached.last_used, tab.last_used);
     assert!(attached.folded, "it does not jump into the strip");
+
+    // A daemon that keeps no tab ids: the tab is found by its folder.
+    rusterm.workspaces[0].sessions[3].path = Some("/".into());
+    let info = daemon::SessionInfo {
+        id: 71,
+        tab_id: None,
+        ..info
+    };
+    let by_id = [(71, &info)].into_iter().collect();
+    rusterm.attach_unlisted(&sessions, by_id, None, true);
+    assert_eq!(rusterm.workspaces[0].sessions.len(), 7);
+    let attached = &rusterm.workspaces[0].sessions[3];
+    assert_eq!(attached.last_used, Some(LONG_AGO));
+    assert!(attached.folded);
     drop(window);
     quiet::set_now(None);
+}
+
+#[test]
+fn a_workspace_that_is_copied_to_another_profile_keeps_the_switch() {
+    let mut rusterm = Rusterm::new(vec![workspace(1)]);
+    rusterm.workspaces[0].folder = Some("/shop".into());
+    rusterm.workspaces[0].keep_quiet_tabs = true;
+    let work = rusterm.add_profile("Work").unwrap();
+    rusterm.select_profile(work);
+    rusterm.workspaces.clear();
+    assert_eq!(rusterm.copy_workspaces(0, &[0]), 1);
+    assert!(rusterm.workspaces[0].keep_quiet_tabs);
 }

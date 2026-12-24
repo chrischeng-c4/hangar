@@ -329,6 +329,7 @@ impl Rusterm {
             ws.folder = src.folder.clone();
             ws.pinned = src.pinned;
             ws.tab_sort = src.tab_sort;
+            ws.keep_quiet_tabs = src.keep_quiet_tabs;
             ws.worktree_layout = src.worktree_layout;
             ws.features = src.features;
             self.workspaces.push(ws);

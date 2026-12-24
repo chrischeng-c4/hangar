@@ -44,7 +44,11 @@ fn expected(folder: &str) -> Value {
                     tab
                 })
                 .collect();
-            json!({ "name": format!("ws-{w}"), "folder": folder, "selected": 1, "tabs": tabs })
+            // Quiet tabs stay in the strip, where `show_all` presses each.
+            json!({
+                "name": format!("ws-{w}"), "folder": folder, "selected": 1, "tabs": tabs,
+                "keep_quiet_tabs": true,
+            })
         })
         .collect();
     json!({ "version": 1, "selected": 0, "workspaces": workspaces })
