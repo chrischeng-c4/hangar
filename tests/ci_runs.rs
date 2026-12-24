@@ -120,13 +120,29 @@ impl Repo {
     }
 
     fn answer_with(&self, changed: &[(&str, &str)]) -> String {
-        answer(self.path(), &self.base, &self.head(), changed)
+        let head = self.head();
+        self.at_merge(&[&self.base, &head], || answer(self.path(), &head, changed))
+    }
+
+    /// Runs `what` while a commit with these parents is checked out, as GitHub
+    /// checks out the merge of a pull request with its base.
+    fn at_merge<T>(&self, parents: &[&str], what: impl FnOnce() -> T) -> T {
+        let mut args = vec!["commit-tree", "HEAD^{tree}", "-m", "merge"];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        let merge = git(self.path(), &args);
+        let branch = git(self.path(), &["symbolic-ref", "HEAD"]);
+        git(self.path(), &["update-ref", "--no-deref", "HEAD", &merge]);
+        let result = what();
+        git(self.path(), &["symbolic-ref", "HEAD", &branch]);
+        result
     }
 }
 
 /// Runs `scripts/ci-files.sh` in `dir`. It must not fail: it says "no" when it
 /// cannot know, so that everything runs.
-fn answer(dir: &Path, base: &str, head: &str, changed: &[(&str, &str)]) -> String {
+fn answer(dir: &Path, head: &str, changed: &[(&str, &str)]) -> String {
     let output = Command::new("/bin/bash")
         .arg(root().join("scripts/ci-files.sh"))
         .current_dir(dir)
@@ -134,7 +150,6 @@ fn answer(dir: &Path, base: &str, head: &str, changed: &[(&str, &str)]) -> Strin
         .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
         .env("EVENT", "pull_request")
         .env("BASE_REF", "main")
-        .env("BASE_SHA", base)
         .env("HEAD_SHA", head)
         .envs(changed.iter().copied())
         .output()
@@ -301,16 +316,15 @@ fn a_doubt_means_that_everything_runs() {
     assert_eq!(repo.answer(), "yes");
 
     let unknown = "0123456789012345678901234567890123456789";
-    let short = &repo.base[..12];
+    let head = repo.head();
     for (name, value) in [
-        ("BASE_SHA", ""),
-        ("BASE_SHA", unknown),
-        ("BASE_SHA", short),
-        ("BASE_SHA", "main"),
-        ("BASE_SHA", "--help"),
         ("HEAD_SHA", ""),
         ("HEAD_SHA", unknown),
-        ("HEAD_SHA", "HEAD"),
+        ("HEAD_SHA", &head[..12]),
+        ("HEAD_SHA", "HEAD^2"),
+        ("HEAD_SHA", "--help"),
+        // The base in the place of the pull request.
+        ("HEAD_SHA", &repo.base),
         // Only a pull request into `main`. Any other base can change to `main`
         // later, and the result of the check stays with the commit.
         ("BASE_REF", ""),
@@ -327,8 +341,49 @@ fn a_doubt_means_that_everything_runs() {
     ] {
         assert_eq!(repo.answer_with(&[(name, value)]), "no", "{name}={value}");
     }
+    // What is checked out is not the merge of this pull request.
+    for parents in [
+        &[head.as_str()][..],
+        &[&repo.base],
+        &[&head, &repo.base],
+        &[&repo.base, &head, unknown_parent(&repo).as_str()],
+    ] {
+        let said = repo.at_merge(parents, || answer(repo.path(), &head, &[]));
+        assert_eq!(said, "no", "{parents:?}");
+    }
+    assert_eq!(answer(repo.path(), &head, &[]), "no", "the head itself");
     let nowhere = Scratch::new("no-repo");
-    assert_eq!(answer(&nowhere.0, &repo.base, &repo.head(), &[]), "no");
+    assert_eq!(answer(&nowhere.0, &head, &[]), "no");
+}
+
+/// A third commit, for a merge that has one parent too many.
+fn unknown_parent(repo: &Repo) -> String {
+    git(
+        repo.path(),
+        &["commit-tree", "HEAD^{tree}", "-m", "a third one"],
+    )
+}
+
+/// The branch took `main` over and dropped its change. Compared with an older
+/// `main` only a document changes, but the merge would take the change of
+/// `main` back. So the base is the one of the merge, and not one that the event
+/// names: that can be older.
+#[test]
+fn a_change_of_main_that_the_branch_drops_counts() {
+    let mut repo = Repo::new();
+    git(repo.path(), &["switch", "-q", "main"]);
+    repo.write("src/lib.rs", "main goes on\n");
+    let old = std::mem::take(&mut repo.base);
+    repo.base = repo.commit("main goes on");
+    git(repo.path(), &["switch", "-q", "work"]);
+    git(
+        repo.path(),
+        &["merge", "-q", "--no-edit", "-s", "ours", "main"],
+    );
+    repo.write("docs/hive.md", "new\n");
+    repo.commit("a document");
+    assert_eq!(repo.answer(), "no");
+    assert_eq!(repo.answer_with(&[("BASE_SHA", &old)]), "no");
 }
 
 #[test]
@@ -366,6 +421,10 @@ fn a_checkout_without_the_history_means_that_everything_runs() {
     repo.base = repo.commit("main goes on");
     git(repo.path(), &["switch", "-q", "work"]);
     assert_eq!(repo.answer(), "yes");
+    git(
+        repo.path(),
+        &["merge", "-q", "--no-edit", "--no-ff", "main"],
+    );
     let copy = Scratch::new("shallow");
     let from = format!("file://{}", repo.path().display());
     git(
@@ -374,13 +433,30 @@ fn a_checkout_without_the_history_means_that_everything_runs() {
             "clone",
             "-q",
             "--depth",
-            "1",
+            "2",
             "--no-single-branch",
             &from,
             ".",
         ],
     );
-    assert_eq!(answer(&copy.0, &repo.base, &head, &[]), "no");
+    // The two parents are there, and what they have in common is not.
+    let parents = git(&copy.0, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert!(parents.ends_with(&format!(" {head} {}", repo.base)));
+    let merge = git(
+        &copy.0,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "merge",
+            "-p",
+            &repo.base,
+            "-p",
+            &head,
+        ],
+    );
+    git(&copy.0, &["update-ref", "--no-deref", "HEAD", &merge]);
+    assert_eq!(answer(&copy.0, &head, &[]), "no");
 }
 
 // ---- the documents that the code reads ----
@@ -673,13 +749,18 @@ fn the_old_name_in_a_document_is_found_without_the_crate() {
     let output = search();
     assert!(output.status.success(), "{}", text(&output));
 
-    let page = copy.0.join("docs/hive.md");
-    let before = fs::read_to_string(&page).unwrap();
+    // A page of its own: a real one that is read here would count as code.
+    let page = copy.0.join("docs/a-new-page.md");
     // In two parts, or this file would have the old name itself.
-    fs::write(&page, format!("{before}Open {}{}.\n", "Han", "gar")).unwrap();
+    fs::write(&page, format!("Open {}{}.\n", "Han", "gar")).unwrap();
+    git(&copy.0, &["add", "-A"]);
     let output = search();
     assert!(!output.status.success(), "{}", text(&output));
-    assert!(text(&output).contains("docs/hive.md:"), "{}", text(&output));
+    assert!(
+        text(&output).contains("docs/a-new-page.md:1:"),
+        "{}",
+        text(&output)
+    );
 }
 
 // ---- the workflows ----
@@ -820,12 +901,13 @@ fn the_linux_jobs_do_what_the_documents_say() {
         "        id: files\n",
         "          EVENT: ${{ github.event_name }}\n",
         "          BASE_REF: ${{ github.event.pull_request.base.ref }}\n",
-        "          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
         "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n",
         "        run: ./scripts/ci-files.sh >> \"$GITHUB_OUTPUT\"\n",
     ] {
         assert!(files.contains(line), "{line}");
     }
+    // The merge itself is checked out, and the base comes from it.
+    assert!(!files.contains("ref:") && !files.contains("base.sha"));
 }
 
 #[test]
