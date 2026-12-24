@@ -507,8 +507,8 @@ pub(crate) struct Live {
     clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
     open_failure: Arc<Mutex<OpenFailure>>,
-    /// The destination that the last view of this terminal shows.
-    told: RefCell<Option<links::Destination>>,
+    /// The destination that the last view of this terminal shows, and since when.
+    told: RefCell<Option<(links::Destination, Instant)>>,
     search_slot: Arc<Mutex<SearchSlot>>,
     waker: RefCell<Option<Waker>>,
     /// The copies of all tabs of the window.
@@ -1902,13 +1902,17 @@ impl Live {
     /// ⌘+Click on a link whose text is not its address. It opens the string that
     /// the window shows. Without that the press only lets it be shown.
     fn press_told(&self, to: &links::Destination, origin: (f32, f32)) {
-        let seen = self.told.borrow().as_ref() == Some(to);
+        let seen = self
+            .told
+            .borrow()
+            .as_ref()
+            .is_some_and(|(seen, _)| seen == to);
         let mut shown = self.shown.borrow_mut();
         let told = shown.link.told.as_ref().is_some_and(|told| told.to == *to);
         if self.transport.is_current() {
             let target = to.target();
             let there = match &target {
-                links::LinkTarget::File { path, .. } => path.exists(),
+                links::LinkTarget::File { path, .. } => shown.look.files.is_there(path),
                 _ => true,
             };
             shown.gesture = Some(PointerGesture::CmdClick { origin });
@@ -2523,7 +2527,8 @@ impl Live {
         }
         let told = shown.link.told.as_ref();
         children.extend(told.map(|told| self.told_view(told)));
-        self.told.replace(told.map(|told| told.to.clone()));
+        self.told
+            .replace(told.map(|told| (told.to.clone(), Instant::now())));
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
         )
@@ -3169,6 +3174,227 @@ mod tests {
         assert_eq!(
             live.shown.borrow().pressed_link,
             Some(links::LinkTarget::Url("https://a.com/old".to_owned()))
+        );
+    }
+
+    const FIELD: Rect = Rect {
+        x: 0.,
+        y: 0.,
+        width: 1000.,
+        height: 500.,
+    };
+
+    /// The pointer over the second cell of the first row, with ⌘ down.
+    fn on_link(live: &Live, phase: PointerPhase) {
+        let pressed = phase == PointerPhase::Down;
+        let command = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        live.pointer_input(raw_pointer(
+            phase,
+            pressed.then_some(PointerButton::Primary),
+            (look::FONT_SIZE * 0.6 * 1.5, 1.),
+            FIELD,
+            command,
+            u8::from(pressed),
+        ));
+    }
+
+    /// Presses on the link. Returns whether the press was taken as one on a
+    /// link, and what the release would open. It is not released.
+    fn press_link(live: &Live) -> (bool, Option<links::LinkTarget>) {
+        live.shown.borrow_mut().pressed_link = None;
+        on_link(live, PointerPhase::Down);
+        let shown = live.shown.borrow();
+        let taken = matches!(shown.gesture, Some(PointerGesture::CmdClick { .. }));
+        let opens = shown.pressed_link.clone();
+        drop(shown);
+        on_link(live, PointerPhase::Cancel);
+        (taken, opens)
+    }
+
+    /// The box of the last view is there since `ago`.
+    fn up_since(live: &Live, ago: Duration) {
+        let mut told = live.told.borrow_mut();
+        told.as_mut().expect("a box in the last view").1 = Instant::now() - ago;
+    }
+
+    fn osc_line(uri: &str) -> String {
+        format!("printf '\\033[H\\033]8;;{uri}\\033\\\\the page\\033]8;;\\033\\\\'; ")
+    }
+
+    const LONG: Duration = Duration::from_secs(1);
+
+    /// The central rule: a press opens the string of the last view, never one
+    /// that only the newest frame has.
+    #[test]
+    fn a_press_opens_only_a_destination_that_the_last_view_had() {
+        let (a, b) = ("https://a.example/a", "https://a.example/b");
+        let opens = |uri: &str| Some(links::LinkTarget::Url(uri.to_owned()));
+        let script = format!(
+            "stty -echo; {}echo; echo ONE; read x; {}printf '\\033[5;1HTWO'; exec sleep 30",
+            osc_line(a),
+            osc_line(b)
+        );
+        let (live, wakes) = start_live(&script, 60, 12);
+        wait_text(&live, &wakes, "ONE");
+        on_link(&live, PointerPhase::Move);
+        assert_eq!(press_link(&live), (true, None), "no view had a box yet");
+        let _ = live.view(false, || {});
+        up_since(&live, LONG);
+        assert_eq!(press_link(&live), (true, opens(a)));
+
+        live.transport.write_user(b"\n").unwrap();
+        wait_text(&live, &wakes, "TWO");
+        let told = live.shown.borrow().link.told.clone();
+        assert_eq!(told.expect("the new link").to.shown(), b);
+        assert_eq!(press_link(&live), (true, None), "the view still says a");
+        let _ = live.view(false, || {});
+        up_since(&live, LONG);
+        assert_eq!(press_link(&live), (true, opens(b)));
+    }
+
+    /// A program can change the link right before the button goes down.
+    #[test]
+    fn a_press_opens_nothing_until_the_box_was_there_long_enough_to_be_read() {
+        let uri = "https://a.example/a";
+        let (live, wakes) = start_live(&format!("{}echo; echo ONE; read x", osc_line(uri)), 60, 12);
+        wait_text(&live, &wakes, "ONE");
+        on_link(&live, PointerPhase::Move);
+        let _ = live.view(false, || {});
+        up_since(&live, Duration::ZERO);
+        assert_eq!(press_link(&live), (true, None));
+        // The same box in more views does not start again.
+        up_since(&live, LONG);
+        let _ = live.view(false, || {});
+        let url = links::LinkTarget::Url(uri.to_owned());
+        assert_eq!(press_link(&live), (true, Some(url)));
+        // It went away in between.
+        live.forget_held();
+        let _ = live.view(false, || {});
+        assert!(live.told.borrow().is_none());
+        on_link(&live, PointerPhase::Move);
+        let _ = live.view(false, || {});
+        assert_eq!(press_link(&live), (true, None));
+    }
+
+    /// The thread of the window asks the disk only for a file whose box was
+    /// read: a server that is gone can hold it for minutes.
+    #[test]
+    fn a_press_on_a_file_that_was_not_shown_does_not_ask_the_disk() {
+        use std::sync::atomic::AtomicUsize;
+        let line = osc_line("file:///some/file");
+        let (live, wakes) = start_live(&format!("{line}echo; echo ONE; read x"), 60, 12);
+        wait_text(&live, &wakes, "ONE");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let here = std::thread::current().id();
+        let count = Arc::clone(&asked);
+        live.shown.borrow_mut().look.files = FileCheck::asking(move |_| {
+            if std::thread::current().id() == here {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        });
+        press_link(&live);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no box");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while live.shown.borrow().link.told.is_none() {
+            assert!(Instant::now() < deadline);
+            on_link(&live, PointerPhase::Move);
+            live.shown.borrow_mut().look_again();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        press_link(&live);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no view with the box");
+        let _ = live.view(false, || {});
+        up_since(&live, Duration::ZERO);
+        press_link(&live);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "not long enough");
+        up_since(&live, LONG);
+        assert!(press_link(&live).1.is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// What is refused is no link: the press goes on as on any text.
+    #[test]
+    fn a_press_on_a_link_that_is_refused_is_not_taken() {
+        let long = format!("https://a.example/{}", "x".repeat(1500));
+        for uri in ["file:///no/such/file", "ftp://a.example/", long.as_str()] {
+            let script = format!("{}echo; echo ONE; read x", osc_line(uri));
+            let (live, wakes) = start_live(&script, 60, 12);
+            wait_text(&live, &wakes, "ONE");
+            on_link(&live, PointerPhase::Move);
+            assert_eq!(press_link(&live), (false, None), "{uri:.40}");
+        }
+    }
+
+    /// Measured with the fonts of the window. A width is laid out in whole
+    /// pixels, and a line that is one too narrow is painted as two.
+    #[test]
+    fn every_line_of_the_box_is_drawn_as_one_line_inside_it() {
+        use surface::{FontFamily, TextMeasurer as _};
+        let mut fonts = surface_wgpu::TextSystem::default();
+        for font in crate::fonts() {
+            fonts.add_font(font);
+        }
+        let mono = |size: f32, height: f32| {
+            Style::default()
+                .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
+                .font_size(size)
+                .line_height(height)
+                .text_style()
+        };
+        let text = mono(link_box::FONT_SIZE, link_box::LINE_HEIGHT);
+        let (live, _wakes) = start_live("exec sleep 30", 40, 8);
+        let mut wrong = Vec::new();
+        for size in [9., 10., 11., 12., 13.] {
+            let cell = CellMetrics {
+                height: cells::line_height(size),
+                ..fonts.cell_metrics(&mono(size, cells::line_height(size)))
+            };
+            for length in 8..150 {
+                let uri = format!("https://a.example/{}", "sign-up/".repeat(20));
+                let to = links::destination(&uri[..length + 10]).expect("an address");
+                let place = link_box::place(to.shown(), cell, (90, 30), (0, 0)).expect("room");
+                let told = Told { to, place };
+                let (seen, view_live) = (told.clone(), Rc::clone(&live));
+                let app = weave_desktop::WeaveApp::new(
+                    || {},
+                    move |_| {
+                        move || {
+                            let root = Node::new(Role::Window, "test").id("window");
+                            View::new(root.styled(Style::column()))
+                                .children([view_live.told_view(&seen)])
+                        }
+                    },
+                );
+                let mut window = surface_app::Runtime::new(app).expect("a window");
+                window
+                    .render_extended(1000., 800., &mut fonts)
+                    .expect("a frame");
+                let bounds = |id: &str| {
+                    let node = window.dom().by_id(id).expect("a node");
+                    window.computed().expect("a layout").nodes[node.index()].bounds
+                };
+                let of_box = bounds("link-destination-0");
+                for (index, line) in told.place.lines.iter().enumerate() {
+                    let of_line = bounds(&format!("link-destination-0-{index}"));
+                    let (width, height) = fonts.measure_text(line, &text, Some(of_line.width));
+                    let ends = (of_line.x + width, of_line.y + height);
+                    let inside =
+                        ends.0 <= of_box.x + of_box.width && ends.1 <= of_box.y + of_box.height;
+                    if height > link_box::LINE_HEIGHT || !inside {
+                        wrong.push((size, length, index, of_line.width, width, height));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} lines: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
         );
     }
 

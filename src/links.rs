@@ -2636,7 +2636,9 @@ mod tests {
             ("file:///a/中.md", "/a/中.md"),
             ("file:///a/100%25%3F%23.md", "/a/100%?#.md"),
             ("file:///network.txt", "/network.txt"),
-            ("file:///home/net/x", "/home/net/x"),
+            ("file:///srv/net/x", "/srv/net/x"),
+            ("file:///srv/home/x", "/srv/home/x"),
+            ("file:///Volumes/USB/x", "/Volumes/USB/x"),
         ] {
             let to = destination(uri).unwrap_or_else(|| panic!("{uri:?} is refused"));
             assert_eq!(to.shown(), wanted);
@@ -2752,6 +2754,15 @@ mod tests {
                 ],
             ),
             (
+                "a path that is written from right to left",
+                vec![
+                    "file:///a/%D7%90.md",
+                    "file:///a/%D8%A7%D8%A8/b.md",
+                    "file:///a/%F0%90%B4%80",
+                    "file:///a/\u{fe8d}",
+                ],
+            ),
+            (
                 "a path that can ask a server",
                 vec![
                     "file:///net/a.example/x",
@@ -2763,6 +2774,14 @@ mod tests {
                     "file:///net",
                     "file:///etc/../net/a",
                     "file:///System/Volumes/Data/net/a",
+                    "file:///system/VOLUMES/data/Net/a",
+                    "file:///home/a.example/x",
+                    "file:///HOME",
+                    "file:///Volumes/Macintosh%20HD/net/a",
+                    "file:///volumes/Macintosh%20HD/System/Volumes/Data/home/a",
+                    // Letters that a disk without case takes for K and S.
+                    "file:///Networ%E2%84%AA/x",
+                    "file:///%C5%BFystem/Volumes/Data/net/a",
                 ],
             ),
         ] {
@@ -2770,6 +2789,31 @@ mod tests {
                 assert_eq!(destination(uri), None, "{why}: {uri:?}");
             }
         }
+    }
+
+    /// `open` takes an address for a file when there is one with that name in its
+    /// folder.
+    #[test]
+    fn the_program_that_opens_runs_in_a_folder_without_such_files() {
+        let dir = scratch_dir("open-folder");
+        let (program, record) = (dir.join("open"), dir.join("folder"));
+        let script = format!("#!/bin/sh\npwd > '{}'\n", record.display());
+        std::fs::write(&program, script).unwrap();
+        let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&program, may_run).unwrap();
+        let target = LinkTarget::Url("https://a.example/".to_owned());
+        open_with(&program, &target, || {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let folder = loop {
+            let folder = std::fs::read_to_string(&record).unwrap_or_default();
+            if folder.ends_with('\n') {
+                break folder;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(folder, "/\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Text right against a link of the program: the link opens nothing. A

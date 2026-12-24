@@ -78,6 +78,12 @@ fn click(window: &mut Window, column: u32, row: u32) {
     }
 }
 
+/// The box has to be there for a moment before a press opens anything.
+fn read_box(window: &mut Window) {
+    std::thread::sleep(Duration::from_millis(350));
+    window.draw();
+}
+
 /// What the program that opens was told since `before` lines.
 fn told(before: usize) -> Vec<String> {
     let log = std::fs::read_to_string(opened()).unwrap();
@@ -168,6 +174,7 @@ fn a_click_opens_exactly_what_the_box_says() {
         over(&mut window, 3, 0, COMMAND);
         let said = shown(&window).unwrap_or_else(|| panic!("no box for {uri:?}"));
         assert_eq!(said, wanted);
+        read_box(&mut window);
         click(&mut window, 3, 0);
         wait_told(&mut window, &said);
     }
@@ -183,6 +190,7 @@ fn a_press_before_the_destination_was_shown_opens_nothing() {
     assert!(!was_told("/first-press"));
     // It is there now, and the next one opens it.
     assert_eq!(shown(&window).as_deref(), Some(to));
+    read_box(&mut window);
     click(&mut window, 3, 0);
     wait_told(&mut window, to);
 }
@@ -275,6 +283,7 @@ fn a_file_is_shown_decoded_and_opens_as_a_path_in_the_text_does() {
         over(&mut window, 3, 0, COMMAND);
         window.wait("the path", |w| shown(w).as_deref() == Some(path.as_str()));
         assert_eq!(lines(&window), ["the notes"]);
+        read_box(&mut window);
         click(&mut window, 3, 0);
         // What could run is only revealed, as for a path in the text. Whether a
         // text file is too, the default application of this Mac decides.
@@ -292,6 +301,7 @@ fn a_file_is_shown_decoded_and_opens_as_a_path_in_the_text_does() {
     let mut window = showing(&osc(&format!("file://{encoded}/gone.txt"), "the notes"));
     over(&mut window, 3, 0, COMMAND);
     window.wait("the path", |w| shown(w).is_some());
+    read_box(&mut window);
     std::fs::remove_file(&gone).unwrap();
     click(&mut window, 3, 0);
     window.settle(A_WHILE);

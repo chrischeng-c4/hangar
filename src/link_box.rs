@@ -94,7 +94,8 @@ mod tests {
         assert_eq!(place.lines, ["https://a.example/x"]);
         // 10 px below the end of the third row.
         assert_eq!((place.top, place.height), (70., 28.));
-        assert_eq!(place.width, 19. * 8. + 20.);
+        // One pixel more than it needs, for the layout in whole pixels.
+        assert_eq!(place.width, 19. * 8. + 20. + 1.);
     }
 
     #[test]
@@ -131,6 +132,28 @@ mod tests {
         assert_eq!(place(&text, CELL, (100, 7), (0, 0)), None);
         assert_eq!(place("https://a.example", CELL, (100, 2), (0, 1)), None);
         assert_eq!(place("https://a.example", CELL, (3, 30), (0, 0)), None);
+    }
+
+    #[test]
+    fn its_width_is_whole_and_more_than_its_text_needs() {
+        for size in [9., 10., 11., 12., 13., 24.] {
+            let cell = CellMetrics {
+                width: size * 0.6,
+                height: size * 1.4,
+            };
+            for length in 1..200 {
+                let text = "x".repeat(length);
+                let place = place(&text, cell, (90, 40), (0, 0)).expect("room");
+                let longest = place.lines.iter().map(String::len).max().unwrap() as f32;
+                let needs = longest * FONT_SIZE * 0.6 + 2. * PADDING.0;
+                assert_eq!(place.width, place.width.trunc(), "{size} {length}");
+                assert!(place.width >= needs + 1., "{size} {length}: {place:?}");
+                assert!(
+                    place.width <= 90. * cell.width,
+                    "{size} {length}: {place:?}"
+                );
+            }
+        }
     }
 
     #[test]
