@@ -138,6 +138,32 @@ fn command_v_pastes_and_marks_it_when_the_program_asked() {
     window.see("two^[[201~");
 }
 
+/// The program looks for a picture itself then (#301).
+#[test]
+fn command_v_without_a_text_sends_an_empty_paste() {
+    for text in [None, Some("")] {
+        let mut window =
+            Window::sh("stty -echo -icanon; printf '\\033[?2004h'; echo ready; exec cat -v");
+        window.see("ready");
+        if let Some(text) = text {
+            window.clipboard.set_text(text).unwrap();
+        }
+        window.command("v");
+        window.type_text("after");
+        window.see("^[[200~^[[201~after");
+    }
+}
+
+#[test]
+fn command_v_without_a_text_sends_nothing_without_bracketed_paste() {
+    let mut window = Window::sh("stty -echo -icanon; echo ready; exec cat -v");
+    window.see("ready");
+    window.command("v");
+    window.type_text("after");
+    let grid = window.see("after");
+    assert!(!grid.text().contains('^'), "{}", grid.text());
+}
+
 #[test]
 fn the_wheel_scrolls_back_and_typing_returns() {
     let mut window =

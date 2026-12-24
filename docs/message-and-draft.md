@@ -57,7 +57,7 @@ The queue of the tab writes all keys of this window, in their order. It remember
 | The last keys | When the box counts as read |
 |---|---|
 | Text, also Chinese or a text that an input method has committed, and a short paste | The text in front of the cursor ends with it. The rows of the box are joined and blanks do not count, so it does not matter where a line is broken. The `!` of the shell mode counts as a letter, also in front of a pasted command. The last letters are enough when at least two of them are different and they were not typed before: in vim `i` and `hello` are one run, and the box shows `hello` |
-| The same, but the box cannot prove it: one letter, or one letter repeated; a text that was typed before too (`abc`, an arrow, `abc`, or a long `hahaha`), because the box may have ended with it already; a blank or an emoji at the end (they are not compared); a paste that is shown as `[Pasted text #1 +4 lines]` or `[Image #1]` | It looks right, and the last key is 1 s old |
+| The same, but the box cannot prove it: one letter, or one letter repeated; a text that was typed before too (`abc`, an arrow, `abc`, or a long `hahaha`), because the box may have ended with it already; a blank or an emoji at the end (they are not compared); a paste that is shown as `[Pasted text #1 +4 lines]` or `[Image #1]`, also after ⌘V with a picture, which is an empty paste (#301) | It looks right, and the last key is 1 s old |
 | Every other key: arrows, Escape, Tab, a shortcut, a deletion, Enter, a mouse button (it moves the cursor), a key that answers a question, also one that another tab sends with `--no-enter` | The last key is 1 s old |
 | Reports of the wheel, of a mouse that moves, and of the focus | At once, they do not count |
 
@@ -103,7 +103,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `rustermd` did not answer; the message was not typed | no |
 | The connection was lost while the message was typed; it may have been sent | no |
 
-**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
 
 ## Limits
 
@@ -111,6 +111,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - For Codex and Antigravity Rusterm knows only the keys that went through this window. After a restart of the window it does not know of an older half written line.
 - The box can still be read too early in three cases: when a key that the box cannot prove (the second and third row of the table [above](#keys-that-are-not-drawn-yet)) is drawn more than 1 s late, when text is drawn more than 10 s late, and when another client typed the key, which gets only the 150 ms. The same holds for keys that went through an earlier window. Then the message is typed behind the key. The exact comparison before the Enter still stops it, except for a message that is taller than the box. A `Ctrl+S` of the user in that time can lose their stash.
+- Claude Code reads a picture from the clipboard after ⌘V, and shows `Pasting…` meanwhile. Rusterm does not read that sign. When the picture takes longer than 1 s, the message can be typed before it, and the exact comparison before the Enter stops a message that has the picture in it by then.
 - After 10 s a Claude Code that hangs cannot be told from one that draws nothing for a letter. The message is typed then, and can come behind the letters when it goes on. Enter is not pressed, and the sender is told.
 - When the box ended with the same text, or with the same last two or more letters, before the user typed it again, and that text did not come through this window in the last 256 letters (an old prompt that Up has brought back, or a draft from before a restart of the window), it is taken for the new one. Then the 150 ms are the limit, as before.
 - After a letter that is not drawn, such as a command of vim, a message that comes within 10 s is not sent. The sender is told.

@@ -177,6 +177,20 @@ fn a_draft_stays_and_the_message_is_sent_alone_also_while_claude_works() {
     }
 }
 
+/// The clipboard of the test has no text, so ⌘V is an empty paste (#301).
+#[test]
+fn a_picture_that_was_pasted_is_a_draft() {
+    let mut app = open("picture", &[""]);
+    show(&mut app, 1);
+    support::slow_app::command(&mut app.harness, "v", false);
+    let sent = send(&mut app, 1, "the message").expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<the message>"), "{screen}");
+    assert_eq!(screen.matches("SENT<").count(), 1, "{screen}");
+    assert!(screen.contains("❯ [Image #1]"), "{screen}");
+}
+
 /// What is typed meanwhile goes on with the draft.
 #[test]
 fn keys_of_the_user_stay_behind_the_message() {

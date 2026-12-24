@@ -15,6 +15,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The text for a paste, empty when the clipboard has none, as with a picture.
+/// `None` when it could not be read.
+pub(crate) fn text_of(clipboard: &Clipboard) -> Option<String> {
+    let text = clipboard.get_text();
+    let text = text.inspect_err(|error| eprintln!("{CLI}: {error}"));
+    text.ok().map(Option::unwrap_or_default)
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Copies(Arc<Mutex<State>>);
 
@@ -135,12 +143,12 @@ impl Copied {
         }
     }
 
-    /// What a paste types that waited for it. `clipboard` is the text that was
-    /// there at the paste.
-    pub(crate) fn or(&self, clipboard: String) -> Option<String> {
+    /// What a paste types that waited for it. `clipboard` is what [`text_of`]
+    /// gave at the paste.
+    pub(crate) fn or(&self, clipboard: Option<String>) -> Option<String> {
         match &*lock(&self.text) {
             Text::There(text) => Some(text.clone()),
-            Text::Nothing => Some(clipboard),
+            Text::Nothing => clipboard,
             Text::Late | Text::Failed => None,
         }
     }
@@ -178,7 +186,7 @@ mod tests {
             let late = copies.late().expect("late");
             copying.finish(&clipboard, text);
             late.wait(&|| false);
-            assert_eq!(late.or("old".into()), pasted);
+            assert_eq!(late.or(Some("old".into())), pasted);
             assert!(copies.late().is_none());
         }
     }

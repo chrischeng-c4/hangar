@@ -210,7 +210,8 @@ impl Answer {
 
 /// Whether a line is half written after `bytes` of the user.
 pub(crate) fn half_written_after(before: bool, bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
+    // ⌘V without a text is an empty paste.
+    if matches!(bytes, b"" | b"\x1b[200~\x1b[201~") {
         return before;
     }
     // Enter and Ctrl+C, also as the Kitty keyboard protocol writes them.
@@ -1966,6 +1967,9 @@ mod tests {
         assert!(!after(&[b"a", b"\x1b[13u"]));
         assert!(after(&[b"a", b"\x1b\r"]), "a new line in the text");
         assert!(after(&[b"\x1b[200~a\r\x1b[201~"]));
+        // ⌘V with a picture (#301): Codex and Antigravity get no letter.
+        assert!(!after(&[b"\x1b[200~\x1b[201~"]));
+        assert!(after(&[b"a", b"\x1b[200~\x1b[201~"]));
         assert!(!after(&[b"a", b"\x03"]), "Ctrl+C clears the line");
         assert!(!after(&[b"a", b"\x1b[99;5u"]));
         // They bring back what was typed before.
