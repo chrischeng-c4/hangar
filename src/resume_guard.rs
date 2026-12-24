@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::claude_session::{
-    encode_project_dir, is_valid_session_id, names, opened_session, opens, Folder, Living,
+    encode_project_dir, is_valid_session_id, names, opened_session, opens, Doubt, Folder, Living,
     Processes, Transcripts,
 };
 use crate::profiles::{Binding, DEFAULT};
@@ -154,6 +154,8 @@ pub(crate) struct Guard {
     /// The session files of each configuration folder.
     folders: Vec<Folder>,
     alive: HashSet<u32>,
+    /// The processes that may not be the writers of their session files.
+    doubts: HashMap<u32, Doubt>,
     args: HashMap<u32, Vec<String>>,
     processes: Arc<dyn Processes>,
     lookup: Lookup,
@@ -288,15 +290,23 @@ fn id_in(from: &str) -> Option<&str> {
 
 impl Guard {
     pub(crate) fn new(configs: Vec<PathBuf>, processes: Arc<dyn Processes>) -> Self {
-        let folders = configs
+        let mut folders: Vec<Folder> = configs
             .iter()
             .map(|config| Folder::load(&config.join("sessions")))
             .collect();
         // After the files: a process that wrote one of them is in the table.
         let alive = processes.table().into_iter().map(|(pid, _)| pid).collect();
+        // But the id of a file can have gone to another process in between.
+        let mut starts = HashMap::new();
+        let mut start = |pid| *starts.entry(pid).or_insert_with(|| processes.start(pid));
+        let doubts = folders
+            .iter_mut()
+            .flat_map(|folder| folder.check_writers(&alive, &mut start))
+            .collect();
         Self {
             folders,
             alive,
+            doubts,
             ..Self::empty(configs, processes)
         }
     }
@@ -346,6 +356,7 @@ impl Guard {
         Self {
             folders: Vec::new(),
             alive: HashSet::new(),
+            doubts: HashMap::new(),
             args: HashMap::new(),
             processes,
             lookup: Lookup {
@@ -449,16 +460,24 @@ impl Guard {
         if held {
             return Some(Answer::Held);
         }
-        // A process without a session file: attached, or only just started.
+        // A process without a session file: attached, or only just started. And
+        // one that may not be the writer of its file.
+        let not_known = |pid: &u32| self.doubts.get(pid) == Some(&Doubt::NotKnown);
         let without: Vec<u32> = self
             .alive
             .iter()
             .copied()
-            .filter(|pid| living.iter().all(|(_, l)| l.pid != *pid))
+            .filter(|pid| not_known(pid) || living.iter().all(|(_, l)| l.pid != *pid))
             .collect();
         let mut attached = Vec::new();
+        // A Claude of this project whose conversation cannot be told.
+        let mut unsure = Vec::new();
         for pid in without {
             let args = self.args(pid);
+            let doubt = self.doubts.get(&pid).copied();
+            if args.is_empty() && self.may_live(pid, doubt) {
+                unsure.push(pid);
+            }
             if !opens(&args) {
                 continue;
             }
@@ -474,11 +493,11 @@ impl Guard {
             {
                 Some(own) if own.iter().any(|id| chain.contains(id)) => return Some(Answer::Held),
                 Some(_) => {}
+                // Its file could stand for it here, and may not be its own.
+                None if doubt == Some(Doubt::NotKnown) => unsure.push(pid),
                 None => attached.push(pid),
             }
         }
-        // A Claude of this project whose conversation cannot be told.
-        let mut unsure = Vec::new();
         for (at, process) in &living {
             if !process.background && !process.headless && self.is_unsure(&[*at], process.pid) {
                 unsure.push(process.pid);
@@ -541,6 +560,16 @@ impl Guard {
                     .chain(&job.id, false)
                     .is_some_and(|own| own.iter().any(|other| other == id))
         })
+    }
+
+    /// Whether a process that has a file which may not be its own still runs, as
+    /// far as it answers. One that has ended says nothing at all.
+    fn may_live(&self, pid: u32, doubt: Option<Doubt>) -> bool {
+        match doubt {
+            Some(Doubt::Another) => true,
+            Some(Doubt::NotKnown) => self.processes.cwd(pid).is_some(),
+            None => false,
+        }
     }
 
     /// Whether `pid` is unsure in each of the folders `at`.
