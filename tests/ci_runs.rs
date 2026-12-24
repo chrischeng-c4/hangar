@@ -1,0 +1,858 @@
+//! What CI runs, and when the check `gate` passes (#317, docs/ci.md). The
+//! decisions are in `scripts/ci-*.sh`, so they are tried here without GitHub.
+//! What only GitHub can evaluate is compared with its exact text.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A folder of its own for one test, removed at the end.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rusterm-ci-runs-{}-{number}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=test", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "gc.auto=0"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {}", text(&output));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+// ---- the files of a pull request ----
+
+/// A repository with a `main` and a pull request that begins there.
+struct Repo {
+    dir: Scratch,
+    base: String,
+}
+
+const START: [&str; 7] = [
+    "README.md",
+    "design/profiles.md",
+    "docs/agent-context.md",
+    "docs/hive.md",
+    "docs/rename.md",
+    "src/lib.rs",
+    "src/long.rs",
+];
+
+impl Repo {
+    fn new() -> Self {
+        let dir = Scratch::new("files");
+        git(&dir.0, &["init", "-q", "-b", "main"]);
+        let mut repo = Self {
+            dir,
+            base: String::new(),
+        };
+        for file in START {
+            repo.write(file, &format!("{file}\n").repeat(30));
+        }
+        repo.base = repo.commit("start");
+        git(&repo.dir.0, &["switch", "-q", "-c", "work"]);
+        repo
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir.0
+    }
+
+    fn write(&self, file: &str, body: &str) {
+        let path = self.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn commit(&self, message: &str) -> String {
+        git(self.path(), &["add", "-A"]);
+        git(
+            self.path(),
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
+        self.head()
+    }
+
+    fn head(&self) -> String {
+        git(self.path(), &["rev-parse", "HEAD"])
+    }
+
+    /// The answer for a pull request of the current commit into `main`.
+    fn answer(&self) -> String {
+        self.answer_with(&[])
+    }
+
+    fn answer_with(&self, changed: &[(&str, &str)]) -> String {
+        answer(self.path(), &self.base, &self.head(), changed)
+    }
+}
+
+/// Runs `scripts/ci-files.sh` in `dir`. It must not fail: it says "no" when it
+/// cannot know, so that everything runs.
+fn answer(dir: &Path, base: &str, head: &str, changed: &[(&str, &str)]) -> String {
+    let output = Command::new("/bin/bash")
+        .arg(root().join("scripts/ci-files.sh"))
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .env("EVENT", "pull_request")
+        .env("BASE_REF", "main")
+        .env("BASE_SHA", base)
+        .env("HEAD_SHA", head)
+        .envs(changed.iter().copied())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    // One line and nothing else: it goes into the outputs of the job.
+    match String::from_utf8(output.stdout).unwrap().as_str() {
+        "documents=yes\n" => "yes".to_owned(),
+        "documents=no\n" => "no".to_owned(),
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+#[test]
+fn a_change_in_docs_and_design_is_only_documents() {
+    let repo = Repo::new();
+    repo.write("docs/hive.md", "new\n");
+    repo.write("docs/more/new page.md", "new\n");
+    repo.write("design/v9.9.9/Main.dc.html", "new\n");
+    repo.commit("documents");
+    assert_eq!(repo.answer(), "yes");
+    fs::remove_file(repo.path().join("docs/hive.md")).unwrap();
+    repo.commit("one is deleted");
+    assert_eq!(repo.answer(), "yes");
+    git(
+        repo.path(),
+        &["mv", "design/profiles.md", "docs/profiles.md"],
+    );
+    repo.commit("one moves");
+    assert_eq!(repo.answer(), "yes");
+}
+
+#[test]
+fn one_other_file_and_everything_runs() {
+    for file in [
+        "src/lib.rs",
+        "src/docs/new.md",
+        "README.md",
+        "AGENTS.md",
+        "docs",
+        "docs.md",
+        "documents/a.md",
+        "my-docs/a.md",
+        "designs/a.md",
+        ".github/workflows/ci.yml",
+        "plugin/docs/a.md",
+        // The files that the code or a test reads.
+        "docs/agent-context.md",
+        "docs/agent-guide.md",
+        "docs/agent-pipeline.md",
+        "docs/rename.md",
+        // It changes how git writes the files beside it.
+        "docs/.gitattributes",
+        "docs/.hidden/a.md",
+        // Unusual names: no guess.
+        "docs/a\nb.md",
+        "docs/\"a\".md",
+        "docs/\u{e9}.md",
+        "docs/$(a).md",
+        "docs/-a.md",
+    ] {
+        let repo = Repo::new();
+        repo.write("docs/new.md", "new\n");
+        if file == "docs" {
+            fs::remove_dir_all(repo.path().join("docs")).unwrap();
+        }
+        repo.write(file, "changed\n");
+        repo.commit("a document and more");
+        assert_eq!(repo.answer(), "no", "{file:?}");
+    }
+}
+
+/// On macOS both names are one file, so this replaces what the code reads.
+#[test]
+fn a_name_that_differs_only_in_case_is_the_file_that_the_code_reads() {
+    let repo = Repo::new();
+    // The file system of the test may not know two such names, git does.
+    let body = repo.path().join("body");
+    fs::write(&body, "other\n").unwrap();
+    let blob = git(
+        repo.path(),
+        &["hash-object", "-w", "--", body.to_str().unwrap()],
+    );
+    let entry = format!("100644,{blob},docs/Agent-Context.md");
+    git(
+        repo.path(),
+        &["update-index", "--add", "--cacheinfo", &entry],
+    );
+    git(repo.path(), &["commit", "-q", "-m", "case"]);
+    let tree = git(repo.path(), &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(tree.contains("docs/Agent-Context.md"), "{tree}");
+    assert_eq!(repo.answer(), "no");
+}
+
+#[test]
+fn a_file_that_moves_counts_in_both_places() {
+    for (from, to) in [
+        ("src/long.rs", "docs/long.md"),
+        ("docs/hive.md", "src/hive.md"),
+        ("docs/rename.md", "docs/renamed.md"),
+        ("docs/hive.md", "hive.md"),
+    ] {
+        let repo = Repo::new();
+        git(repo.path(), &["config", "diff.renames", "copies"]);
+        git(repo.path(), &["mv", from, to]);
+        repo.commit("a move");
+        assert_eq!(repo.answer(), "no", "{from} -> {to}");
+    }
+}
+
+#[test]
+fn a_deleted_file_counts() {
+    for file in ["src/lib.rs", "docs/agent-context.md"] {
+        let repo = Repo::new();
+        fs::remove_file(repo.path().join(file)).unwrap();
+        repo.write("docs/hive.md", "new\n");
+        repo.commit("a deletion");
+        assert_eq!(repo.answer(), "no", "{file}");
+    }
+}
+
+#[test]
+fn many_files_are_all_looked_at() {
+    let repo = Repo::new();
+    for number in 0..4000 {
+        repo.write(&format!("docs/many/page-{number}.md"), "new\n");
+    }
+    repo.commit("many documents");
+    assert_eq!(repo.answer(), "yes");
+    repo.write("src/z.rs", "new\n");
+    repo.commit("the last one is code");
+    assert_eq!(repo.answer(), "no");
+}
+
+#[test]
+fn what_changed_on_main_meanwhile_does_not_count() {
+    let mut repo = Repo::new();
+    repo.write("docs/hive.md", "new\n");
+    repo.commit("a document");
+    git(repo.path(), &["switch", "-q", "main"]);
+    repo.write("src/lib.rs", "main goes on\n");
+    repo.base = repo.commit("main goes on");
+    git(repo.path(), &["switch", "-q", "work"]);
+    assert_eq!(repo.answer(), "yes");
+    // Nor does it when the branch takes it over.
+    git(repo.path(), &["merge", "-q", "--no-edit", "main"]);
+    assert_eq!(repo.answer(), "yes");
+    // But a change in that merge does.
+    repo.write("src/lib.rs", "changed in the merge\n");
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-q", "--amend", "--no-edit"]);
+    assert_eq!(repo.answer(), "no");
+}
+
+#[test]
+fn a_doubt_means_that_everything_runs() {
+    let repo = Repo::new();
+    assert_eq!(repo.answer(), "no", "no commit at all");
+    repo.commit("empty");
+    assert_eq!(repo.answer(), "no", "no changed file");
+    repo.write("docs/hive.md", "new\n");
+    repo.commit("a document");
+    assert_eq!(repo.answer(), "yes");
+
+    let unknown = "0123456789012345678901234567890123456789";
+    let short = &repo.base[..12];
+    for (name, value) in [
+        ("BASE_SHA", ""),
+        ("BASE_SHA", unknown),
+        ("BASE_SHA", short),
+        ("BASE_SHA", "main"),
+        ("BASE_SHA", "--help"),
+        ("HEAD_SHA", ""),
+        ("HEAD_SHA", unknown),
+        ("HEAD_SHA", "HEAD"),
+        // Only a pull request into `main`. Any other base can change to `main`
+        // later, and the result of the check stays with the commit.
+        ("BASE_REF", ""),
+        ("BASE_REF", "feat/other"),
+        ("BASE_REF", "main2"),
+        ("BASE_REF", "refs/heads/main"),
+        // A run on `main` and a run by hand always test everything.
+        ("EVENT", ""),
+        ("EVENT", "push"),
+        ("EVENT", "workflow_dispatch"),
+        ("EVENT", "pull_request_target"),
+        // No git at all.
+        ("PATH", "/nowhere"),
+    ] {
+        assert_eq!(repo.answer_with(&[(name, value)]), "no", "{name}={value}");
+    }
+    let nowhere = Scratch::new("no-repo");
+    assert_eq!(answer(&nowhere.0, &repo.base, &repo.head(), &[]), "no");
+}
+
+#[test]
+fn no_or_two_merge_bases_mean_that_everything_runs() {
+    let repo = Repo::new();
+    git(repo.path(), &["switch", "-q", "--orphan", "alone"]);
+    repo.write("docs/hive.md", "new\n");
+    repo.commit("no common commit");
+    assert_eq!(repo.answer(), "no");
+
+    // Two branches that each took over the other: two merge bases.
+    let mut repo = Repo::new();
+    repo.write("docs/one.md", "new\n");
+    let ours = repo.commit("ours");
+    git(repo.path(), &["switch", "-q", "main"]);
+    repo.write("docs/two.md", "new\n");
+    let theirs = repo.commit("theirs");
+    git(repo.path(), &["merge", "-q", "--no-edit", &ours]);
+    repo.base = repo.head();
+    git(repo.path(), &["switch", "-q", "work"]);
+    git(repo.path(), &["merge", "-q", "--no-edit", &theirs]);
+    repo.write("docs/three.md", "new\n");
+    repo.commit("go on");
+    let bases = git(repo.path(), &["merge-base", "--all", &repo.base, "HEAD"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    assert_eq!(repo.answer(), "no");
+}
+
+#[test]
+fn a_checkout_without_the_history_means_that_everything_runs() {
+    let mut repo = Repo::new();
+    repo.write("docs/hive.md", "new\n");
+    let head = repo.commit("a document");
+    git(repo.path(), &["switch", "-q", "main"]);
+    repo.base = repo.commit("main goes on");
+    git(repo.path(), &["switch", "-q", "work"]);
+    assert_eq!(repo.answer(), "yes");
+    let copy = Scratch::new("shallow");
+    let from = format!("file://{}", repo.path().display());
+    git(
+        &copy.0,
+        &[
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &from,
+            ".",
+        ],
+    );
+    assert_eq!(answer(&copy.0, &repo.base, &head, &[]), "no");
+}
+
+// ---- the documents that the code reads ----
+
+/// The documents that count as code, from the script itself.
+fn read_by_code() -> BTreeSet<String> {
+    let output = Command::new("/bin/bash")
+        .arg(root().join("scripts/ci-files.sh"))
+        .arg("--read-by-code")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lines of the code that name `docs` or `design` and read no document of this
+/// repository: the file and a part of the line. Add a line here only when that
+/// is so. For a document that is read, extend the list in `scripts/ci-files.sh`.
+const READS_NO_DOCUMENT: &[(&str, &str)] = &[
+    ("scripts/licenses.py", "Rusterm.app (docs/bundled-rush.md)"),
+    ("src/discover.rs", "create_dir_all(root.join(\"docs\"))"),
+    ("src/discover.rs", "\"repo/feat/docs\""),
+    ("src/lib.rs", "\"/repos/main/docs\""),
+    ("src/lib.rs", "\"docs\"),"),
+    ("src/links.rs", "https://example.com/docs/"),
+    ("src/sample.rs", "~/dev/design-system/docs"),
+    ("tests/control.rs", "main.join(\"docs\")"),
+    ("tests/control.rs", "(&inside, \"docs\", \"alongside\")"),
+    ("tests/workspace.rs", "create_dir(picked.join(\"docs\"))"),
+    ("tests/workspace.rs", "{expected_folder}/docs"),
+];
+
+/// Files that name many documents and are not searched.
+const NOT_SEARCHED: [&str; 3] = [
+    // The list itself.
+    "scripts/ci-files.sh",
+    "tests/ci_runs.rs",
+    // It reads every document, and so it runs for each change
+    // (`scripts/ci-names.sh`).
+    "tests/names.rs",
+];
+
+/// The paths in `line` that begin with the folder `docs` or `design`, also
+/// inside a longer path. The name of the folder alone is one too.
+fn documents_in(line: &str) -> Vec<String> {
+    let part = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+    let mut found = Vec::new();
+    for folder in ["docs", "design"] {
+        for (at, _) in line.match_indices(folder) {
+            let rest = &line[at + folder.len()..];
+            let whole = !line[..at].ends_with(part)
+                && (rest.is_empty() || rest.starts_with(['/', '"', '\'', '`', ')']));
+            if whole {
+                let path: String = line[at..]
+                    .chars()
+                    .take_while(|&c| part(c) || c == '/')
+                    .collect();
+                found.push(path.trim_end_matches('.').to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Each line of code that names a document, but no whole-line comment.
+fn lines_that_name_a_document() -> Vec<(String, usize, String)> {
+    let files = git(
+        root(),
+        &[
+            "ls-files",
+            "src",
+            "tests",
+            "scripts",
+            "build.rs",
+            "Cargo.toml",
+            ".github",
+        ],
+    );
+    let mut found = Vec::new();
+    for file in files.lines() {
+        if NOT_SEARCHED.contains(&file) || file.ends_with(".md") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root().join(file)) else {
+            continue;
+        };
+        for (at, line) in text.lines().enumerate() {
+            let line = line.trim();
+            let comment = if file.ends_with(".rs") { "//" } else { "#" };
+            if !line.starts_with(comment) && !documents_in(line).is_empty() {
+                found.push((file.to_owned(), at + 1, line.to_owned()));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_search_finds_a_document_in_a_line() {
+    for (line, wanted) in [
+        ("include_str!(\"../docs/a-b.md\")", "docs/a-b.md"),
+        ("root.join(\"docs\").join(name)", "docs"),
+        ("for file in docs/*.md", "docs/"),
+        ("cat \"$root/docs/$name\"", "docs/"),
+        ("read_dir('design')", "design"),
+        (
+            "root.join(\"design/v1/canvas.json\")",
+            "design/v1/canvas.json",
+        ),
+    ] {
+        assert_eq!(documents_in(line), [wanted], "{line}");
+    }
+    for line in ["let design = 1;", "\"checkout-docs/\"", "\"docs-2/a\""] {
+        assert!(documents_in(line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn every_document_that_the_code_reads_counts_as_code() {
+    let list = read_by_code();
+    let mut used: BTreeMap<&(&str, &str), u32> =
+        READS_NO_DOCUMENT.iter().map(|entry| (entry, 0)).collect();
+    let mut named = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for (file, at, line) in lines_that_name_a_document() {
+        let mut rest = line.clone();
+        for entry in READS_NO_DOCUMENT {
+            if entry.0 == file && rest.contains(entry.1) {
+                rest = rest.replace(entry.1, "");
+                *used.get_mut(entry).unwrap() += 1;
+            }
+        }
+        for document in documents_in(&rest) {
+            if list.contains(&document) {
+                named.insert(document);
+            } else {
+                wrong.push(format!("{file}:{at}: {document}: {line}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "These lines name a document. If the code or a test reads it, add it to \
+         the list in scripts/ci-files.sh, so that a change of it runs the tests. \
+         If not, add the line to READS_NO_DOCUMENT.\n{}",
+        wrong.join("\n")
+    );
+    let unused: Vec<_> = used.iter().filter(|(_, &times)| times == 0).collect();
+    assert!(unused.is_empty(), "no such line any more: {unused:?}");
+    assert_eq!(named, list, "the list has a document that no code reads");
+    for document in &list {
+        assert!(root().join(document).is_file(), "{document}");
+    }
+}
+
+// ---- the gate ----
+
+const EVENTS: [&str; 4] = ["pull_request", "push", "workflow_dispatch", ""];
+const DRAFTS: [&str; 3] = ["true", "false", ""];
+const ANSWERS: [&str; 4] = ["yes", "no", "", "Yes"];
+const RESULTS: [&str; 5] = ["success", "failure", "cancelled", "skipped", ""];
+
+/// The rule of docs/ci.md, written a second time on purpose.
+fn should_pass(facts: [&str; 7]) -> bool {
+    let [event, draft, documents, linux, files, lint, tests] = facts;
+    if linux != "success" || files != "success" {
+        return false;
+    }
+    let ran = lint == "success" && tests == "success";
+    let good = |result: &str| result == "success" || result == "skipped";
+    let may_skip = event == "pull_request" && (draft == "true" || documents == "yes");
+    ran || (may_skip && good(lint) && good(tests))
+}
+
+#[test]
+fn the_gate_is_right_for_every_combination() {
+    // All in one shell: a process for each of the 30000 would take minutes.
+    let quoted = |values: &[&str]| {
+        let all: Vec<_> = values.iter().map(|value| format!("'{value}'")).collect();
+        all.join(" ")
+    };
+    let results = quoted(&RESULTS);
+    let script = format!(
+        "source \"$1\" || exit 9
+        for EVENT in {}; do for DRAFT in {}; do for DOCUMENTS in {}; do
+        for LINUX in {results}; do for FILES in {results}; do
+        for LINT in {results}; do for TESTS in {results}; do
+            if gate_passes; then word=pass; else word=fail; fi
+            echo \"$EVENT,$DRAFT,$DOCUMENTS,$LINUX,$FILES,$LINT,$TESTS,$word\"
+        done; done; done; done; done; done; done",
+        quoted(&EVENTS),
+        quoted(&DRAFTS),
+        quoted(&ANSWERS),
+    );
+    let output = Command::new("/bin/bash")
+        .args(["-c", &script, "test"])
+        .arg(root().join("scripts/ci-gate.sh"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let mut seen = 0;
+    let mut passed = 0;
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let parts: Vec<&str> = line.split(',').collect();
+        let facts: [&str; 7] = parts[..7].try_into().unwrap();
+        let wanted = if should_pass(facts) { "pass" } else { "fail" };
+        assert_eq!(parts[7], wanted, "{facts:?}");
+        seen += 1;
+        passed += u32::from(wanted == "pass");
+    }
+    assert_eq!(seen, 4 * 3 * 4 * 5 * 5 * 5 * 5);
+    // Everything succeeded: 4 * 3 * 4. A draft with each answer: 3 more ways of
+    // skipping. No draft (`false` or no value) and "yes": the same 3.
+    assert_eq!(passed, 48 + 4 * 3 + 2 * 3);
+}
+
+/// The script as the workflow starts it.
+fn gate(facts: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(root().join("scripts/ci-gate.sh"));
+    for name in [
+        "EVENT",
+        "DRAFT",
+        "DOCUMENTS",
+        "LINUX",
+        "FILES",
+        "LINT",
+        "TESTS",
+    ] {
+        command.env_remove(name);
+    }
+    command.envs(facts.iter().copied()).output().unwrap()
+}
+
+#[test]
+fn the_gate_fails_by_its_exit_code_and_says_every_result() {
+    let good = [
+        ("EVENT", "pull_request"),
+        ("DRAFT", "false"),
+        ("DOCUMENTS", "no"),
+        ("LINUX", "success"),
+        ("FILES", "success"),
+        ("LINT", "success"),
+        ("TESTS", "success"),
+    ];
+    let output = gate(&good);
+    assert!(output.status.success(), "{}", text(&output));
+    for (name, value) in [
+        ("LINUX", "failure"),
+        ("FILES", "failure"),
+        ("LINT", "skipped"),
+        ("TESTS", "cancelled"),
+        ("TESTS", "skipped"),
+    ] {
+        let mut facts = good.to_vec();
+        facts.push((name, value));
+        let output = gate(&facts);
+        assert!(!output.status.success(), "{name}={value}");
+        assert!(text(&output).contains(value), "{}", text(&output));
+    }
+    // Nothing is known: the names in the workflow and here do not agree.
+    assert!(!gate(&[]).status.success());
+}
+
+// ---- the search for the old name ----
+
+/// The search runs without Cargo and without the crate, and finds the old name
+/// in a document.
+#[test]
+fn the_old_name_in_a_document_is_found_without_the_crate() {
+    let copy = Scratch::new("names");
+    let files = git(root(), &["ls-files", "-z"]);
+    for file in files.split_terminator('\0') {
+        let to = copy.0.join(file);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(root().join(file), to).unwrap();
+    }
+    git(&copy.0, &["init", "-q", "-b", "main"]);
+    git(&copy.0, &["add", "-A"]);
+    let search = || {
+        Command::new(copy.0.join("scripts/ci-names.sh"))
+            .current_dir("/")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+    };
+    let output = search();
+    assert!(output.status.success(), "{}", text(&output));
+
+    let page = copy.0.join("docs/hive.md");
+    let before = fs::read_to_string(&page).unwrap();
+    // In two parts, or this file would have the old name itself.
+    fs::write(&page, format!("{before}Open {}{}.\n", "Han", "gar")).unwrap();
+    let output = search();
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(text(&output).contains("docs/hive.md:"), "{}", text(&output));
+}
+
+// ---- the workflows ----
+
+fn workflow(name: &str) -> String {
+    fs::read_to_string(root().join(".github/workflows").join(name)).unwrap()
+}
+
+/// The text of one job, up to the next key at the same depth.
+fn job<'a>(all: &'a str, name: &str) -> &'a str {
+    let start = all
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("no job {name}"))
+        + 1;
+    let rest = &all[start..];
+    let mut end = 0;
+    for (index, line) in rest.split_inclusive('\n').enumerate() {
+        let key = line.starts_with("  ") && !line.starts_with("   ") && !line.starts_with("  #");
+        if index > 0 && key {
+            break;
+        }
+        end += line.len();
+    }
+    &rest[..end]
+}
+
+#[test]
+fn a_draft_that_becomes_ready_starts_both_workflows() {
+    let kinds = "    types: [opened, synchronize, reopened, ready_for_review]\n";
+    for name in ["ci.yml", "dmg.yml"] {
+        let all = workflow(name);
+        assert_eq!(all.matches(kinds).count(), 1, "{name}");
+        assert_eq!(all.matches("types:").count(), 1, "{name}");
+        assert!(all.contains("\n  workflow_dispatch:\n"), "{name}");
+    }
+    let all = workflow("ci.yml");
+    assert!(all.contains("\n  push:\n    branches: [main]\n"));
+    // A filter on the files would leave a pull request without `gate` for ever.
+    assert!(!all.contains("paths"), "ci.yml has a filter on the files");
+    assert!(!all.contains("pull_request_target"));
+}
+
+#[test]
+fn a_new_run_replaces_only_a_run_of_the_same_kind() {
+    let all = workflow("ci.yml");
+    assert!(all.contains(
+        "\nconcurrency:\n  group: ci-${{ github.event_name }}-${{ github.ref }}\n  \
+         cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ));
+    assert_eq!(all.matches("concurrency:").count(), 1);
+}
+
+/// `github.event.pull_request.draft == false` alone would be wrong: without a
+/// pull request it is null, and GitHub says that null equals false.
+#[test]
+fn only_a_push_and_a_ready_pull_request_report_gate() {
+    let all = workflow("ci.yml");
+    let gate = job(&all, "gate");
+    let name = concat!(
+        "    name: ${{ (github.event_name == 'push' || ",
+        "(github.event_name == 'pull_request' && !github.event.pull_request.draft)) && 'gate' || ",
+        "github.event_name == 'pull_request' && 'gate (draft)' || 'gate (by hand)' }}\n"
+    );
+    assert!(gate.contains(name), "{gate}");
+    assert_eq!(gate.matches("\n    name:").count(), 1);
+    assert!(gate.contains("\n    if: always()\n"), "{gate}");
+    assert_eq!(gate.matches("\n    if:").count(), 1);
+    // No other job may have that name.
+    let named: Vec<_> = all
+        .lines()
+        .filter(|line| line.starts_with("    name:") && line.contains("gate"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(!workflow("dmg.yml").contains("gate"));
+}
+
+#[test]
+fn the_gate_hears_every_result() {
+    let all = workflow("ci.yml");
+    let gate = job(&all, "gate");
+    for line in [
+        "    needs: [linux, files, lint, test-workspace]\n",
+        "          EVENT: ${{ github.event_name }}\n",
+        "          DRAFT: ${{ github.event.pull_request.draft }}\n",
+        "          DOCUMENTS: ${{ needs.files.outputs.documents }}\n",
+        "          LINUX: ${{ needs.linux.result }}\n",
+        "          FILES: ${{ needs.files.result }}\n",
+        "          LINT: ${{ needs.lint.result }}\n",
+        "          TESTS: ${{ needs.test-workspace.result }}\n",
+        "        run: ./scripts/ci-gate.sh\n",
+    ] {
+        assert!(gate.contains(line), "{line}");
+    }
+    assert!(!all.contains("continue-on-error"));
+}
+
+#[test]
+fn the_macos_jobs_run_only_when_they_are_needed() {
+    let all = workflow("ci.yml");
+    // `!cancelled()`: when the look at the files fails, everything runs.
+    let lint = concat!(
+        "    if: ${{ !cancelled() && needs.linux.result == 'success' && ",
+        "!(github.event_name == 'pull_request' && github.event.pull_request.draft) && ",
+        "needs.files.outputs.documents != 'yes' }}\n"
+    );
+    assert!(job(&all, "lint").contains(lint));
+    assert!(job(&all, "lint").contains("    needs: [linux, files]\n"));
+    let tests = job(&all, "test-workspace");
+    assert!(tests.contains("    needs: [lint]\n"));
+    assert!(tests.contains("    if: ${{ !cancelled() && needs.lint.result == 'success' }}\n"));
+    for name in ["linux", "files", "gate"] {
+        let job = job(&all, name);
+        assert!(job.contains("    runs-on: ubuntu-latest\n"), "{name}");
+    }
+    for name in ["linux", "files"] {
+        // They run for every event: `gate` needs both to succeed.
+        assert!(!job(&all, name).contains("\n    if:"), "{name}");
+    }
+    assert_eq!(all.matches("runs-on: macos-26").count(), 2);
+    assert_eq!(all.matches("runs-on:").count(), 5);
+
+    let all = workflow("dmg.yml");
+    assert!(job(&all, "dmg").contains(
+        "    if: github.event_name != 'pull_request' || !github.event.pull_request.draft\n"
+    ));
+}
+
+#[test]
+fn the_linux_jobs_do_what_the_documents_say() {
+    let all = workflow("ci.yml");
+    let linux = job(&all, "linux");
+    assert!(linux.contains("run: cargo fmt --all -- --check\n"));
+    assert!(linux.contains("run: ./scripts/ci-names.sh\n"));
+    let files = job(&all, "files");
+    for line in [
+        "      documents: ${{ steps.files.outputs.documents }}\n",
+        "          fetch-depth: 0\n",
+        "        id: files\n",
+        "          EVENT: ${{ github.event_name }}\n",
+        "          BASE_REF: ${{ github.event.pull_request.base.ref }}\n",
+        "          BASE_SHA: ${{ github.event.pull_request.base.sha }}\n",
+        "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n",
+        "        run: ./scripts/ci-files.sh >> \"$GITHUB_OUTPUT\"\n",
+    ] {
+        assert!(files.contains(line), "{line}");
+    }
+}
+
+#[test]
+fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
+    let all = workflow("ci.yml");
+    assert!(all.contains("\npermissions:\n  contents: read\n"));
+    assert_eq!(all.matches("permissions:").count(), 1);
+    assert!(!all.contains("write-all") && !all.contains(": write"));
+    assert!(!all.contains("secrets."));
+    let mut uses = 0;
+    for line in all.lines() {
+        if let Some((_, action)) = line.split_once("uses: ") {
+            uses += 1;
+            let commit = action.split_once('@').expect("a version").1;
+            let commit = commit.split_whitespace().next().unwrap();
+            assert!(
+                commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+                "not pinned: {line}"
+            );
+        }
+        if line.contains("${{") {
+            let key = line.trim_start().split(':').next().unwrap();
+            // The part of the tests is a number from this file.
+            let part = line == "      - run: ./scripts/test-part.sh ${{ matrix.part }}";
+            let value = ["group", "cancel-in-progress", "name", "if", "documents"].contains(&key)
+                || key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+            assert!(part || value, "an expression outside a plain value: {line}");
+        }
+    }
+    assert!(uses >= 6);
+}
