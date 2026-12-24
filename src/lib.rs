@@ -73,6 +73,7 @@ mod profile_view;
 pub mod profiles;
 pub(crate) mod quick_tabs;
 pub mod quiet;
+mod quiet_list;
 #[cfg(test)]
 mod quiet_list_tests;
 #[cfg(test)]
@@ -869,6 +870,8 @@ pub struct Workspace {
     pub tab_sort: SortOrder,
     /// Per-workspace feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
+    /// The user left the fold open in the list of all tabs.
+    pub(crate) quiet_open: bool,
     /// Monotonic sequence number of this workspace's most recent activity.
     pub last_active_seq: u64,
 }
@@ -885,6 +888,7 @@ impl Workspace {
             pinned: false,
             tab_sort: SortOrder::Manual,
             features: FeatureOverrides::default(),
+            quiet_open: false,
             last_active_seq: 0,
         }
     }
@@ -1247,6 +1251,8 @@ pub struct Rusterm {
     /// The tab that the user used last, by its id.
     used_tab: Option<String>,
     strip_hold: quiet::Hold,
+    /// The groups of the open list of all tabs, when tabs are folded.
+    tab_groups: Option<quiet_list::Groups>,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
@@ -1357,6 +1363,7 @@ impl Rusterm {
             activity_clock: 0,
             used_tab: None,
             strip_hold: quiet::Hold::default(),
+            tab_groups: None,
             picker: None,
             telemetry: None,
             wanted: Default::default(),
@@ -2628,8 +2635,11 @@ impl Rusterm {
                     self.notices.remove(&tab_id);
                 }
             }
+            let tab_id = &self.workspaces[ws_idx].sessions[tab_idx].tab_id;
+            let new_result = self.is_new_result(tab_id, prev_status, next.status);
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
+            session.new_result |= new_result;
             if taken_up {
                 session.waiting_claude_session_id = None;
             }
@@ -5201,6 +5211,7 @@ fn set_current_tab_sort((_, set_state): Shared, order: SortOrder) -> Action {
         set_state.update(|rusterm| {
             let ws_idx = rusterm.selected;
             rusterm.set_tab_sort(ws_idx, order);
+            rusterm.sort_tab_groups();
         });
     })
 }

@@ -27,6 +27,7 @@ use crate::look::{
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
     WAITING, WARNING_CONTAINER,
 };
+use crate::quiet_list::{dot, quiet_button};
 use crate::sessions::Tab;
 use crate::sort::SortOrder;
 use crate::strip::{FADE, GAP};
@@ -59,7 +60,7 @@ const TAB_LIST_REOPEN_FOOTER_HEIGHT: f32 = 37.;
 const TAB_MENU_WIDTH: f32 = 176.;
 const WORKSPACE_MENU_WIDTH: f32 = 196.;
 const WORKSPACE_SORT_MENU_WIDTH: f32 = 188.;
-const TAB_ROW_HEIGHT: f32 = 36.;
+pub(crate) const TAB_ROW_HEIGHT: f32 = 36.;
 
 fn menu_compact_padding() -> f32 {
     use weave_surface::desktop::tokens::components::menu as tok;
@@ -1364,12 +1365,10 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     if unpinned_count > 0 || pinned_count == 0 {
         children.push(tab_strip(app, workspace, pinned_count, state, ui));
     }
-    let quiet = workspace.folded_count();
-    if quiet > 0 {
+    if let Some(quiet) = quiet_button(workspace, NEW_TAB_SIZE, state) {
         // The buttons are at the right end, so that a longer text moves none.
         children.push(spacer());
-        let need = workspace.folded_that_need_the_user();
-        children.push(quiet_button(quiet, need, state));
+        children.push(quiet);
     }
     if count > 0 {
         children.push(count_button(count, workspace.tab_sort, state));
@@ -1496,30 +1495,6 @@ fn tab_strip(
         })
 }
 
-/// How many tabs are folded, and how many of them need the user while the
-/// strip may not move. It opens the list of all tabs.
-fn quiet_button(quiet: usize, need: usize, state: Shared) -> V {
-    let style = Style::row()
-        .height(Length::Px(NEW_TAB_SIZE))
-        .radius(16.)
-        .gap(6.)
-        .align(Align::Center)
-        .border(1., OUTLINE)
-        .state_layer(ON_SURFACE);
-    let text = format!("{quiet} quiet");
-    let mut parts = vec![pad(6.), medium(&text, 12., ON_SURFACE)];
-    let mut name = text;
-    if need > 0 {
-        let needs = format!("{need} {} you", if need == 1 { "needs" } else { "need" });
-        let (artwork, color) = status_look(Status::Waiting);
-        parts.push(icon("quiet-count-needs", artwork, color));
-        parts.push(medium(&needs, 12., color));
-        name = format!("{name}, {needs}");
-    }
-    parts.push(pad(6.));
-    control("quiet-count", &name, style, parts).on_press(open_tab_list(state))
-}
-
 /// Stays at the end of the strip, and opens the list of all tabs.
 fn count_button(count: usize, tab_sort: SortOrder, state: Shared) -> V {
     let sorted = tab_sort != SortOrder::Manual;
@@ -1547,18 +1522,12 @@ fn count_button(count: usize, tab_sort: SortOrder, state: Shared) -> V {
         MaterialSymbol::ExpandMore,
         ON_SURFACE_VARIANT,
     ));
-    control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(open_tab_list(state))
+    control("tab-count", &format!("All tabs, {count}"), style, parts)
+        .on_press(open_tab_list(state, false))
 }
 
-fn open_tab_list((_, set_state): Shared) -> Action {
-    action(move || {
-        set_state.update(|rusterm| {
-            rusterm.tab_menu = None;
-            rusterm.workspace_menu = None;
-            rusterm.workspace_sort_menu = false;
-            rusterm.tab_list = true;
-        })
-    })
+pub(crate) fn open_tab_list((_, set_state): Shared, at_fold: bool) -> Action {
+    action(move || set_state.update(|rusterm| rusterm.show_tab_list(at_fold)))
 }
 
 /// Compact MD3 segmented sort order switcher rendered at the top of `#tab-list`.
@@ -1652,7 +1621,25 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let trigger_y = TOP_BAR_HEIGHT + (TAB_BAR_HEIGHT - NEW_TAB_SIZE) / 2.;
     let trigger = Rect::new(trigger_x, trigger_y, trigger_w, NEW_TAB_SIZE);
     let viewport = Rect::new(0., 0., app.window.0, app.window.1);
-    let all = TAB_ROW_HEIGHT * workspace.sessions.len().max(1) as f32;
+    let groups = app.tab_groups();
+    let (rows, all) = match groups {
+        Some(groups) => groups.view(workspace, state, ui),
+        None => {
+            let tabs = workspace.sessions.iter().enumerate();
+            let rows = tabs.map(|(index, session)| {
+                tab_row(
+                    index,
+                    session,
+                    index == workspace.selected,
+                    false,
+                    state,
+                    ui,
+                )
+            });
+            let height = TAB_ROW_HEIGHT * workspace.sessions.len().max(1) as f32;
+            (rows.collect(), height)
+        }
+    };
     let has_closed = !app.closed_tabs.is_empty();
     let footer_height = if has_closed {
         TAB_LIST_REOPEN_FOOTER_HEIGHT
@@ -1688,11 +1675,6 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let max_rows = (bounds.height - 2. * menu_padding - sort_header_height - footer_height)
         .max(TAB_ROW_HEIGHT);
     let height = all.min(max_rows).max(TAB_ROW_HEIGHT);
-    let rows = workspace
-        .sessions
-        .iter()
-        .enumerate()
-        .map(|(index, session)| tab_row(index, session, index == workspace.selected, state, ui));
     let list = Node::new(Role::Group, "Tabs")
         .id("tab-list-rows")
         .styled(Style::column().height(Length::Px(height)).clip(true));
@@ -1723,10 +1705,23 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         [content],
         close_tab_list(state, ui),
     );
-    Some(menu.modal_initial_focus(format!("tab-row-{}", workspace.selected)))
+    let first = if groups.is_some_and(|groups| groups.starts_at_fold) {
+        "tab-fold".to_owned()
+    } else {
+        format!("tab-row-{}", workspace.selected)
+    };
+    Some(menu.modal_initial_focus(first))
 }
 
-fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
+/// A row of the list of all tabs. `new` marks a new result.
+pub(crate) fn tab_row(
+    index: usize,
+    session: &Session,
+    selected: bool,
+    new: bool,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let (agent_sym, agent_color) = agent_look(session.program);
     let mut style = Style::row()
@@ -1785,9 +1780,16 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
             .shrink_to_fit_width();
         View::new(name).children([medium(&title(session.name()), 13., ink)])
     };
-    parts.extend([body, text(session.program.label(), 11., OUTLINE), pad(2.)]);
+    parts.push(body);
+    if new {
+        parts.push(dot(&format!("tab-row-{index}-new")));
+    }
+    parts.extend([text(session.program.label(), 11., OUTLINE), pad(2.)]);
     let label = format!("{}, {}", session.display_name(), session.program.label());
-    let label = spoken(session, label);
+    let mut label = spoken(session, label);
+    if new {
+        label.push_str(", new result");
+    }
     let id = format!("tab-row-{index}");
     // The row does not clip: a clip with an ID would take the wheel from the
     // list around it.

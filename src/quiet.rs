@@ -81,6 +81,10 @@ impl Session {
         self.may_stay_folded(shown) && !used
     }
 
+    pub(crate) fn needs_the_user(&self) -> bool {
+        self.status.needs_attention() || self.has_failed_start()
+    }
+
     /// The strip shows it as failed, and `status` does not say so.
     fn has_failed_start(&self) -> bool {
         self.start_failed && self.live.is_some()
@@ -132,14 +136,6 @@ impl Workspace {
 impl Workspace {
     pub(crate) fn folded_count(&self) -> usize {
         self.sessions.iter().filter(|tab| tab.folded).count()
-    }
-
-    /// The folded tabs that need the user and wait for the strip.
-    pub(crate) fn folded_that_need_the_user(&self) -> usize {
-        let folded = self.sessions.iter().filter(|tab| tab.folded);
-        folded
-            .filter(|tab| tab.status.needs_attention() || tab.has_failed_start())
-            .count()
     }
 
     /// The tab of the strip after the shown one, or before it, around the ends.
@@ -213,6 +209,7 @@ impl Rusterm {
             let id = Some(tab.tab_id.as_str());
             if id == left.as_deref() || id == shown.as_deref() {
                 tab.last_used = Some(now);
+                tab.new_result = false;
             }
         }
         let workspace = self.current().map(|workspace| workspace.key.number());
@@ -230,6 +227,14 @@ impl Rusterm {
                 tab.folded = false;
             }
         }
+    }
+
+    /// Whether a tab that was `before` and is `after` now has a result that the
+    /// user has not seen.
+    pub(crate) fn is_new_result(&self, tab_id: &str, before: Status, after: Status) -> bool {
+        matches!(before, Status::Running | Status::Waiting)
+            && after == Status::Done
+            && self.used_tab.as_deref() != Some(tab_id)
     }
 
     pub(crate) fn pointer_on_strip(&self) -> bool {
