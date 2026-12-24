@@ -24,19 +24,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40.2", default-features = false }
 sha2 = "0.11"
-surface = { git = "https://github.com/chrischeng-c4/surface", rev = "4f57f96b819f818ccad25c49977350afc1764504" }
-surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "4f57f96b819f818ccad25c49977350afc1764504" }
-surface-material = { git = "https://github.com/chrischeng-c4/surface", rev = "4f57f96b819f818ccad25c49977350afc1764504" }
-surface-platform = { git = "https://github.com/chrischeng-c4/surface", rev = "4f57f96b819f818ccad25c49977350afc1764504" }
-surface-wgpu = { git = "https://github.com/chrischeng-c4/surface", rev = "4f57f96b819f818ccad25c49977350afc1764504" }
+surface = { git = "https://github.com/chrischeng-c4/surface", rev = "7cbd67b9c1b58fb1a226ce052701988788def3a7" }
+surface-app = { git = "https://github.com/chrischeng-c4/surface", rev = "7cbd67b9c1b58fb1a226ce052701988788def3a7" }
+surface-material = { git = "https://github.com/chrischeng-c4/surface", rev = "7cbd67b9c1b58fb1a226ce052701988788def3a7" }
+surface-platform = { git = "https://github.com/chrischeng-c4/surface", rev = "7cbd67b9c1b58fb1a226ce052701988788def3a7" }
+surface-wgpu = { git = "https://github.com/chrischeng-c4/surface", rev = "7cbd67b9c1b58fb1a226ce052701988788def3a7" }
 # The width of a tab name. Surface and alacritty_terminal build both already.
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Weave names the same Surface URL and revision as above. Keep them equal, or
 # Cargo builds two copies of Surface and their types do not match.
-weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "e2adc17cc8547b8e512ae21b4e2db205b340958e" }
-weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "e2adc17cc8547b8e512ae21b4e2db205b340958e" }
-weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "e2adc17cc8547b8e512ae21b4e2db205b340958e", default-features = false, features = ["desktop"] }
+weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "8245913070adf168f8f6d75d24c38d9bf234e0ba" }
+weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "8245913070adf168f8f6d75d24c38d9bf234e0ba" }
+weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "8245913070adf168f8f6d75d24c38d9bf234e0ba", default-features = false, features = ["desktop"] }
 
 [build-dependencies]
 # Parse the lockfile at build time with the same parser already in Cargo.lock.

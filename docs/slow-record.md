@@ -15,8 +15,8 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 {"at":"2026-12-24T16:20:58.004+08:00","stage":"key to rustermd","ms":420,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417}
 {"at":"2026-12-24T16:20:58.301+08:00","stage":"key to picture","ms":717,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417,"program":20,"reader":260,"window":17}
 {"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
-{"at":"2026-12-24T16:22:03.400+08:00","stage":"frame waits","ms":1000,"load":71.3,"gpu":12,"drawable":981,"rest":7}
-{"at":"2026-12-24T16:22:03.912+08:00","stage":"frame","ms":1512,"load":71.3,"gpu":12,"drawable":1493,"rest":7}
+{"at":"2026-12-24T16:22:03.400+08:00","stage":"frame waits","ms":1000,"load":71.3,"gpu":12,"drawable":981,"drawable_call":975,"configure":0,"draw":0,"rest":7,"skipped":3,"configured":0}
+{"at":"2026-12-24T16:22:03.912+08:00","stage":"frame","ms":1512,"load":71.3,"gpu":12,"drawable":1489,"drawable_call":1483,"configure":0,"draw":4,"rest":7,"skipped":4,"configured":0}
 ```
 
 `at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
@@ -53,15 +53,22 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 **`frame`**: from the start of the first redraw that the picture on the screen did not have yet until the new frame was handed to macOS. Surface measures it (`HostConfig::with_late_frames`, chrischeng-c4/surface#614), Rusterm only writes it down.
 
-**`frame waits`**: a frame that is still not handed over 1 s after it was wanted. The line comes at once. When the frame comes in the end, a `frame` line follows with the whole time. When the window is hidden, covered or closed before, no second line comes.
+**`frame waits`**: a frame that is still not handed over 1 s after it was wanted. The line comes at once when the window's thread is free. While that thread is busy or blocked, there is a `turn` line and at the end a `frame` line, and none of this stage. When the frame comes in the end, a `frame` line follows with the whole time. When the window is hidden, covered or closed before, no second line comes.
 
 | Name | What it is |
 | --- | --- |
 | `gpu` | The frame was held because the GPU had not finished the ones before it. Surface looks every 4 ms, but not while the window's thread is busy, so that time can be in it. |
-| `drawable` | macOS gave no buffer to draw into. The display, the GPU or the system can hold them, or the thread that asks did not get the processor. |
-| `rest` | Neither: layout, drawing, and a window's thread that was busy between two redraws. |
+| `drawable` | A request for a buffer to draw into had no answer. The display, the GPU or the system can hold the buffers, or the thread that asks did not get the processor. |
+| `drawable_call` | The part of `drawable` inside the call to macOS. What `drawable` has more is the time until the thread of Surface that asks (`surface-acquire`) began. That is a missing processor, not the display. When both are about the same, it is open which of the two it was. |
+| `configure` | The surface was set up again for a new size, or because it was lost or out of date. |
+| `draw` | Drawing, handing the work to the GPU and handing over the frame, on the window's thread. It is 0 while the frame is not there. It is not the time in which the GPU draws. |
+| `rest` | None of these: layout, a window's thread that was busy or without the processor between two redraws, and the time until it took a buffer that was there. |
+| `skipped` | A count: how many redraws had the layout only, because the GPU or a buffer was missing. |
+| `configured` | A count: how often the surface was set up again. |
 
-A high `load` beside a large `gpu` or `drawable` leaves open whether they were slow or the processor was missing. A `turn` line at the same time says more. A turn that is late before the redraw starts is not in the frame, and only the `turn` line has it.
+The times can overlap, for example `gpu` and `drawable` when the size changes. Then their sum is more than `ms`, and `rest` is 0.
+
+A thread that does not get the processor makes each of these times longer. So a high `load` beside a large `gpu` or `drawable` leaves open whether they were slow or the processor was missing. `drawable` without `drawable_call`, and `ready` in a `turn` line at the same time, say more. A turn that is late before the redraw starts is not in the frame, and only the `turn` line has it.
 
 ## What it cannot say
 
@@ -86,7 +93,7 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 - **Parts** are guards on the stack (`part("view")`). On a thread without a turn they do nothing. The lock of the readers is tried first, so a free one costs nothing more.
 - **Keys and tabs** have one small record in the mirror of each tab. The window, the queue and the reader each write their time into it. A key is found again by counting: the queue carries out its changes in order, so the key is done when as many changes are done as were put in up to it.
 - **Writing** is on a thread of its own behind a queue of 64 lines. When it is full, lines are dropped and counted. So a disk that does not answer costs lines and never time of the window.
-- **Frames** come from Surface on the window's thread, after a redraw or before the loop waits. The values go into the same queue as the other lines. The record of the thread is looked up then, so the host can be set up before the window has a file, and a window without a file writes nothing. Surface leaves out frames of a window that was hidden or covered and those over a sleep of the Mac.
+- **Frames** come from Surface on the window's thread, after a redraw or before the loop waits. The values go into the same queue as the other lines. The record of the thread is looked up then, so the host can be set up before the window has a file, and a window without a file writes nothing. Surface leaves out frames of a window that was hidden or covered at any time since the frame was wanted. After a sleep of the Mac it measures again from the first look on, so a picture that still stands then has a line with the time since then.
 - **Hidden** is read at the end of each turn (`NSApplication.occlusionState`). A change of it wakes the loop, so the value is current.
 - **Locked** is asked by the thread that writes (`CGSessionCopyCurrentDictionary`, `CGDisplayIsAsleep`), because the answer can take some milliseconds. It asks for each line. It also asks once a second while the window's thread has turns, so that a moment that began behind a locked screen and ended after it is known. A line that began up to 2 s after the last moment in which the screen was found locked is dropped. Without turns nothing is asked and the thread sleeps.
 
