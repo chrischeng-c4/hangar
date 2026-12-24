@@ -72,6 +72,9 @@ mod picker;
 mod profile_view;
 pub mod profiles;
 pub(crate) mod quick_tabs;
+pub mod quiet;
+#[cfg(test)]
+mod quiet_tests;
 pub mod redraws;
 mod restart;
 mod restart_claude;
@@ -711,6 +714,11 @@ pub struct Session {
     pub pinned: bool,
     /// Monotonic sequence number of this tab's most recent activity (select, open, status change).
     pub last_active_seq: u64,
+    /// When the user last used this tab, in seconds since 1970. A program never
+    /// changes it. `None` when that is not known.
+    pub(crate) last_used: Option<u64>,
+    /// The tab is quiet and folded away.
+    pub(crate) folded: bool,
     /// Active or restored Claude Code session ID for this tab, if any.
     pub claude_session_id: Option<String>,
     /// A conversation that was not resumed because it may still run. It is
@@ -768,6 +776,8 @@ impl Session {
             exit: None,
             pinned: false,
             last_active_seq: 0,
+            last_used: Some(quiet::now()),
+            folded: false,
             claude_session_id: None,
             waiting_claude_session_id: None,
             session_name: None,
@@ -1225,6 +1235,8 @@ pub struct Rusterm {
     pub(crate) workspace_sort_menu: bool,
     /// Monotonic counter bumped on workspace/tab selection, creation, and status changes.
     activity_clock: u64,
+    /// The tab that the user used last, by its id.
+    used_tab: Option<String>,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
@@ -1333,6 +1345,7 @@ impl Rusterm {
             workspace_menu: None,
             workspace_sort_menu: false,
             activity_clock: 0,
+            used_tab: None,
             picker: None,
             telemetry: None,
             wanted: Default::default(),
