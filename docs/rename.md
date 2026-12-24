@@ -494,6 +494,11 @@ The guard is therefore a new question to the code that follows conversations tod
 
 1. `chain(X)`: X and every session after it, by `moves()`, in **each** folder of the list below, then joined. A conversation can begin in the old profile folder and go on in the new one. Two folders that give two different ends: unknown. The guard calls `moves()` with `parked = true`. Then a transcript whose last part says nothing (`Tail::Beyond`) gives no answer; with `false` the code would take X itself as the end.
 2. For each living session file of each folder (a file of an earlier process with the same id says nothing: its `procStart` differs, or, without one, its `startedAt` or, also for a file that cannot be read, the time it was written is before the process **and before the start of the Mac**: process ids begin anew then. Claude Code 2.1.353 always writes `procStart`, so the second rule is only a safeguard, and a file that is a few seconds off counts as one of a living process): its id, its own chain, and the id that its process was started with (`--resume`).
+   The files are read before the process table, so a process that wrote one of them is in the table. But the id of a killed `claude` can go to a new process between the two. So each process of the table that has a session file is asked for its start again, once, after the table was read:
+   - The start fits the file: the file counts.
+   - It does not fit: the file is as good as absent in this look. It holds nothing, and it does not hide what the process that has the id now was started with.
+   - It is not known: the file counts, and the arguments of the process count too. If they open a conversation that cannot be told, the answer is unknown.
+   - A living process whose file does not count for certain and whose arguments cannot be read counts as one that shows a conversation that cannot be told. One that says neither its start nor its arguments nor its folder has ended.
 3. The answer:
 
 | Answer | When | What happens |
