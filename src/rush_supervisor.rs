@@ -246,24 +246,20 @@ fn a_rush_that_answers_late_changes_no_state_and_is_asked_again_soon() {
         build: json!({"build_id":"a".repeat(40),"protocol_version":2,"state_schema_version":1}),
         ..Default::default()
     };
-    let late = |program: &Path| {
-        let mut mark = program.as_os_str().to_owned();
-        mark.push(".late");
-        PathBuf::from(mark)
-    };
-    let soon = Instant::now().checked_sub(Duration::from_secs(3));
     let usual = || TEST_LIMIT.set(None);
 
     no_hurry();
     let mut supervisor = Supervisor::default();
     assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
-    for program in [&new, &previous] {
-        fs::write(late(program), "").unwrap();
+    assert_eq!(supervisor.wait, COMPARE);
+    for (program, wait) in [(&new, 2), (&previous, 4)] {
+        fs::write(beside(program, ".late"), "").unwrap();
         supervisor.check = None;
         usual();
         let state = supervisor.tick(&dir, &new, &running);
         assert_eq!(state, "Update pending", "{} is late", program.display());
-        fs::remove_file(late(program)).unwrap();
+        assert_eq!(supervisor.wait, Duration::from_secs(wait));
+        fs::remove_file(beside(program, ".late")).unwrap();
         no_hurry();
     }
 
@@ -271,30 +267,95 @@ fn a_rush_that_answers_late_changes_no_state_and_is_asked_again_soon() {
     // after half a minute. An answer in time begins the count again.
     supervisor.check = None;
     assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
-    fs::write(late(&new), "").unwrap();
+    fs::write(beside(&new, ".late"), "").unwrap();
     TEST_LIMIT.set(Some(Duration::from_millis(50)));
-    let states = [(); 5].map(|()| {
+    for (state, wait) in [
+        ("Update pending", 2),
+        ("Update pending", 4),
+        ("Update pending", 8),
+        ("Update pending", 16),
+        ("Unavailable", 30),
+        ("Unavailable", 30),
+    ] {
         supervisor.check = None;
-        supervisor.tick(&dir, &new, &running)
-    });
-    assert_eq!(states[..4], ["Update pending"; 4]);
-    assert_eq!(states[4], "Unavailable");
-    fs::remove_file(late(&new)).unwrap();
+        assert_eq!(supervisor.tick(&dir, &new, &running), state);
+        assert_eq!(supervisor.wait, Duration::from_secs(wait));
+    }
+    // Another daemon was never asked, so its waits begin again.
+    let mut other = running.clone();
+    other.build["build_id"] = json!("c".repeat(40));
+    assert_eq!(supervisor.tick(&dir, &new, &other), "Unavailable");
+    assert_eq!(supervisor.wait, ASK_AGAIN);
+    fs::remove_file(beside(&new, ".late")).unwrap();
 
     // Late at the first question: nothing is known yet.
     let mut supervisor = Supervisor::default();
-    fs::write(late(&new), "").unwrap();
+    fs::write(beside(&new, ".late"), "").unwrap();
     usual();
     assert_eq!(supervisor.tick(&dir, &new, &running), "Unavailable");
-    fs::remove_file(late(&new)).unwrap();
+    fs::remove_file(beside(&new, ".late")).unwrap();
     no_hurry();
-    supervisor.check = soon;
+    supervisor.check = Instant::now().checked_sub(Duration::from_secs(3));
     assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The daemon takes no more work once it is prepared. When the new rush is late
+/// then, the app has to let the daemon go on.
+#[cfg(test)]
+#[test]
+fn a_rush_that_is_late_after_the_daemon_is_prepared_lets_it_go_on() {
+    no_hurry();
+    let dir = PathBuf::from(format!("/tmp/hv1-prepared-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let run = dir.join("run");
+    DirBuilder::new().mode(0o700).create(&run).unwrap();
+    let (old, new) = (stand_in(&dir, "a"), stand_in(&dir, "b"));
+    symlink(&old, new.with_extension("previous")).unwrap();
+    fs::write(new.with_extension("sha"), "b".repeat(40)).unwrap();
+    assert!(start(&run, &old, &"a".repeat(40), false));
+    let running = fetch_status(&run).unwrap();
+    // The daemon makes this file when it is prepared, before it says so.
+    let name = beside(&new, ".late")
+        .into_os_string()
+        .into_string()
+        .unwrap();
+    fs::write(run.join("late-when-prepared"), name).unwrap();
+
+    let mut supervisor = Supervisor::default();
+    let until = Instant::now() + Duration::from_secs(60);
+    // An answer that is late for another reason ends a turn before that point.
+    while !beside(&new, ".was-late").exists() {
+        assert!(Instant::now() < until, "never late after the preparation");
+        let _ = fs::remove_file(beside(&new, ".late"));
+        TEST_LIMIT.set(Some(Duration::from_secs(2)));
+        supervisor.check = None;
+        supervisor.tick(&run, &new, &running);
+    }
+    no_hurry();
+    // Only a daemon that is still prepared ends for an update.
+    let ends = rpc(&run, "shutdown_for_upgrade", running.daemon_pid);
+    // This private runtime is created exclusively by the test.
+    unsafe {
+        libc::kill(running.daemon_pid as _, libc::SIGTERM);
+    }
+    assert!(!ends, "the daemon still waits for the update");
+    assert_eq!(supervisor.state, "Update pending");
+    assert!(supervisor.wait < COMPARE);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The path of a program with `end` behind it.
+#[cfg(test)]
+fn beside(program: &Path, end: &str) -> PathBuf {
+    let mut path = program.as_os_str().to_owned();
+    path.push(end);
+    path.into()
+}
+
 /// A program below `dir` that answers as the Rush of the commit `name` * 40,
-/// and too late while there is a file `<program>.late`.
+/// and too late while there is a file `<program>.late`. It then leaves a file
+/// `<program>.was-late`.
 #[cfg(test)]
 fn stand_in(dir: &Path, name: &str) -> PathBuf {
     let fixture = dir.join("daemon.py");
@@ -307,7 +368,7 @@ fn stand_in(dir: &Path, name: &str) -> PathBuf {
         format!(
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
-  [ -e "$0.late" ] && exec sleep 5
+  [ -e "$0.late" ] && {{ : > "$0.was-late"; exec sleep 5; }}
   echo '{info}'
   exit 0
 fi
