@@ -264,6 +264,20 @@ fn a_rush_that_answers_late_changes_no_state_and_is_asked_again_soon() {
         no_hurry();
     }
 
+    // One that never answers is not there for the app: what was known is old
+    // after half a minute. An answer in time begins the count again.
+    supervisor.check = None;
+    assert_eq!(supervisor.tick(&dir, &new, &running), "Update pending");
+    fs::write(late(&new), "").unwrap();
+    TEST_LIMIT.set(Some(Duration::from_millis(50)));
+    let states = [(); 5].map(|()| {
+        supervisor.check = None;
+        supervisor.tick(&dir, &new, &running)
+    });
+    assert_eq!(states[..4], ["Update pending"; 4]);
+    assert_eq!(states[4], "Unavailable");
+    fs::remove_file(late(&new)).unwrap();
+
     // Late at the first question: nothing is known yet.
     let mut supervisor = Supervisor::default();
     fs::write(late(&new), "").unwrap();
