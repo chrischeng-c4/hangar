@@ -16,7 +16,7 @@ use crate::claude_session::{
     encode_project_dir, is_valid_session_id, names, opened_session, opens, Folder, Living,
     Processes, Transcripts,
 };
-use crate::profiles::DEFAULT;
+use crate::profiles::{Binding, DEFAULT};
 
 /// A transcript that was written less than this ago is watched before the
 /// conversation is resumed.
@@ -158,7 +158,9 @@ pub(crate) struct Guard {
     /// configuration folder. `None` is another process.
     pub(crate) job: Option<(String, PathBuf)>,
     /// After the answer "unknown": see [`Self::by_hand`].
-    pub(crate) by_hand: (String, Option<PathBuf>),
+    pub(crate) by_hand: Option<String>,
+    /// The configuration folder of a custom profile.
+    own: Option<PathBuf>,
 }
 
 /// Finds the transcripts, and says when that cannot be done.
@@ -297,10 +299,18 @@ impl Guard {
     /// The guard of the tabs of the profile `profile`. A custom profile has a
     /// folder of each name, as far as they are there.
     pub(crate) fn of(places: &Places, profile: &str) -> Self {
-        Self::new(
-            Self::configs(places, profile),
-            Arc::clone(&places.processes),
-        )
+        let home = places.home.as_deref().filter(|_| profile != DEFAULT);
+        let binding = Binding {
+            profile_id: profile.to_owned(),
+            ..Binding::default()
+        };
+        Self {
+            own: home.map(|home| binding.config(home)),
+            ..Self::new(
+                Self::configs(places, profile),
+                Arc::clone(&places.processes),
+            )
+        }
     }
 
     /// One that follows conversations only, and asks about no process: it
@@ -341,7 +351,8 @@ impl Guard {
             transcripts: Transcripts::default(),
             holders_gone: None,
             job: None,
-            by_hand: Default::default(),
+            by_hand: None,
+            own: None,
         }
     }
 
@@ -377,38 +388,24 @@ impl Guard {
         answer
     }
 
-    /// What the user can resume by hand when the guard does not: the end of
-    /// the chain of `id`, or `id` itself when the end cannot be told, and the
-    /// configuration folder to resume it in.
-    pub(crate) fn by_hand(&mut self, id: &str) -> (String, Option<PathBuf>) {
+    /// The session that the user can resume by hand when the guard does not: the
+    /// end of the chain of `id`. `None` when the end cannot be told, as an
+    /// older one hides what came after it, and when the folder of the profile
+    /// does not have all of it: a `claude` in the tab reads no other folder.
+    pub(crate) fn by_hand(&mut self, id: &str) -> Option<String> {
         if !is_valid_session_id(id) {
-            return (id.to_owned(), None);
+            return None;
         }
-        let end = self.chain(id, true).and_then(|mut chain| chain.pop());
-        let end = end.unwrap_or_else(|| id.to_owned());
-        let config = self.folder_with(&end);
-        (end, config)
-    }
-
-    /// The folder that has the whole transcript of `id`: the one of the
-    /// profile before its older one, and the default one last, as that is of
-    /// another account. A folder that cannot be read may have it.
-    fn folder_with(&mut self, id: &str) -> Option<PathBuf> {
-        let length = |path: &Path| fs::metadata(path).map(|found| found.len());
-        // None when the transcripts differ: then any of them counts.
-        let paths = self.lookup.all(id).ok();
-        let whole = paths.and_then(|paths| length(paths.first()?).ok());
-        let mut configs = self.lookup.configs.clone();
-        configs.sort_by_key(|config| config.ends_with(".claude"));
-        configs
-            .into_iter()
-            .find(|config| match self.lookup.newest(config, id) {
-                Ok(Some(path)) => {
-                    whole.is_none_or(|whole| length(&path).is_ok_and(|len| len >= whole))
-                }
-                Ok(None) => false,
-                Err(_) => true,
-            })
+        let end = self.chain(id, true)?.pop()?;
+        if let Some(own) = &self.own {
+            let longest = self.lookup.all(&end).ok()?.first()?.clone();
+            let own = self.lookup.newest(own, &end).ok()??;
+            let length = |path: &Path| fs::metadata(path).map(|found| found.len()).ok();
+            if length(&own)? < length(&longest)? {
+                return None;
+            }
+        }
+        Some(end)
     }
 
     /// `None` when it cannot be told.

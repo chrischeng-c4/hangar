@@ -38,8 +38,7 @@ fn notice_of(home: &Home, profile: &str, id: &str) -> Notice {
 
 fn unknown(id: &str) -> State {
     State::Unknown {
-        end: id.to_owned(),
-        config: Some(format!("/h/.rusterm/profiles/{PROFILE}/claude").into()),
+        end: Some(id.to_owned()),
     }
 }
 
@@ -933,6 +932,8 @@ fn a_profile_gets_a_command_only_for_its_own_whole_transcript() {
     assert_eq!(notice("x").command, resume_in_profile("y"));
     home.said("only-default");
     says_no_command(&notice("only-default"));
+    // Nothing can be told of any conversation while this cannot be read.
+    fs::write(home.config("default").join("sessions/9001.json"), "half").unwrap();
     says_no_command(&notice("never-said"));
     // Without a profile there is one folder only, and Claude says what it thinks.
     let notice = notice_of(&home, DEFAULT, "never-said");

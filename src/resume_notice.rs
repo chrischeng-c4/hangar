@@ -35,13 +35,9 @@ pub(crate) enum State {
     Job { job: String, config: PathBuf },
     /// Another process or another tab has it.
     Elsewhere,
-    /// It cannot be told whether something has it: the session that the user
-    /// can resume by hand, and the configuration folder that has all of it, if
-    /// one does.
-    Unknown {
-        end: String,
-        config: Option<PathBuf>,
-    },
+    /// It cannot be told whether something has it. `end` is the session that
+    /// the user can resume by hand, if there is one.
+    Unknown { end: Option<String> },
     /// Nothing has it: it can be resumed.
     Free,
 }
@@ -147,7 +143,10 @@ fn command(state: &State, binding: &Binding, home: Option<&Path>) -> Option<Stri
             (line, Some(config.clone()))
         }
         // Not the id of the notice: an older one opens the older part.
-        State::Unknown { end, config } => (resume_line(end)?, config.clone()),
+        State::Unknown { end } => {
+            let own = home.map(|home| binding.config(home));
+            (resume_line(end.as_deref()?)?, own)
+        }
         State::Elsewhere | State::Free => return None,
     };
     if binding.profile_id == DEFAULT {
@@ -181,8 +180,9 @@ impl Guard {
     }
 
     fn cannot_tell(&self) -> State {
-        let (end, config) = self.by_hand.clone();
-        State::Unknown { end, config }
+        State::Unknown {
+            end: self.by_hand.clone(),
+        }
     }
 
     fn held_by(&self) -> State {
