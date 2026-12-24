@@ -30,6 +30,8 @@ const NO_SHELL: &str = "there is no shell that can be used";
 #[derive(Default)]
 struct State {
     late: bool,
+    /// It stays late until the test lets it go.
+    for_long: bool,
     fails: bool,
     /// Who asked for the shell to use, in their order.
     asked: Vec<ThreadId>,
@@ -45,8 +47,9 @@ impl Disk {
         let mut state = state.lock().unwrap();
         state.asked.push(std::thread::current().id());
         changed.notify_all();
+        let limit = if state.for_long { HELD * 8 } else { HELD };
         let (state, _) = changed
-            .wait_timeout_while(state, HELD, |state| state.late)
+            .wait_timeout_while(state, limit, |state| state.late)
             .unwrap();
         if state.fails {
             return Err(NO_SHELL.to_owned());
@@ -329,4 +332,49 @@ fn without_a_shell_to_use_a_command_says_so_and_leaves_nothing() {
     assert!(why.contains(NO_SHELL), "{reopened}");
     assert_eq!(tabs(&mut app).len(), before + 1);
     disk.never_asked_here();
+}
+
+/// The callers have their answer before the disk has one.
+#[test]
+fn after_a_time_out_a_late_disk_leaves_nothing_behind() {
+    let (mut app, disk) = open("disk-time-out");
+    let folder = Folder::new();
+    let repo = folder.repo();
+    let back = app.call(
+        "tab.open",
+        json!({"cwd": folder.sub("back"), "focus": false}),
+    );
+    let close = json!({"session_id": back["session_id"], "force": true});
+    app.call("tab.close", close);
+    app.settle();
+    // The list also has how long ago it was.
+    let paths = |app: &mut App| {
+        let list = app.ask("tab.closed");
+        let all = list["closed"].as_array().expect("a list").iter();
+        all.map(|tab| tab["path"].clone()).collect::<Vec<_>>()
+    };
+    let closed = paths(&mut app);
+    assert_eq!(closed.len(), 1);
+
+    disk.set(|state| (state.late, state.for_long) = (true, true));
+    let worktree = json!({"cwd": repo, "worktree": "side", "focus": false});
+    let place = json!({"folder": folder.sub("new"), "select": false});
+    let asked = [
+        begin(&mut app, &disk, "tab.open", worktree),
+        begin(&mut app, &disk, "workspace.create", place),
+        begin(&mut app, &disk, "tab.reopen", json!({})),
+    ];
+    for asked in &asked {
+        app.end(asked).expect_err("a time-out");
+    }
+    disk.release();
+    let deadline = Instant::now() + PATIENCE;
+    while paths(&mut app) != closed {
+        assert!(Instant::now() < deadline, "the closed tab is not back");
+        app.serve(Duration::from_millis(20));
+    }
+    app.serve(Duration::from_millis(500));
+    shells_become(&mut app, 1);
+    assert_eq!(tabs(&mut app).len(), 1);
+    assert!(!folder.0.join("repo-wt").exists(), "a worktree was made");
 }
