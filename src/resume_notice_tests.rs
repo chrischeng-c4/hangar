@@ -818,6 +818,11 @@ fn unsure_beside(home: &Home) {
     home.process("default", 9001, body, &["claude"], Some("/p"));
 }
 
+/// The profile folders of the old app.
+fn old() -> String {
+    format!(".{}", crate::names::OLD.cli)
+}
+
 fn resume_in(folder: &str, id: &str) -> Option<String> {
     let folder = match folder {
         "default" => "~/.claude".to_owned(),
@@ -863,9 +868,9 @@ fn the_saved_id_is_named_when_the_end_cannot_be_told() {
         assert_eq!(notice.command, Some(format!("claude --resume {id}")));
     }
     // Two folders say two different ends.
-    home.write(".hangar", "p", &[said("user"), moved("p", "q")]);
+    home.write(&old(), "p", &[said("user"), moved("p", "q")]);
     home.write(".rusterm", "p", &[said("user"), moved("p", "r")]);
-    home.write(".hangar", "q", &[said("user")]);
+    home.write(&old(), "q", &[said("user")]);
     home.write(".rusterm", "r", &[said("user")]);
     let notice = notice_of(&home, PROFILE, "p");
     assert_eq!(notice.command, resume_in(".rusterm", "p"));
@@ -877,23 +882,23 @@ fn the_command_of_a_profile_names_the_folder_with_the_whole_transcript() {
     unsure_beside(&home);
     // The copy in the new folder was made before the conversation went on.
     home.write(".rusterm", "x", &[said("user")]);
-    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
-    home.write(".hangar", "y", &[said("user")]);
+    home.write(&old(), "x", &[said("user"), moved("x", "y")]);
+    home.write(&old(), "y", &[said("user")]);
     let command = |id| notice_of(&home, PROFILE, id).command;
-    assert_eq!(command("x"), resume_in(".hangar", "y"));
+    assert_eq!(command("x"), resume_in(&old(), "y"));
     // A shorter copy of the end is not enough.
     let both = [said("user"), said("assistant")];
-    home.write(".hangar", "y", &both);
+    home.write(&old(), "y", &both);
     home.write(".rusterm", "y", &both[..1]);
-    assert_eq!(command("x"), resume_in(".hangar", "y"));
+    assert_eq!(command("x"), resume_in(&old(), "y"));
     // The folder of the profile comes first when it has as much.
     home.write(".rusterm", "y", &both);
     home.write("default", "y", &both);
     assert_eq!(command("x"), resume_in(".rusterm", "y"));
     // And the default folder last.
-    home.write(".hangar", "old", &both);
+    home.write(&old(), "old", &both);
     home.write("default", "old", &both);
-    assert_eq!(command("old"), resume_in(".hangar", "old"));
+    assert_eq!(command("old"), resume_in(&old(), "old"));
     home.said("only-default");
     assert_eq!(
         command("only-default"),
@@ -929,8 +934,8 @@ fn a_copy_that_fails_names_the_end_where_it_is() {
     use crate::resume_once::{look, Found, Look, Pending};
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
-    home.write(".hangar", "x", &[said("user"), moved("x", "y")]);
-    home.write(".hangar", "y", &[said("user")]);
+    home.write(&old(), "x", &[said("user"), moved("x", "y")]);
+    home.write(&old(), "y", &[said("user")]);
     let own = home.config(".rusterm");
     fs::create_dir_all(&own).unwrap();
     fs::set_permissions(&own, fs::Permissions::from_mode(0o500)).unwrap();
@@ -959,7 +964,7 @@ fn a_copy_that_fails_names_the_end_where_it_is() {
     assert_eq!(saved, "x");
     for state in [pressed, started] {
         let notice = Notice::new("x", state, &binding(PROFILE), Some(&home.root));
-        assert_eq!(notice.command, resume_in(".hangar", "y"));
+        assert_eq!(notice.command, resume_in(&old(), "y"));
     }
 }
 
@@ -1010,4 +1015,24 @@ fn a_check_names_the_new_end() {
     assert!(words(&window).contains("Last checked"));
     // The tab waits for what it has saved.
     assert_eq!(state.0.with(|h| ids(first(h))), both(None, Some("x")));
+}
+
+#[test]
+fn a_conversation_that_is_still_written_names_its_end() {
+    use std::io::Write;
+    let home = Home::new();
+    home.moved("x", "y");
+    let path = home.said("y");
+    crate::resume_guard::tests::age(&path, 1);
+    let Answer::Free(free) = Guard::of(&home.places(), DEFAULT).ask("x") else {
+        panic!("not free");
+    };
+    // Its writer goes on while it is watched.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", said("assistant")).unwrap();
+    let mut guard = Guard::of(&home.places(), DEFAULT);
+    let answer = guard.confirm("x", &free);
+    assert_eq!(answer, Answer::Unknown);
+    let notice = Notice::new("x", guard.state(&answer), &binding(DEFAULT), None);
+    assert_eq!(notice.command.as_deref(), Some("claude --resume y"));
 }
