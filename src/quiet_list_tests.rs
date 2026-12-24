@@ -194,6 +194,26 @@ fn the_keys_reach_the_fold_open_it_and_close_it() {
 }
 
 #[test]
+fn the_line_of_the_fold_stays_where_it_is_when_it_opens() {
+    let (mut window, _) = open(fifty());
+    press(&mut window, "tab-count");
+    let places = |window: &Harness| ["tab-fold", "tab-row-3"].map(|id| bounds(window, id));
+    let before = places(&window);
+    press(&mut window, "tab-fold");
+    assert_eq!(places(&window), before);
+    // The list is longer than its room, and all of its frame is in the window.
+    let (list, switch) = (
+        bounds(&window, "tab-list-rows"),
+        bounds(&window, "fold-quiet-tabs"),
+    );
+    assert!(list.height > before[0].y - list.y + 3. * 36.);
+    assert!(switch.y + switch.height <= 700.);
+    press(&mut window, "fold-quiet-tabs");
+    assert_eq!(bounds(&window, "tab-list-rows").x, list.x);
+    assert_eq!(bounds(&window, "tab-list-rows").y, list.y);
+}
+
+#[test]
 fn a_tab_of_the_fold_is_shown_by_its_row() {
     let (mut window, (state, _)) = open(fifty());
     press(&mut window, "tab-count");
