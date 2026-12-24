@@ -66,7 +66,7 @@ fn watch_states(daemon: &DaemonServer) -> Receiver<(u64, State)> {
 
 /// Starts a tab whose `script` calls [`told`]. It is told to work, and to be
 /// done only when it was seen at work: a late reader takes both reports at once,
-/// and then no turn has ended.
+/// and then no turn has ended. When this returns, the end of the turn was seen.
 fn start_turn(
     daemon: &DaemonServer,
     states: &Receiver<(u64, State)>,
@@ -82,17 +82,23 @@ fn start_turn(
     let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
     let id = daemon.state().spawn_session(req).unwrap().id;
     std::fs::write(go, "").unwrap();
+    is_seen(states, id, State::Working);
+    std::fs::write(go.with_extension("done"), "").unwrap();
+    is_seen(states, id, State::Done);
+    id
+}
+
+/// Waits until the tab `id` is seen in `state`.
+fn is_seen(states: &Receiver<(u64, State)>, id: u64, state: State) {
     let deadline = Instant::now() + PATIENCE;
     let mut seen = Vec::new();
-    while seen.last() != Some(&(id, State::Working)) {
+    while seen.last() != Some(&(id, state)) {
         let left = deadline.saturating_duration_since(Instant::now());
         match states.recv_timeout(left) {
             Ok(state) => seen.push(state),
-            Err(error) => panic!("tab {id} is not seen at work ({error}): {seen:?}"),
+            Err(error) => panic!("tab {id} is not seen as {state:?} ({error}): {seen:?}"),
         }
     }
-    std::fs::write(go.with_extension("done"), "").unwrap();
-    id
 }
 
 /// Waits in a script until `file` is there.
@@ -256,29 +262,39 @@ fn user_input_during_debounce_cancels_pending_nudge() {
         told("$GO"),
         told("$GO.done")
     );
-    let typed = start_turn(&daemon, &states, &cwd, &projects.join("typed"), &script);
-    assert_eq!(due.recv_timeout(PATIENCE), Ok(typed), "no nudge is due");
+    let start = |go: &str| start_turn(&daemon, &states, &cwd, &projects.join(go), &script);
+    let answer = |id| {
+        let transport = daemon.state().get_transport(id).unwrap();
+        transport.write_user(b"A\r").unwrap();
+    };
+    let is_due = |id| assert_eq!(due.recv_timeout(PATIENCE), Ok(id), "no nudge is due");
 
-    // The user types late, longer after the turn than the debounce, and before
-    // the worker has looked. That must cancel the nudge.
-    thread::sleep(Duration::from_millis(600));
-    let transport = daemon.state().get_transport(typed).unwrap();
-    transport.write_user(b"A\r").unwrap();
+    // The user types right after the turn. However slow this is, the worker has
+    // not looked before.
+    let early = start("early");
+    answer(early);
+    is_due(early);
 
-    // Nobody types in a second tab. The one worker reaches it only when it is
-    // through with the first, and its nudge shows that one could come.
-    let quiet = start_turn(&daemon, &states, &cwd, &projects.join("quiet"), &script);
+    // In the next tab the user types late, longer after the turn than the
+    // debounce, and still before the worker looks.
+    let late = start("late");
     go_on.send(()).unwrap();
-    assert_eq!(
-        due.recv_timeout(PATIENCE),
-        Ok(quiet),
-        "no second nudge is due"
-    );
-    assert_eq!(
-        handle.nudge_count(typed),
-        0,
-        "human input during debounce must cancel the pending nudge"
-    );
+    is_due(late);
+    thread::sleep(Duration::from_millis(600));
+    answer(late);
+
+    // Nobody types in the last tab. The one worker reaches it only when it is
+    // through with the others, and its nudge shows that one could come.
+    let quiet = start("quiet");
+    go_on.send(()).unwrap();
+    is_due(quiet);
+    for (id, when) in [(early, "early"), (late, "late")] {
+        assert_eq!(
+            handle.nudge_count(id),
+            0,
+            "human input during debounce must cancel the pending nudge ({when})"
+        );
+    }
     go_on.send(()).unwrap();
     let deadline = Instant::now() + PATIENCE;
     while handle.nudge_count(quiet) != 1 {
