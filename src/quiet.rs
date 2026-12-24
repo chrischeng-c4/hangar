@@ -7,7 +7,9 @@
 use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{Rusterm, Session, Status, Workspace};
+use weave_reactive::effect;
+
+use crate::{Rusterm, Session, Shared, Status, Workspace};
 
 /// A tab that the user has not used for this many seconds can be quiet.
 pub(crate) const QUIET_AFTER: u64 = 30 * 60;
@@ -31,6 +33,22 @@ pub(crate) fn now() -> u64 {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs())
     })
+}
+
+/// Notes each change of the shown tab, whatever changed it, and lets a folded
+/// tab out as soon as it works or needs the user.
+pub(crate) fn watch((state, set_state): Shared) {
+    effect(move || {
+        if state.with(Rusterm::shows_another_tab) {
+            set_state.update(|h| h.note_use(now()));
+        } else if state.with(|h| h.current().is_some_and(Workspace::has_to_unfold)) {
+            set_state.update(|h| {
+                if let Some(workspace) = h.current_mut() {
+                    workspace.unfold();
+                }
+            });
+        }
+    });
 }
 
 impl Session {

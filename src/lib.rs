@@ -3768,6 +3768,7 @@ fn view_of(
     } else {
         crate::names::APP
     });
+    quiet::watch((state, set_state));
     let focus_queue: FocusQueue = Rc::new(RefCell::new(None));
     let strip = state.with(|rusterm| rusterm.strip_ctl.clone());
     let reveal_queue = Rc::clone(&focus_queue);
