@@ -439,6 +439,7 @@ impl Rusterm {
             text: held.text,
             paste: held.paste,
             call: control::Call::default(),
+            came: Instant::now(),
             whom,
         };
         awaits.into = Some((into, message.call.clone()));
