@@ -49,3 +49,7 @@ devtools = ["surface-platform/devtools"]
 # The stop points of the trial of the rename (docs/rename.md, 4.3.1). Never in a
 # release build.
 trial-stops = []
+
+[dev-dependencies]
+pollster = "0.4"
+wgpu = "24.0.5"
