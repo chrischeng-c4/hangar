@@ -87,6 +87,8 @@ mod process_page;
 #[cfg(test)]
 mod process_page_tests;
 mod processes;
+#[cfg(test)]
+mod profile_keys_tests;
 pub mod pull_line;
 pub mod pull_request;
 #[cfg(test)]
@@ -113,6 +115,7 @@ mod telemetry_view;
 pub mod terminal;
 pub mod transport;
 mod tty;
+mod typed_ahead;
 mod view;
 mod wake;
 mod wanted;
@@ -1167,6 +1170,7 @@ pub struct Rusterm {
     /// The tabs that start, and those that wait for it.
     pub(crate) starts: start_on_show::Starts,
     pub(crate) awaited: held_text::Awaited,
+    pub(crate) refusals: held_text::Refusals,
     /// Why a tab did not resume its conversation, by tab id. For this run.
     pub(crate) notices: std::collections::HashMap<String, resume_notice::Notice>,
     /// The conversations that a tab resumes just now.
@@ -1301,6 +1305,7 @@ impl Rusterm {
             pending_resume: Vec::new(),
             starts: Default::default(),
             awaited: Default::default(),
+            refusals: Default::default(),
             notices: Default::default(),
             typed: Default::default(),
             notice_tx: None,
@@ -1379,9 +1384,23 @@ impl Rusterm {
         Some(inspector::next_change(since, (self.clock)()))
     }
 
+    /// Whether a dialog or a menu is open.
     fn has_modal_open(&self) -> bool {
-        self.panel.page != profile_view::Page::Closed
-            || self.panel.login.is_some()
+        self.has_dialog_open()
+            || self.panel.page == profile_view::Page::Menu
+            || self.tab_list
+            || self.tab_menu.is_some()
+            || self.workspace_menu.is_some()
+            || self.workspace_sort_menu
+    }
+
+    /// Whether a dialog is open that a key must not leave behind. A menu is
+    /// not one: it closes when something else is shown.
+    fn has_dialog_open(&self) -> bool {
+        !matches!(
+            self.panel.page,
+            profile_view::Page::Closed | profile_view::Page::Menu
+        ) || self.panel.login.is_some()
             || self.hive.is_some()
             || self.form.is_some()
             || self.quick_tab_picker.is_some()
@@ -1389,10 +1408,7 @@ impl Rusterm {
             || self.app_settings_open
             || self.tab_settings_open
             || self.quit_dialog.is_some()
-            || self.tab_list
-            || self.tab_menu.is_some()
-            || self.workspace_menu.is_some()
-            || self.workspace_sort_menu
+            || self.restart_ask.is_some()
             || self.picker.is_some()
             || self.arrived.is_some()
     }
@@ -2361,8 +2377,7 @@ impl Rusterm {
     fn in_owner(&mut self, id: SessionId, apply: impl FnOnce(&mut Self)) {
         if let Some(owner) = self.owner(id) {
             let prev = std::mem::replace(&mut self.profile_index, owner);
-            apply(self);
-            self.profile_index = prev;
+            later::then_put_back(self, apply, |h| h.profile_index = prev);
         }
     }
     fn tab_id_of(&self, id: SessionId) -> Option<String> {
@@ -3841,10 +3856,14 @@ fn view_of(
         });
         CloseDecision::Cancel
     };
+    let quit_ui = ui.clone();
     cx.close_requested(move || {
         let decision = decide();
         if matches!(decision, CloseDecision::Allow) {
             set_state.update(Rusterm::log_lost_texts);
+            if let Some(sessions) = &quit_ui {
+                sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
+            }
         }
         decision
     });
@@ -3908,6 +3927,7 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
 /// here.
 pub(crate) fn end_window((_, set_state): Shared, sessions: &Sessions) {
     set_state.update(Rusterm::log_lost_texts);
+    sessions.drop_all_kept(typed_ahead::WINDOW_ENDED);
     sessions.close_window();
 }
 
@@ -3940,6 +3960,46 @@ fn change(state: WriteSignal<Rusterm>, apply: impl Fn(&mut Rusterm) + 'static) -
     action(move || state.update(|rusterm| apply(rusterm)))
 }
 
+/// The search bar and the telemetry panel of the shown tab. Another profile
+/// closes them in the state, and the sessions have to know.
+#[derive(Default)]
+pub(crate) struct Panels {
+    tab: Option<SessionId>,
+    search: bool,
+    telemetry: bool,
+}
+
+impl Panels {
+    pub(crate) fn open_in(rusterm: &Rusterm) -> Self {
+        Self {
+            tab: rusterm.shown_live(),
+            search: rusterm.search_open,
+            telemetry: rusterm.telemetry_open,
+        }
+    }
+
+    /// Those that are not open in `rusterm` any more.
+    pub(crate) fn closed_in(self, rusterm: &Rusterm) -> Self {
+        Self {
+            search: self.search && !rusterm.search_open,
+            telemetry: self.telemetry && !rusterm.telemetry_open,
+            ..self
+        }
+    }
+
+    /// Clears the search marks and ends the sampling for the panel.
+    pub(crate) fn end(&self, sessions: &Sessions) {
+        if self.telemetry {
+            sessions.set_telemetry_open(false);
+        }
+        if self.search {
+            if let Some(live) = self.tab.and_then(|id| sessions.live(id)) {
+                live.clear_search();
+            }
+        }
+    }
+}
+
 /// Applies `apply`. When the terminal of the shown tab comes in place of
 /// "Starting this tab…", it gets the keyboard, unless something else has it.
 fn while_starting(
@@ -3953,10 +4013,22 @@ fn while_starting(
         h.settle_starts(sessions);
     });
     let free = state.with(|h| {
-        !h.shown_is_starting() && !h.has_modal_open() && !h.filter_focused.get() && !h.search_open
+        !h.shown_is_starting()
+            && !h.has_modal_open()
+            && !h.filter_focused.get()
+            && (!h.search_open || sessions.start_has_keyboard.get())
     });
     if before && free {
         sessions.focus(state.with(Rusterm::shown_live));
+    }
+    // `show` had no terminal yet to search in.
+    let found = state.with(|h| {
+        let arrived = before && !h.shown_is_starting() && h.search_open;
+        let live = sessions.live(h.shown_live().filter(|_| arrived)?)?;
+        Some(live.set_search(&h.search_query))
+    });
+    if let Some(found) = found {
+        set_state.update(|h| h.search_match = found);
     }
 }
 
@@ -3965,8 +4037,10 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
     let mut previous = None;
     let mut shown = None;
     let mut search_query = None;
+    let mut closed = Panels::default();
     state.update(|rusterm| {
         previous = rusterm.shown_live();
+        let panels = Panels::open_in(rusterm);
         let before = (
             rusterm.selected,
             rusterm.current().map(|w| (w.selected, w.sessions.len())),
@@ -3988,12 +4062,14 @@ fn show(state: WriteSignal<Rusterm>, ui: &Ui, apply: impl FnOnce(&mut Rusterm)) 
                 .reveal_now(rusterm.selected, rusterm.moves);
         }
         shown = rusterm.shown_live();
+        closed = panels.closed_in(rusterm);
         if rusterm.search_open && shown != previous {
             search_query = Some(rusterm.search_query.clone());
             rusterm.search_match = (0, 0);
         }
     });
     if let Some(sessions) = ui {
+        closed.end(sessions);
         if let Some(query) = search_query {
             if let Some(prev_live) = previous.and_then(|id| sessions.live(id)) {
                 prev_live.clear_search();
@@ -4228,7 +4304,7 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
                 Ok(folder) => {
                     set_state.update(|rusterm| {
                         if let Some(form) = rusterm.form.take() {
-                            let final_name = form.name_for(&folder);
+                            let final_name = form.name_or(&discover::real_name(&folder));
                             rusterm.update_workspace(index, Some(folder), Some(&final_name));
                         }
                     });
@@ -4258,11 +4334,11 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
         })
     };
     match answer {
-        Answer::Listed { text, rows, layout } => {
+        Answer::Listed { text, rows, start } => {
             if fits(&text) {
                 set_state.update(|rusterm| {
                     if let Some(form) = &mut rusterm.form {
-                        form.list_arrived(rows, layout);
+                        form.list_arrived(rows, start);
                     }
                 });
             }
@@ -4279,11 +4355,15 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
                 return;
             };
             match folder {
-                Ok((folder, layout)) => match editing {
-                    None => create_workspace((state, set_state), sessions, &folder, layout),
-                    Some(index) => {
-                        save_workspace_settings((state, set_state), sessions, index, &folder)
-                    }
+                Ok((folder, start)) => match editing {
+                    None => create_workspace((state, set_state), sessions, &folder, &start),
+                    Some(index) => save_workspace_settings(
+                        (state, set_state),
+                        sessions,
+                        index,
+                        &folder,
+                        &start.name,
+                    ),
                 },
                 Err(reason) => set_state.update(|rusterm| {
                     if let Some(form) = &mut rusterm.form {
@@ -4321,33 +4401,28 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
 }
 
 /// Closes the dialog and shows a new workspace with one shell in `folder`.
-/// `layout` is what it gets when the user chose none.
+/// `start` is what it gets where the user chose nothing.
 fn create_workspace(
     (state, set_state): Shared,
     sessions: &Rc<Sessions>,
     folder: &Path,
-    layout: discover::WorktreeLayout,
+    start: &new_workspace::Start,
 ) {
     let Some(ws_name) =
-        state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_for(folder)))
+        state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_or(&start.name)))
     else {
         return;
     };
-    let session = sessions.start_in(
-        &tab_id::new(),
-        Some(folder),
-        Some(&ws_name),
-        true,
-        &state.with(|h| h.profile.binding()),
-    );
     let ui = Some(Rc::clone(sessions));
+    let binding = state.with(|h| h.profile.binding());
+    let session = new_session(&ui, Some(folder.to_path_buf()), Some(&ws_name), binding);
     show(set_state, &ui, |rusterm| {
         let Some(form) = rusterm.form.take() else {
             return;
         };
-        let mut workspace = Workspace::new(&form.name_for(folder), vec![session]);
+        let mut workspace = Workspace::new(&ws_name, vec![session]);
         workspace.folder = Some(folder.to_path_buf());
-        workspace.worktree_layout = form.layout.unwrap_or(layout);
+        workspace.worktree_layout = form.layout.unwrap_or(start.layout);
         rusterm.add_workspace(workspace);
         // So that the side bar shows it.
         rusterm.filter.clear();
@@ -4361,13 +4436,14 @@ fn save_workspace_settings(
     sessions: &Rc<Sessions>,
     index: usize,
     folder: &Path,
+    default_name: &str,
 ) {
     let mut shown = None;
     set_state.update(|rusterm| {
         let Some(form) = rusterm.form.take() else {
             return;
         };
-        let final_name = form.name_for(folder);
+        let final_name = form.name_or(default_name);
         if let Some(ws) = rusterm.workspaces.get_mut(index) {
             ws.worktree_layout = form.layout();
         }
@@ -4377,7 +4453,8 @@ fn save_workspace_settings(
     sessions.focus(shown);
 }
 
-/// A new tab: a shell in `folder`, or a sample one when nothing runs.
+/// A new tab: a shell in `folder`, or a sample one when nothing runs. With
+/// `rustermd` the shell is started when the tab is shown, off this thread.
 fn new_session(
     ui: &Ui,
     folder: Option<PathBuf>,
@@ -4385,6 +4462,9 @@ fn new_session(
     binding: Binding,
 ) -> Session {
     if let Some(sessions) = ui {
+        if sessions.has_daemon() {
+            return sessions.unstarted(folder.as_deref(), &binding);
+        }
         sessions.start_in(
             &tab_id::new(),
             folder.as_deref(),
@@ -4499,7 +4579,10 @@ fn close_tab((state, set_state): Shared, ui: &Ui, index: Option<usize>) -> Actio
         let Some((ws_name, ws_folder, tab_index, mut closed)) = closed_ctx else {
             return;
         };
+        // A shell that is on its way is not for the closed tab any more.
+        closed.starting = None;
         if let Some(sessions) = &ui {
+            sessions.drop_kept(&closed.tab_id, None);
             snapshot_live_session(&mut closed, sessions);
             if let Some(id) = closed.live {
                 tty::cancel_children((state, set_state), sessions, id);
@@ -4593,7 +4676,13 @@ fn reopen_closed_tab_now(shared: Shared, ui: &Ui) -> Result<ReopenedTab, String>
     let started = match ui {
         Some(sessions) if !closed.revived => {
             let (id, folder, binding, name) = closed.to_start(shared.0);
-            Some(sessions.start_in(&id, folder.as_deref(), Some(&name), true, &binding))
+            Some(if sessions.has_daemon() {
+                let mut tab = sessions.unstarted(folder.as_deref(), &binding);
+                tab.tab_id = id;
+                tab
+            } else {
+                sessions.start_in(&id, folder.as_deref(), Some(&name), true, &binding)
+            })
         }
         _ => None,
     };
@@ -4741,6 +4830,7 @@ pub(crate) fn restore_closed_tab(
     } = closed;
     let ws_name = state.with(|h| h.workspaces[ws_idx].name.clone());
     let mut checking = false;
+    let mut taken = false;
     let mut pending = Vec::new();
     let mut restored_session = if revived_live {
         if let Some(sessions) = ui {
@@ -4760,6 +4850,7 @@ pub(crate) fn restore_closed_tab(
         ] {
             let open = id.as_deref().is_some_and(|id| state.with(|h| h.holds(id)));
             if open {
+                taken = true;
                 let id = id.take().unwrap_or_default();
                 eprintln!("{CLI}: not resuming {id}: an open tab has that conversation");
             }
@@ -4857,6 +4948,8 @@ pub(crate) fn restore_closed_tab(
         rusterm.end_reopening(&restored_session.tab_id);
         if let Some(tab_id) = &awaited {
             rusterm.await_claude(tab_id);
+        } else if let Some(live) = session_id.filter(|_| taken) {
+            rusterm.refuse_texts(&restored_session.tab_id, live, held_text::TAKEN, 0);
         }
         rusterm.apply_workspace_sort();
         final_ws_idx = rusterm.workspace_of(key).unwrap_or(ws_idx);
@@ -5312,13 +5405,14 @@ fn start_again((state, set_state): Shared, ui: &Ui, id: SessionId) -> Action {
             }
             b
         });
-        let next = sessions.start_in(
-            &tab.unwrap_or_else(tab_id::new),
-            folder.as_deref(),
-            ws_name.as_deref(),
-            true,
-            &binding,
-        );
+        let tab = tab.unwrap_or_else(tab_id::new);
+        let next = if sessions.has_daemon() {
+            let mut next = sessions.unstarted(folder.as_deref(), &binding);
+            next.tab_id = tab;
+            next
+        } else {
+            sessions.start_in(&tab, folder.as_deref(), ws_name.as_deref(), true, &binding)
+        };
         show(set_state, &ui, |rusterm| {
             if let Some(session) = rusterm.live_session(id) {
                 let pinned = session.pinned;
@@ -5546,6 +5640,9 @@ fn perform_close_workspace(set_state: WriteSignal<Rusterm>, ui: &Ui, index: usiz
     let mut to_close = Vec::new();
     set_state.update(|rusterm| {
         to_close = rusterm.close_workspace(index);
+        if let Some(sessions) = ui {
+            sessions.drop_kept_of_closed(rusterm);
+        }
     });
     if let Some(sessions) = ui {
         for id in to_close {
@@ -5573,6 +5670,9 @@ fn open_search((_, set_state): Shared, ui: &Ui, focus: &FocusQueue) -> Action {
         if let Some(live) = ui.as_ref().and_then(|s| shown.and_then(|id| s.live(id))) {
             let matched = live.set_search(&query);
             set_state.update(|rusterm| rusterm.search_match = matched);
+        }
+        if let Some(sessions) = &ui {
+            sessions.start_has_keyboard.set(false);
         }
         if !telemetry_open {
             focus_node(&focus, "terminal-search-input");
@@ -5788,6 +5888,27 @@ fn shortcuts(
             key(&digit.to_string()),
             command,
             select_workspace_at(state, set_state, ui, digit - 1),
+        ));
+    }
+    // Control added to the keys of the workspaces: the same for profiles.
+    let command_control = Modifiers {
+        control: true,
+        ..command
+    };
+    for digit in 1..=9 {
+        shortcuts.push(Shortcut::new(
+            key(&digit.to_string()),
+            command_control,
+            profile_view::switch_by_key(shared, ui, move |_| digit - 1),
+        ));
+    }
+    for (arrow, forward) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
+        shortcuts.push(Shortcut::new(
+            arrow,
+            command_control,
+            profile_view::switch_by_key(shared, ui, move |h| {
+                step(h.profile_index, h.profiles.len(), forward)
+            }),
         ));
     }
     // Shift changes the character the layout reports, so both forms are listed.
@@ -6074,10 +6195,9 @@ fn dispatch_control(
         "msg.send" => rpc_msg_send(shared, sessions, params, call),
         "tab.read" => rpc_tab_read(shared.0, sessions, params),
         "workspace.discover" => rpc_workspace_discover(shared.0, sessions, params),
-        "workspace.list" | "workspace.update" | "workspace.select" | "workspace.pin"
-        | "workspace.move" | "workspace.sort" => {
-            answer_control(shared, sessions, method, params).map(with_kinds)
-        }
+        "workspace.update" => shell_commands::workspace_update(shared, sessions, params, call),
+        "workspace.list" | "workspace.select" | "workspace.pin" | "workspace.move"
+        | "workspace.sort" => answer_control(shared, sessions, method, params).map(with_kinds),
         "tab.open" => shell_commands::tab_open(shared, sessions, params, call),
         "workspace.create" => shell_commands::workspace_create(shared, sessions, params, call),
         "tab.reopen" => shell_commands::tab_reopen(shared, sessions, call),
@@ -6125,7 +6245,6 @@ fn answer_control(
         }
         "config.auto_nudge" => rpc_config_auto_nudge(shared, sessions, params),
         "workspace.list" => rpc_workspace_list(shared.0),
-        "workspace.update" => rpc_workspace_update(shared, sessions, params),
         "workspace.select" => rpc_workspace_select(shared, sessions, params),
         "workspace.pin" => rpc_workspace_pin(shared, sessions, params),
         "workspace.move" => rpc_workspace_move(shared, sessions, params),
@@ -7077,6 +7196,7 @@ fn rpc_tab_close(
     });
     let mut parked = false;
     if let Some(mut session) = closed {
+        sessions.drop_kept(&session.tab_id, None);
         if let Some(session_id) = live {
             tty::cancel_children((state, set_state), sessions, session_id);
             snapshot_live_session(&mut session, sessions);

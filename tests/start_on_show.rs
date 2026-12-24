@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
 use support::sh;
 use support::slow_daemon::{Cut, SlowDaemon};
-use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_app::{Event, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -162,7 +162,9 @@ impl Desk {
             r#"D='{}'; T="$RUSTERM_TAB_ID"; echo up >> "$D/up.$T"
             # A line editor reads each key.
             stty -icanon -echo
-            printf 'hello\r\n$ \033]133;B\007\033[?2004h'
+            printf 'hello\r\n$ '
+            [ -e "$D/unmarked" ] || printf '\033]133;B\007'
+            printf '\033[?2004h'
             read line
             # The line can come before the prompt. A shell says when it runs one;
             # else the prompt looks empty, and a text is typed there.
@@ -170,6 +172,7 @@ impl Desk {
             echo "$line" >> "$D/typed.$T"
             while [ -e "$D/hold" ]; do sleep 0.2; done
             if [ -e "$D/app" ]; then
+                [ ! -e "$D/inline" ] || seq 1 200
                 stty raw -echo
                 SENT="$D/sent.$T" '{}' --exact stand_in --ignored --nocapture
                 # It has ended, and the shell shows its prompt again.
@@ -330,6 +333,11 @@ impl Desk {
         format!("claude --resume {}\n", conversation(n))
     }
 
+    /// The line in a profile with its own sign-in.
+    fn resumed_in_work(n: usize) -> String {
+        format!("\"$RUSTERM_CLAUDE\" --resume {}\n", conversation(n))
+    }
+
     #[track_caller]
     fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + PATIENCE;
@@ -387,6 +395,19 @@ impl Desk {
         let press = KeyPress::new(key, Modifiers::default());
         let _ = self.window().runtime_mut().key(&press).expect("key");
         self.window().draw();
+    }
+
+    /// ⌃⌘ with a key, which goes to another profile (#218).
+    fn profile_key(&mut self, key: Key) {
+        let chord = Modifiers {
+            control: true,
+            meta: true,
+            ..Modifiers::default()
+        };
+        let window = self.window();
+        let outcome = window.key_stroke(&KeyStroke::new(Some(key), chord), None);
+        assert!(matches!(outcome, KeyOutcome::Consumed), "{outcome:?}");
+        window.draw();
     }
 
     fn name(&self, id: &str) -> String {
@@ -639,6 +660,72 @@ fn a_tab_that_starts_takes_the_keys_that_are_held_over_it() {
     }
     desk.daemon.release();
     desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+}
+
+/// As a click in the switcher does (docs/profile-shortcuts.md).
+#[test]
+fn a_switch_to_a_profile_starts_its_selected_tab_alone_and_once() {
+    for by_key in [true, false] {
+        let go = |desk: &mut Desk, profile: usize| {
+            if by_key {
+                desk.profile_key(Key::Character((profile + 1).to_string()));
+            } else {
+                desk.press("profile-menu-button");
+                desk.press(&format!("profile-pick-{profile}"));
+            }
+        };
+        let second = vec![claude(1), claude(2), claude(3)];
+        let mut desk = Desk::open(&two_profiles(vec![claude(0)], 1, second));
+        desk.only([0]);
+        desk.daemon
+            .hold(&["spawn_session"], Duration::from_secs(60));
+        go(&mut desk, 1);
+        go(&mut desk, 0);
+        go(&mut desk, 1);
+        assert!(desk.texts().contains("Starting this tab…"), "{by_key}");
+        desk.daemon.release();
+        desk.wait("the terminal", |d| {
+            d.typed(2) == Desk::resumed_in_work(2) && !d.texts().contains("Starting this tab…")
+        });
+        desk.only([0, 2]);
+        // The keyboard is in the terminal.
+        desk.key(Key::Enter);
+        let line = format!("{}\n", Desk::resumed_in_work(2));
+        desk.wait("the typed text", |d| d.typed(2) == line);
+    }
+}
+
+/// Each profile that is passed is shown, so its selected tab starts. The
+/// keyboard is only for the one at the end.
+#[test]
+fn a_tab_of_a_profile_that_was_passed_does_not_take_the_keyboard() {
+    let mut state = two_profiles(vec![claude(0)], 0, vec![claude(1), claude(3)]);
+    let mut third = state["inactive"][0].clone();
+    third["profile"]["id"] = json!("dddddddddddddddddddddddddddddddd");
+    third["profile"]["name"] = json!("Third");
+    third["workspaces"][0]["tabs"][0]["tab_id"] = json!(tab_id(2));
+    third["workspaces"][0]["tabs"][0]["claude_session_id"] = json!(conversation(2));
+    third["workspaces"][0]["tabs"][1]["tab_id"] = json!(tab_id(4));
+    third["workspaces"][0]["tabs"][1]["claude_session_id"] = json!(conversation(4));
+    state["inactive"].as_array_mut().unwrap().push(third);
+    let mut desk = Desk::open(&state);
+    desk.only([0]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.profile_key(Key::ArrowDown);
+    desk.profile_key(Key::ArrowDown);
+    desk.daemon.release();
+    desk.wait("the terminal", |d| {
+        [1, 2]
+            .iter()
+            .all(|&n| d.typed(n) == Desk::resumed_in_work(n))
+            && !d.texts().contains("Starting this tab…")
+    });
+    desk.only([0, 1, 2]);
+    desk.key(Key::Enter);
+    let line = format!("{}\n", Desk::resumed_in_work(2));
+    desk.wait("the typed text", |d| d.typed(2) == line);
+    assert_eq!(desk.typed(1), Desk::resumed_in_work(1));
 }
 
 #[test]
@@ -1226,11 +1313,20 @@ fn stand_in() {
     let mut claude = FakeClaude::default();
     // Whether the folder is trusted.
     claude.question = std::path::Path::new(&file).with_file_name("asks").exists();
+    let is = |what: &str| std::path::Path::new(&file).with_file_name(what).exists();
+    let (lingers, slow, works) = (is("lingers"), is("slow"), is("works"));
+    claude.inline = is("inline");
     let (send, keys) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = [0; 65536];
+        let mut all = String::new();
         while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
             let _ = send.send(bytes[..n].to_vec());
+            all.push_str(&String::from_utf8_lossy(&bytes[..n]));
+            // It shuts down: what comes now is left for the shell.
+            if lingers && all.contains("exit") && all.ends_with('\r') {
+                return;
+            }
         }
     });
     loop {
@@ -1252,7 +1348,18 @@ fn stand_in() {
                 std::fs::write(&file, claude.sent.join("\n")).unwrap();
                 let last = claude.sent.last().map(String::as_str);
                 if matches!(last, Some("exit" | "ANSWER 'n'")) {
+                    if lingers {
+                        // Its empty box stays for a moment.
+                        let _ = out.write_all(claude.screen().as_bytes());
+                        let _ = out.flush();
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                     return;
+                }
+                // The answer lets it work on.
+                claude.working = works && matches!(last, Some("ANSWER 'y'"));
+                if slow && bytes.ends_with(b"\r") {
+                    std::thread::sleep(Duration::from_millis(700));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1423,6 +1530,100 @@ fn a_text_does_not_go_into_what_is_left_when_claude_has_ended() {
     assert_eq!(desk.sessions(), 2);
 }
 
+/// A Claude that shuts down shows its box for a moment, and what is typed then
+/// goes to the shell (#258).
+#[test]
+fn a_text_does_not_go_to_a_claude_that_shuts_down() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    std::fs::write(desk.dir.join("lingers"), "").unwrap();
+    for text in ["exit", "down-1\ndown-2", "down-3"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.becomes("down-1\ndown-2", "failed");
+    desk.becomes("down-3", "failed");
+    desk.draw_for(A_WHILE * 2);
+    assert_eq!(desk.sent(0), "exit");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+/// It worked already before the text that ends it: that is no sign of life.
+#[test]
+fn a_claude_that_was_at_work_before_the_text_is_not_taken_for_alive() {
+    let mut desk = asking_desk();
+    for flag in ["lingers", "works"] {
+        std::fs::write(desk.dir.join(flag), "").unwrap();
+    }
+    for text in ["exit", "down-4\ndown-5"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait_for_question(0);
+    desk.draw_for(A_WHILE);
+    desk.keys(0, "y");
+    desk.becomes("down-4\ndown-5", "failed");
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "ANSWER 'y'\nexit");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+/// The box is not in view then, and Claude is there all the same.
+#[test]
+fn a_text_reaches_a_claude_whose_view_the_user_has_scrolled() {
+    rusterm::start_on_show::set_text_wait(Duration::from_secs(10));
+    let mut desk = held_desk(&one_workspace(4, 0));
+    std::fs::write(desk.dir.join("inline"), "").unwrap();
+    for text in ["view-1", "view-2"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait("the first text", |d| d.sent(0) == "view-1");
+    let number = desk.number(0);
+    let direct = DaemonClient::connect(&desk.daemon.direct).unwrap();
+    direct.scroll(number, 50).unwrap();
+    assert!(direct.snapshot(number).unwrap().scroll_offset > 0);
+    desk.wait("both texts", |d| d.sent(0) == "view-1\nview-2");
+}
+
+/// Its shell runs on for as long as the close can be undone.
+#[test]
+fn a_text_does_not_go_into_a_tab_that_was_closed_while_it_waited() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    for text in ["shut-1", "shut-2", "shut-3"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait("the first text", |d| d.sent(0) == "shut-1");
+    desk.draw_for(Duration::from_millis(600));
+    desk.call("tab.close", json!({ "target": "tab-0" }))
+        .unwrap();
+    for text in ["shut-2", "shut-3"] {
+        assert_eq!(desk.becomes(text, "failed"), "the tab was closed");
+    }
+    desk.draw_for(A_WHILE * 3);
+    assert_eq!(desk.sent(0), "shut-1");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
+#[test]
+fn a_slow_claude_gets_each_text_once() {
+    let mut desk = held_desk(&one_workspace(4, 0));
+    std::fs::write(desk.dir.join("slow"), "").unwrap();
+    for text in ["slow-1", "slow-2", "slow-3"] {
+        let send = json!({ "target": "tab-0", "text": text });
+        desk.call("tab.send", send).unwrap();
+    }
+    desk.let_go();
+    desk.wait("the texts", |d| d.sent(0).ends_with("slow-3"));
+    desk.draw_for(A_WHILE);
+    assert_eq!(desk.sent(0), "slow-1\nslow-2\nslow-3");
+    assert_eq!(desk.typed(0), Desk::resumed(0));
+}
+
 /// The Claude that starts next asks whether the folder is trusted.
 fn asking_desk() -> Desk {
     let desk = held_desk(&one_workspace(4, 0));
@@ -1514,6 +1715,57 @@ fn a_text_waits_for_a_shell_that_an_earlier_window_left() {
     desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
     desk.let_go();
     desk.wait("the text", |d| d.sent(0) == "left");
+}
+
+/// A shell that an earlier window left, and that marks no prompt: nothing is
+/// typed into it, and there is no notice (#258).
+#[test]
+fn a_refusal_for_a_shell_without_a_prompt_says_what_to_do_and_ends() {
+    const WHAT_TO_DO: &str = "run claude --resume in the tab and wait until it is ready";
+    rusterm::start_on_show::set_text_wait(Duration::from_secs(20));
+    let mut state = one_workspace(4, 0);
+    for n in [0, 1] {
+        state["workspaces"][0]["tabs"][n]["resume_pending"] = json!(true);
+    }
+    let mut desk = Desk::new(&state).with_input_box();
+    std::fs::write(desk.dir.join("unmarked"), "").unwrap();
+    left_shell(&desk, 0);
+    left_shell(&desk, 1);
+    desk.wait_for_shells([0, 1]);
+    // Another window knows nothing of the first refusal, and finds it again.
+    for text in ["unmarked-1", "unmarked-2"] {
+        desk.start_window();
+        let send = json!({ "target": tab_id(0), "text": text });
+        assert_eq!(desk.call("tab.send", send).unwrap()["starting"], true);
+        let why = desk.becomes(text, "failed");
+        assert!(why.contains(WHAT_TO_DO), "{why}");
+        let send = json!({ "target": tab_id(0), "text": "later" });
+        let error = desk.call("tab.send", send).unwrap_err();
+        assert!(error.contains(WHAT_TO_DO), "{error}");
+        if text == "unmarked-1" {
+            desk.quit();
+        }
+    }
+    assert_eq!(desk.typed(0), "");
+    // It ends when a Claude runs in the tab.
+    desk.keys(0, "claude\r");
+    desk.wait("Claude", |d| d.ready(0));
+    desk.draw_for(A_WHILE);
+    let send = json!({ "target": tab_id(0), "text": "now" });
+    let answer = desk.call("tab.send", send).unwrap();
+    assert_eq!(answer["sent"], true, "{answer}");
+    assert_eq!(desk.sent(0), "now");
+    // Or when the user uses the tab as a plain shell.
+    let send = json!({ "target": tab_id(1), "text": "s" });
+    let error = desk.call("tab.send", send.clone()).unwrap_err();
+    assert!(error.contains(WHAT_TO_DO), "{error}");
+    desk.press("session-1");
+    desk.window().draw();
+    let runtime = desk.window().runtime_mut();
+    runtime.dispatch(Event::Text("l".into())).unwrap();
+    desk.draw_for(A_WHILE);
+    desk.call("tab.send", send).unwrap();
+    desk.wait("the text", |d| d.typed(1) == "ls\n");
 }
 
 const NOT_REPORTED: &str = "Claude has not reported in this tab; look at it first";

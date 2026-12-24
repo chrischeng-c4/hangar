@@ -1016,6 +1016,7 @@ fn inset(style: Style, child: V) -> V {
 fn terminal_search_bar(app: &Rusterm, state: Shared, ui: &Ui) -> [V; 2] {
     let input_ui = ui.clone();
     let key_ui = ui.clone();
+    let press_ui = ui.clone();
     let input = View::new(
         Node::new(Role::TextInput, "Find in terminal")
             .id("terminal-search-input")
@@ -1026,6 +1027,11 @@ fn terminal_search_bar(app: &Rusterm, state: Shared, ui: &Ui) -> [V; 2] {
                     .grow(1.),
             ),
     )
+    .on_press(action(move || {
+        if let Some(sessions) = &press_ui {
+            sessions.start_has_keyboard.set(false);
+        }
+    }))
     .on_input(move |text| {
         let ui = input_ui.clone();
         action(move || update_search_query(state, &ui, text.clone()))
@@ -1116,7 +1122,7 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
         [inset(style, child), gap(4.)]
     };
     if session.starting.is_some() {
-        return pane(starting(session)).into();
+        return pane(starting(session, state, ui)).into();
     }
     match tab_of(session, ui) {
         Some(Tab::Running { live, fallback }) => {
@@ -1191,6 +1197,9 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                 state.0.with(|rusterm| rusterm.filter_focused.set(false));
             });
             parts.extend(pane(body));
+            if let Some(sessions) = ui.as_ref().filter(|_| live.has_start_field()) {
+                parts.push(crate::typed_ahead::field_view(sessions, &session.tab_id));
+            }
             parts
         }
         Some(Tab::Failed(error)) => pane(failed(index, session.live, &error, state, ui)).into(),
@@ -1293,7 +1302,7 @@ fn failed(
 }
 
 /// Stands in the terminal area until the first screen of a tab that starts.
-fn starting(session: &Session) -> V {
+fn starting(session: &Session, state: Shared, ui: &Ui) -> V {
     let mut lines = vec![text("Starting this tab…", 14., ON_SURFACE)];
     if session.claude_session_id.is_some() {
         let what = "Its saved Claude conversation is resumed.";
@@ -1301,12 +1310,26 @@ fn starting(session: &Session) -> V {
     }
     let middle = Style::column().gap(4.).align(Align::Center);
     let pane = pane_style().align(Align::Center).justify(Align::Center);
+    let mut children = vec![group("", middle, lines)];
+    // A tab that resumes a conversation takes no keys.
+    if let Some(sessions) = ui.as_ref().filter(|_| !session.has_conversation()) {
+        let of = Rc::clone(sessions);
+        let press = action(move || {
+            state.0.with(|rusterm| rusterm.filter_focused.set(false));
+            of.focus(None);
+        });
+        children.extend(crate::typed_ahead::keys_view(
+            sessions,
+            &session.tab_id,
+            press,
+        ));
+    }
     View::new(
         Node::new(Role::Group, "Terminal")
             .id("terminal")
             .styled(pane),
     )
-    .children([group("", middle, lines)])
+    .children(children)
 }
 
 /// Stands where a sample session has no terminal.
@@ -2024,6 +2047,10 @@ fn context_row(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
 
 /// Below this width the shortcut bar shows the short list.
 const NARROW: f32 = 1000.;
+/// From this width the shortcut bar has room for the keys of the profiles too,
+/// and beside a hint for Escape from the second one.
+const ROOM_FOR_PROFILES: f32 = 1180.;
+const ROOM_WITH_ESCAPE: f32 = 1280.;
 
 fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
     let mut hint_pairs = vec![
@@ -2035,6 +2062,14 @@ fn shortcut_bar(app: &Rusterm, ui: &Ui) -> V {
         ("⌘F", "Find"),
         ("⌘I", "Inspector"),
     ];
+    let room = if app.telemetry_open || app.search_open {
+        ROOM_WITH_ESCAPE
+    } else {
+        ROOM_FOR_PROFILES
+    };
+    if app.profiles().len() > 1 && app.window.0 >= room {
+        hint_pairs.insert(4, ("⌃⌘1-9", "Profile"));
+    }
     // A narrow window has no room for all of them beside the size.
     if app.window.0 < NARROW {
         hint_pairs.retain(|(keys, _)| ["⌘T", "⌘P", "⌘J", "⌘I"].contains(keys));

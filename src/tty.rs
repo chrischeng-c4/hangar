@@ -222,13 +222,9 @@ pub(crate) fn finish(
             ws.selected -= 1;
         }
         if ws.sessions.is_empty() {
-            ws.sessions.push(sessions.start_in(
-                &crate::tab_id::new(),
-                ws.folder.as_deref(),
-                Some(&ws.name),
-                true,
-                &binding,
-            ));
+            // It starts when it is shown.
+            let next = sessions.unstarted(ws.folder.as_deref(), &binding);
+            ws.sessions.push(next);
         }
     };
     if was_shown {

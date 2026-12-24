@@ -104,6 +104,9 @@ pub(crate) struct Starts {
     /// The group had its time while the window was about to end.
     late: bool,
     gone: Option<SystemTime>,
+    /// Shells that a former start of a tab found while a new one is on its
+    /// way, by tab id. The new one may find the same shell.
+    spare: Vec<(String, SessionId)>,
 }
 
 impl Session {
@@ -127,6 +130,11 @@ impl Session {
     /// the tab its conversation would be lost.
     pub(crate) fn is_still_to_resume(&self) -> bool {
         self.live.is_none() && self.exit.is_none() && self.has_conversation()
+    }
+
+    /// A tab whose shell is on its way.
+    pub(crate) fn is_starting_shell(&self) -> bool {
+        self.live.is_none() && self.starting.is_some()
     }
 
     /// Puts the status of the last run aside: nothing runs, so it must not
@@ -347,6 +355,8 @@ impl Rusterm {
             self.await_claude(tab_id);
         }
         self.starts.last = number;
+        // Nothing of an earlier start goes into this one.
+        sessions.drop_kept(tab_id, None);
         let start = Start {
             tab_id: tab_id.to_owned(),
             number,
@@ -383,16 +393,29 @@ impl Rusterm {
                     tab.live.is_none() && tab.starting.is_some_and(|s| s.number == start.number)
                 });
                 let Some(place) = place else {
-                    // The tab was closed meanwhile.
+                    // The tab was closed meanwhile, and perhaps opened again.
+                    let now = self.place_of(&start.tab_id);
+                    if now.is_none() {
+                        sessions.drop_kept(&start.tab_id, None);
+                    }
                     if let Ok(info) = shell {
-                        sessions.close_unused(info.id);
+                        self.starts.spare.push((start.tab_id.clone(), info.id));
+                    }
+                    if !now.is_some_and(|now| self.tab_at(now).is_starting_shell()) {
+                        self.close_spare(&start.tab_id, sessions);
                     }
                     return;
                 };
                 let path = self.tab_at(place).path.clone();
                 let shell = shell.map(|info| *info);
                 let started = sessions.attach_spawned(&start.tab_id, path.as_deref(), shell);
+                let live = started.live.and_then(|id| sessions.live(id));
                 self.has_shell(place, started, &start, sessions);
+                self.close_spare(&start.tab_id, sessions);
+                let takes_keys = !self.tab_at(place).has_conversation();
+                if let Some(live) = live.filter(|_| takes_keys && self.is_shown(place)) {
+                    live.keep_start_field();
+                }
             }
             Told::Branches(all) => {
                 for (tab_id, branch) in all {
@@ -417,12 +440,33 @@ impl Rusterm {
         }
     }
 
+    /// No start of the tab is on its way any more that may find these.
+    fn close_spare(&mut self, tab_id: &str, sessions: &Sessions) {
+        self.starts.spare.retain(|(tab, id)| {
+            if tab == tab_id {
+                sessions.close_unused(*id);
+            }
+            tab != tab_id
+        });
+    }
+
     fn has_shell(&mut self, place: Place, started: Session, start: &Start, sessions: &Sessions) {
         let shown = self.is_shown(place);
         let tab = self.tab_mut(place);
         apply_started_session(tab, started);
-        if let Some(live) = tab.live.and_then(|id| sessions.live(id)) {
+        let live = tab.live.and_then(|id| sessions.live(id));
+        if let Some(live) = &live {
             live.set_visible(shown);
+        }
+        // What was typed while it started goes in first. A shell that did not
+        // start gets none of it.
+        match live.filter(|_| !tab.has_conversation()) {
+            Some(live) => {
+                if let Some(kept) = sessions.take_kept(&start.tab_id) {
+                    kept.type_into(&live);
+                }
+            }
+            None => sessions.drop_kept(&start.tab_id, Some(crate::typed_ahead::NOT_STARTED)),
         }
         self.check_and_resume(place, start, sessions);
     }
@@ -612,6 +656,17 @@ impl Rusterm {
 mod tests {
     use super::*;
     use crate::resume_guard::tests::{open, rusterm, tab};
+
+    /// A new tab has no shell for a moment. Its profile is not empty (#174).
+    #[test]
+    fn a_tab_whose_shell_is_on_its_way_is_in_use() {
+        let mut new = tab(None, None);
+        new.starting = Some(Starting {
+            number: 1,
+            checked: false,
+        });
+        assert!(rusterm(vec![new]).has_tabs_in_use());
+    }
 
     #[test]
     fn a_group_that_was_late_while_the_window_ended_goes_on_when_it_stays() {

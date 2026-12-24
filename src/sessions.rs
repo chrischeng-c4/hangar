@@ -26,7 +26,7 @@ use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
 use crate::live::{Live, SessionId};
-use crate::new_workspace::{self, Answer, ListQuery, Newest};
+use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
@@ -295,6 +295,11 @@ pub(crate) struct Sessions {
     pub(crate) looked: RefCell<HashMap<u64, Look>>,
     /// Each command and dialog that waits for a new shell holds a clone.
     on_the_way: Arc<()>,
+    /// What is typed in new tabs before their shells run, by tab id.
+    pub(crate) kept: RefCell<std::collections::HashMap<String, crate::typed_ahead::Kept>>,
+    /// The keyboard went to a shown tab that has no shell yet, and the user has
+    /// not gone to the search bar since.
+    pub(crate) start_has_keyboard: Cell<bool>,
     /// How a thread gets something done in the window.
     way_back: RefCell<Option<Sender<OnWindow>>>,
     /// What goes on when a tab has its shell, in the order it began to wait.
@@ -382,7 +387,7 @@ impl Sessions {
                     new_workspace::matching(&query.text, home.as_deref())
                 };
                 answered.send(Answer::Listed {
-                    layout: new_workspace::layout_for(&query.text, home.as_deref()),
+                    start: new_workspace::start_for(&query.text, home.as_deref()),
                     text: query.text,
                     rows,
                 });
@@ -393,8 +398,8 @@ impl Sessions {
             Newest::new(move |text: String| {
                 before_read(Reading::Create, &text);
                 let folder = new_workspace::usable(&text, home.as_deref()).map(|folder| {
-                    let layout = discover::default_layout(&folder);
-                    (folder, layout)
+                    let start = Start::of(&folder);
+                    (folder, start)
                 });
                 answered.send(Answer::Checked { text, folder });
             })
@@ -549,6 +554,8 @@ impl Sessions {
             claude_unread: RefCell::default(),
             looked: RefCell::default(),
             on_the_way: Arc::default(),
+            kept: RefCell::default(),
+            start_has_keyboard: Cell::new(false),
             way_back: RefCell::default(),
             waiting: RefCell::default(),
         }
@@ -1104,7 +1111,11 @@ impl Sessions {
     }
 
     /// Closes a shell that arrived for no tab, unless somebody typed into it.
+    /// After a lost answer, two starts of one tab can find the same shell.
     pub(crate) fn close_unused(&self, id: SessionId) {
+        if self.tabs.borrow().contains_key(&id) || self.parked.borrow().contains_key(&id) {
+            return;
+        }
         let Some(daemon) = &self.daemon else {
             return;
         };
@@ -1323,6 +1334,14 @@ impl Sessions {
                 .is_some_and(|scan| scan.scanner().unreachable())
     }
 
+    /// Whether the sampler runs at the rate of the open telemetry panel.
+    #[cfg(test)]
+    pub(crate) fn telemetry_sampling(&self) -> bool {
+        self.sys_metrics
+            .as_ref()
+            .is_some_and(SysMetricsSampler::is_panel_open)
+    }
+
     pub fn set_telemetry_open(&self, open: bool) {
         if let Some(daemon) = &self.daemon {
             daemon
@@ -1431,6 +1450,20 @@ impl Sessions {
 
     pub fn home(&self) -> Option<&Path> {
         self.home.as_deref()
+    }
+
+    /// The clipboard now, and the ⌘C that is on its way, if one is.
+    pub(crate) fn clipboard_now(&self) -> (String, Option<std::sync::Arc<crate::copies::Copied>>) {
+        // Asked before the clipboard is read, as for a paste in a tab.
+        let late = self.copies.late();
+        let text = match self.clipboard.get_text() {
+            Ok(text) => text.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("{CLI}: {error}");
+                String::new()
+            }
+        };
+        (text, late)
     }
 
     /// The copies of the window, for a copy button that is not in a tab.
@@ -1558,6 +1591,13 @@ impl Sessions {
         }
     }
 
+    /// The terminal of the tab `tab_id`, when its shell is there.
+    pub(crate) fn live_of_tab(&self, tab_id: &str) -> Option<Rc<Live>> {
+        let ids = self.tab_ids.borrow();
+        let mut of_tab = ids.iter().filter(|(_, tab)| *tab == tab_id);
+        of_tab.find_map(|(id, _)| self.live(*id))
+    }
+
     fn all_live(&self) -> Vec<Rc<Live>> {
         self.tabs
             .borrow()
@@ -1590,12 +1630,18 @@ impl Sessions {
         *self.queue.borrow_mut() = Some(queue);
     }
 
-    /// Gives the keyboard to the terminal of `id`, if it has one.
+    /// Gives the keyboard to the terminal of `id`, if it has one. Without an
+    /// `id` the shown tab has no shell: a new one takes the keys all the same.
     pub fn focus(&self, id: Option<SessionId>) {
         if self.background_request.get() {
             return;
         }
-        if let Some(live) = id.and_then(|id| self.live(id)) {
+        self.start_has_keyboard.set(id.is_none());
+        let Some(id) = id else {
+            self.focus_node(crate::typed_ahead::FIELD);
+            return;
+        };
+        if let Some(live) = self.live(id) {
             live.focus();
         }
     }
