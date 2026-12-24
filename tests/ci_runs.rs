@@ -303,6 +303,24 @@ fn a_document_that_main_has_moved_into_the_code_counts() {
     }
 }
 
+/// `main` already has the change of the code that the branch makes. The merge
+/// then changes only a document, but the pull request does not.
+#[test]
+fn a_change_of_the_code_that_main_has_already_counts() {
+    let mut repo = Repo::new();
+    repo.write("docs/hive.md", "new\n");
+    repo.write("src/lib.rs", "the same change\n");
+    repo.commit("a document and code");
+    git(repo.path(), &["switch", "-q", "main"]);
+    repo.write("src/lib.rs", "the same change\n");
+    repo.base = repo.commit("the code alone");
+    git(repo.path(), &["switch", "-q", "work"]);
+    let merged = git(repo.path(), &["merge-tree", "--write-tree", "main", "work"]);
+    let changed = git(repo.path(), &["diff", "--name-only", "main", &merged]);
+    assert_eq!(changed, "docs/hive.md");
+    assert_eq!(repo.answer(), "no");
+}
+
 /// On macOS both names are one file, so this replaces what the code reads.
 #[test]
 fn a_name_that_differs_only_in_case_is_the_file_that_the_code_reads() {
