@@ -281,6 +281,9 @@ mod tests {
             (&[ha.as_str()], ha.as_str()),
             (&["\x1b[200~1\r2\r3\x1b[201~"], "[Pasted text #1 +2 lines]"),
             (&["\x1b[200~/tmp/a.png\x1b[201~"], "[Image #1]"),
+            // ⌘V with a picture, before and after it is there.
+            (&["\x1b[200~\x1b[201~"], ""),
+            (&["\x1b[200~\x1b[201~"], "[Image #1]"),
             (&["ok", "\x7f"], "o"),
             (&["ok", "\r"], ""),
             (&["ok", "\t"], "ok"),

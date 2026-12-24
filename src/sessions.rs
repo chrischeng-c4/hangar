@@ -1524,17 +1524,15 @@ impl Sessions {
     }
 
     /// The clipboard now, and the ⌘C that is on its way, if one is.
-    pub(crate) fn clipboard_now(&self) -> (String, Option<std::sync::Arc<crate::copies::Copied>>) {
+    pub(crate) fn clipboard_now(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<std::sync::Arc<crate::copies::Copied>>,
+    ) {
         // Asked before the clipboard is read, as for a paste in a tab.
         let late = self.copies.late();
-        let text = match self.clipboard.get_text() {
-            Ok(text) => text.unwrap_or_default(),
-            Err(error) => {
-                eprintln!("{CLI}: {error}");
-                String::new()
-            }
-        };
-        (text, late)
+        (crate::copies::text_of(&self.clipboard), late)
     }
 
     /// The copies of the window, for a copy button that is not in a tab.
