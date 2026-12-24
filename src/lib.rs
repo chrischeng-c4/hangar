@@ -2813,7 +2813,7 @@ pub enum Reading {
 /// for each new tab; its error is shown in that tab.
 pub fn live_app(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
 ) -> WeaveApp {
     window(
@@ -2835,7 +2835,7 @@ pub fn live_app(
 /// never takes the installed Rusterm's address.
 pub fn live_app_at(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: PathBuf,
 ) -> WeaveApp {
@@ -2857,7 +2857,7 @@ pub fn live_app_at(
 /// persistence file), for integration tests and isolated instances.
 pub fn live_app_with_control(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     socket: PathBuf,
@@ -2881,7 +2881,7 @@ pub fn live_app_with_control(
 /// live revival and Tier 2 cold-reopen verification).
 pub fn live_app_with_undo_grace(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     control_socket: Option<PathBuf>,
@@ -2905,7 +2905,7 @@ pub fn live_app_with_undo_grace(
 /// workspace persistence file.
 pub fn live_app_with_notifier(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2929,7 +2929,7 @@ pub fn live_app_with_notifier(
 /// (re-attaching live sessions on startup and detaching cleanly on exit).
 pub fn live_app_with_daemon(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2951,7 +2951,7 @@ pub fn live_app_with_daemon(
 /// that a test can use its own socket and not the one of the user's Rusterm.
 pub fn live_app_with_daemon_and_control(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2977,7 +2977,7 @@ pub fn live_app_with_daemon_and_control(
 /// falling back to in-process sessions if the daemon cannot be started.
 pub fn live_app_auto_daemon(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -2990,7 +2990,7 @@ pub fn live_app_auto_daemon(
 /// `arrival` the window shows the report of the move first.
 pub fn live_app_after_move(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
@@ -3126,7 +3126,7 @@ pub fn still_stopping_app(
 /// there, as a disk that does not answer would.
 pub fn live_app_reading(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
 ) -> WeaveApp {
@@ -3148,7 +3148,7 @@ pub fn live_app_reading(
 /// `#browse-workspace-folder` without opening a native Finder dialog.
 pub fn live_app_picking(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     pick_folder: impl Fn(Option<PathBuf>) -> Option<PathBuf> + Send + Sync + 'static,
 ) -> WeaveApp {
@@ -3169,7 +3169,7 @@ pub fn live_app_picking(
 /// [`live_app_picking`] that also keeps its workspaces and tabs in `file`.
 pub fn live_app_picking_at(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     file: PathBuf,
     pick_folder: impl Fn(Option<PathBuf>) -> Option<PathBuf> + Send + Sync + 'static,
@@ -3193,7 +3193,7 @@ pub fn live_app_picking_at(
 #[allow(clippy::too_many_arguments)]
 fn window(
     wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
     clipboard: Clipboard,
     before_read: impl Fn(Reading, &str) + Send + Sync + 'static,
     pick_folder: sessions::FolderPicker,
