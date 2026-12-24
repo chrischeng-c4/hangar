@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::slow_record::{
-    control_part, frame, part, pressed, turn, watch, Record, Times, LIMIT, MOST_BYTES,
+    control_part, frame, part, pressed, turn, watch, watch_with, Record, Times, LIMIT, MOST_BYTES,
 };
 
 const LATE: Duration = Duration::from_millis(150);
@@ -123,6 +123,63 @@ fn a_late_turn_has_the_time_that_its_thread_really_ran() {
     });
     assert!(ms(&busy["cpu"]) >= LATE.as_millis(), "{busy}");
     assert!(ms(&busy["cpu"]) <= ms(&busy["ms"]), "{busy}");
+}
+
+/// Runs for so long, and does not wait.
+fn busy(time: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        std::hint::spin_loop();
+    }
+}
+
+/// `ready`, `waited` and `cpu` are the whole turn, but for the rounding.
+fn is_whole(line: &Value) -> bool {
+    let sum = ms(&line["cpu"]) + ms(&line["waited"]) + ms(&line["ready"]);
+    sum <= ms(&line["ms"]) + 1 && sum + 3 >= ms(&line["ms"])
+}
+
+#[test]
+fn a_late_turn_says_whether_its_thread_waited() {
+    let folder = Folder::new("waited");
+    watch(&record(&folder));
+    turn(|| sleep(LATE * 2));
+    let waits = first(&folder.file());
+    assert!(ms(&waits["looks"]) >= 1, "{waits}");
+    assert!(ms(&waits["waited"]) * 2 > ms(&waits["ms"]), "{waits}");
+    assert!(is_whole(&waits), "{waits}");
+    // What was seen in the turn before does not count for the next one.
+    turn(|| busy(LATE * 2));
+    let runs = until("the second line", || {
+        read(&folder.file()).into_iter().nth(1)
+    });
+    assert!(ms(&runs["looks"]) >= 1, "{runs}");
+    assert!(ms(&runs["waited"]) * 4 < ms(&runs["ms"]), "{runs}");
+    assert!(is_whole(&runs), "{runs}");
+}
+
+/// macOS says the same of a thread that runs and of one that could.
+#[test]
+fn a_thread_that_neither_ran_nor_waited_was_ready() {
+    let folder = Folder::new("ready");
+    watch_with(&record(&folder), |_| Some(false));
+    turn(|| sleep(LATE * 2));
+    let line = first(&folder.file());
+    assert_eq!(ms(&line["waited"]), 0, "{line}");
+    assert!(ms(&line["ready"]) * 2 > ms(&line["ms"]), "{line}");
+    assert!(is_whole(&line), "{line}");
+}
+
+#[test]
+fn a_turn_that_nobody_looked_at_does_not_say_why_it_stood() {
+    let folder = Folder::new("unknown");
+    watch_with(&record(&folder), |_| None);
+    turn(|| sleep(LATE));
+    let line = first(&folder.file());
+    for name in ["waited", "ready", "looks"] {
+        assert!(line.get(name).is_none(), "{line}");
+    }
+    assert!(line.get("cpu").is_some(), "{line}");
 }
 
 #[test]

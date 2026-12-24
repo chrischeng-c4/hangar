@@ -11,7 +11,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 ```
 
 ```json
-{"at":"2026-12-24T16:20:57.123+08:00","stage":"turn","ms":312,"cpu":295,"load":74.2,"parts":{"control tab.list":250,"view":40},"rest":22}
+{"at":"2026-12-24T16:20:57.123+08:00","stage":"turn","ms":312,"cpu":295,"waited":0,"ready":17,"looks":14,"load":74.2,"parts":{"control tab.list":250,"view":40},"rest":22}
 {"at":"2026-12-24T16:20:58.004+08:00","stage":"key to rustermd","ms":420,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417}
 {"at":"2026-12-24T16:20:58.301+08:00","stage":"key to picture","ms":717,"load":74.2,"tab":12,"before":3,"queue":0,"rustermd":417,"program":20,"reader":260,"window":17}
 {"at":"2026-12-24T16:21:10.950+08:00","stage":"tab to picture","ms":180,"load":70.9,"tab":7,"reader":165,"window":15}
@@ -21,7 +21,17 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 `at` is when the late thing ended, `ms` how long it took, and the other times are parts of `ms`. `load` is the load of the last minute when the line was written. `tab` is the number that `rusterm tab list` shows. `lost` is there when lines before this one were dropped, and says how many.
 
-**`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `cpu` is how long the thread really ran in that time. Near `ms`, it had much to do, and `parts` says what. Far below `ms`, it did not run: it waited for a lock, a file or another program, or macOS gave the processor to others. Then a part with much time is only where the thread stood, not what is slow. `parts` has up to four names with the most time, each without the parts inside it, and in the same time as `ms`:
+**`turn`**: the window's thread was busy, from the moment when macOS woke it until it waited again. Nothing else happens in the window meanwhile. `cpu` is how long the thread really ran in that time. Near `ms`, it had much to do, and `parts` says what. Far below `ms`, it did not run. Then a part with much time is only where the thread stood, and these say why:
+
+| Name | What it is |
+| --- | --- |
+| `waited` | The thread waited: for a lock, a file, another program or an answer of macOS. |
+| `ready` | It could have gone on, but macOS gave the processor to others. This is what is left of `ms` without `cpu` and `waited`. |
+| `looks` | How often another thread looked in that turn. |
+
+`waited` is about right and not exact: every 20 ms another thread looks whether the thread of the window waits, and what it sees counts for the time since its last look. It looks for the first time when the turn is 20 ms old. When `looks` is much lower than `ms` divided by 25, that other thread did not get the processor either. Then `waited` and `ready` are rough, and the Mac was too busy. Without any look the three are not there.
+
+`parts` has up to four names with the most time, each without the parts inside it, and in the same time as `ms`:
 
 | Name | What it is |
 | --- | --- |
@@ -72,6 +82,7 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 `src/slow_record.rs` has all of it. The limit is 100 ms for each stage.
 
 - **A turn** is measured by an observer of the run loop (`CFRunLoopObserver`), so it also covers what Surface and macOS do, without a hook in them. It starts after the wait and ends before the next one, behind the observer of winit, which draws there. winit registers its own observer when the event loop is made, before the window, and equal ones run in the order in which they were registered. The end of one run of the loop is not the end of a turn: AppKit handles an event after it. A dialog of macOS runs a loop inside the turn. Each of its turns counts for itself, and what began before it counts only from there.
+- **Waited or ready** is seen by a thread of its own (`src/slow_looks.rs`), because a thread cannot say afterwards why it did not run. It asks macOS (`thread_info`), which takes about 4 µs and does not stop the window's thread. The two share only a few numbers and no lock, so the window never waits for it. It has the highest class for its work (`QOS_CLASS_USER_INTERACTIVE`), or it would miss just the moments when the Mac is busy. It wakes every 20 ms while the window has turns, asks only when a turn is 20 ms old, and sleeps when there was no turn for a second.
 - **Parts** are guards on the stack (`part("view")`). On a thread without a turn they do nothing. The lock of the readers is tried first, so a free one costs nothing more.
 - **Keys and tabs** have one small record in the mirror of each tab. The window, the queue and the reader each write their time into it. A key is found again by counting: the queue carries out its changes in order, so the key is done when as many changes are done as were put in up to it.
 - **Writing** is on a thread of its own behind a queue of 64 lines. When it is full, lines are dropped and counted. So a disk that does not answer costs lines and never time of the window.
@@ -81,6 +92,6 @@ Only numbers and names from a fixed list in the code. No text or title of a tab,
 
 ## Tests
 
-`tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a command that takes long. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn in time, the hidden window, the locked screen, answers and screens that come in another order, the size of the files, and a disk that does not answer (a named pipe that nobody reads). `the_cost_of_a_frame` is ignored by default. It compares a window with the record and one without: in a debug build at a load of 30 to 40, both took 1.1 to 1.4 ms for a frame (median of 2000, four rounds each), and neither was faster in all of them.
+`tests/slow_record.rs` holds up each stage with a stand-in and looks for its line: `rustermd` that answers late to a key or for a screen, a program that prints late, a window that is not served, a command that takes long. It also checks that a key without an echo gives no line, and that no text gets in. The unit tests in `src/slow_record.rs` cover the run loop, the parts, a turn that waits, one that runs and one that is ready, a turn in time, the hidden window, the locked screen, answers and screens that come in another order, the size of the files, and a disk that does not answer (a named pipe that nobody reads). `the_cost_of_a_frame` is ignored by default. It compares a window with the record and one without: in a debug build at a load of 30 to 40, both took 1.1 to 1.4 ms for a frame (median of 2000, four rounds each), and neither was faster in all of them.
 
 The tests put the answer about the lock in from outside, so they also pass on a locked Mac. The `frame` stages are tested with times that a test makes up, because only a real window has frames, and Surface has its own tests. No test opens a real window or locks the screen, so the order behind the observer of winit is read from its source (0.30.13), and what macOS says of a hidden window and a locked screen is not tested.
