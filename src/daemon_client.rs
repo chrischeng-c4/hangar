@@ -799,7 +799,7 @@ impl DaemonClient {
 
     /// Asks for the status once, on a connection of its own, and waits at most
     /// `limit` for it.
-    fn status_within(&self, limit: Duration) -> io::Result<DaemonStatus> {
+    pub(crate) fn status_within(&self, limit: Duration) -> io::Result<DaemonStatus> {
         note_request(&DaemonRequest::Status);
         let mut conn = RpcConn::connect(&self.socket_path)?;
         conn.set_limit(limit)?;
@@ -1140,6 +1140,7 @@ impl DaemonClient {
 
     /// `limit` is for all of the "ok". What comes after it has none.
     pub(crate) fn open_subscription_within(&self, limit: Duration) -> io::Result<Subscription> {
+        note_request(&DaemonRequest::Subscribe);
         let end = Instant::now() + limit;
         let mut stream = crate::peer::connect(&self.socket_path)?;
         stream.set_read_timeout(Some(limit))?;

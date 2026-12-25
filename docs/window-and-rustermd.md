@@ -67,9 +67,35 @@ The subscription can break while `rustermd` runs: it drops a subscriber that doe
 
 Until then the tabs are there and take input. Each one shows the screen that was read when it was attached. New output by itself shows when the subscription is there; a resize or a scroll reads the screen before that too. This is what a subscription that broke looks like too, and nothing new is shown to the user.
 
-When the subscription fails, the window tries again after 1 s, for as long as it is open. Before this change an error at the start made the window go on without `rustermd`, with shells of its own. That is only right when no `rustermd` runs, and is still done when nothing listens at its socket any more in the moment the window is set up. Here one runs and has the tabs, and a second shell for each of them would resume its Claude conversation a second time.
+When the subscription fails, the window tries again after 1 s, for as long as it is open, and writes one line to the log for the first of these failures. Before this change an error at the start made the window go on without `rustermd`, with shells of its own, although one ran and had the tabs. Only the guard before a resume then kept their Claude conversations from being resumed a second time.
 
 **A subscription that ends right after its "ok"** is not opened again at once: from one "ok" to the next try it takes at least 1 s. Without this pause a `rustermd` that ends each subscription would keep the thread busy without rest.
+
+### A `rustermd` that greets and then does not answer (#322)
+
+The window asks for the status before it opens, with the list of the running tabs. **No answer does not mean that there are no tabs.** A window that took it for that would start all saved tabs beside those that run, and store a layout without them. So the status belongs to the question whether there is a `rustermd` (`live_app_after_move`), and an error in it leads to the same places as one in the greeting:
+
+| After the greeting | What the window shows |
+|---|---|
+| It does not answer within 10 s, or answers something else, and still listens | "Rusterm cannot reach rustermd", with "Try again". Nothing is started or stopped. |
+| A stop of it has begun | "Your tabs are still ending". The window waits, as when it is opened during a stop. |
+| Nothing listens any more | A window with shells of its own, as without a `rustermd` |
+
+The process id of the subscription comes from this answer too, so the window never takes the news of another `rustermd` for those of its own tabs.
+
+**Limit:** a stop that begins after the status, while the window is being set up, is seen too late. Its tabs then say "Try again", and that works only after Rusterm was opened again.
+
+**How long the first picture can take.** Normally these questions take a few milliseconds. In the worst case, when each answer comes just within its limit:
+
+| Step | At most |
+|---|---|
+| Wait for a stop that has begun | 1.3 s |
+| Greeting, a pause of 0.5 s, and a second greeting | 20.5 s, and up to 10 s more when a `rustermd` has to be started |
+| Status, asked once | 10 s |
+| The first `save_layout`, asked twice when the first fails | 20 s |
+| Sum | about 52 s, or 62 s with a start |
+
+A `rustermd` that does not answer at all gives the message after about 21 s, and one that freezes after the greeting after 10 s. One that freezes after the status holds the picture back for 20 s, and then the window has its tabs. The subscription is not in this sum any more.
 
 ### What a screen that is late does
 
@@ -287,7 +313,7 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | the checkout of a folder for the [pull request line](pull-request-lookup.md#the-window-does-not-read-the-checkout-itself-298), which only reads files | a switch to a tab of an agent while the Inspector is open, an answer that came in or expired | a thread, only the newest folder | #298 |
 | `shutdown` | Stop all | worker | 4 |
-| `hello`, `status`, the first `save_layout` | start of the window | stay: before the first frame | – |
+| `hello`, `status`, the first `save_layout` | start of the window | stay: before the first frame, see [how long that can take](#a-rustermd-that-greets-and-then-does-not-answer-322) | – |
 | `subscribe`, with the `hello` before it | start of the window, a subscription that broke | the thread of the subscription | #322 |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
 
@@ -388,6 +414,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The disk is late when a tab starts, with a stand-in for the choice of the shell that waits: the window goes on for a new tab and for each command, the choice is never made on the thread of the window, a tab that was closed does not come back, and an error shows where it did (`tests/start_disk.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
+- A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
 - The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).

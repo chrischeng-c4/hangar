@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusterm::daemon::{SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
 use rusterm::daemon_client::DaemonClient;
@@ -44,9 +44,9 @@ fn open(socket: &Path) -> Harness {
 }
 
 fn until(client: &DaemonClient, want: &str) {
-    let end = std::time::Instant::now() + PATIENCE;
+    let end = Instant::now() + PATIENCE;
     while !client.tail_lines(0, 20).unwrap().concat().contains(want) {
-        assert!(std::time::Instant::now() < end, "no {want}");
+        assert!(Instant::now() < end, "no {want}");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -93,7 +93,16 @@ fn a_rustermd_that_ends_right_after_the_first_greeting_leaves_a_window_with_a_sh
     let listener = UnixListener::bind(&socket).unwrap();
     let path = socket.clone();
     let standin = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let end = Instant::now() + PATIENCE;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) => assert!(Instant::now() < end, "nobody greets"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stream.set_nonblocking(false).unwrap();
         drop(listener);
         std::fs::remove_file(path).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();

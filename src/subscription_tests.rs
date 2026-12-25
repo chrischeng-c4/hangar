@@ -286,7 +286,7 @@ struct Window {
     wakes: Receiver<SessionId>,
 }
 
-fn window(standin: &StandIn, pid: Option<u32>, limit: Duration) -> Window {
+fn window(standin: &StandIn, pid: u32, limit: Duration) -> Window {
     let client = standin.client();
     let readers = Readers::start(&client, || {}, |_| {}).unwrap();
     let (tell, wakes) = channel();
@@ -319,7 +319,7 @@ fn the_start_does_not_wait_and_a_silent_subscription_is_opened_again() {
         }
         silent(stream);
     });
-    let window = window(&standin, Some(PID), SHORT);
+    let window = window(&standin, PID, SHORT);
     assert_eq!(window.wakes.recv_timeout(PATIENCE), Ok(5));
     let times = lock(&times);
     assert!(times.len() > 2);
@@ -337,7 +337,7 @@ fn a_subscription_that_ends_right_after_its_ok_is_not_opened_without_rest() {
         let _ = stream.write_all(OK);
     });
     let start = Instant::now();
-    let window = window(&standin, Some(PID), SHORT);
+    let window = window(&standin, PID, SHORT);
     until("a second try", || standin.subscribed() > 1);
     thread::sleep(Duration::from_millis(1500));
     let most = 2 + start.elapsed().as_secs() as usize;
@@ -353,19 +353,18 @@ fn another_rustermd_is_never_subscribed_to() {
         silent(stream);
     });
     standin.pid.store(43, Ordering::Release);
-    let window = window(&standin, Some(PID), SHORT);
+    let window = window(&standin, PID, SHORT);
     until("the end", || window.readers.lost());
     assert_eq!(standin.subscribed(), 0);
 }
 
-/// The window could not ask for the process at its start.
 #[test]
-fn without_a_known_process_the_first_one_that_answers_counts() {
+fn another_rustermd_after_a_break_is_not_subscribed_to() {
     let standin = StandIn::start(|_, stream| {
         let _ = stream.write_all(&[OK, &wake(1)].concat());
         silent(stream);
     });
-    let window = window(&standin, None, PATIENCE);
+    let window = window(&standin, PID, PATIENCE);
     assert_eq!(window.wakes.recv_timeout(PATIENCE), Ok(1));
     standin.pid.store(43, Ordering::Release);
     let connection = lock(&window.listener.0.now).0.take();
@@ -377,7 +376,7 @@ fn without_a_known_process_the_first_one_that_answers_counts() {
 #[test]
 fn a_window_that_ends_meanwhile_does_not_try_again() {
     let standin = StandIn::start(|_, stream| silent(stream));
-    let window = window(&standin, Some(PID), SHORT);
+    let window = window(&standin, PID, SHORT);
     until("the first try", || standin.subscribed() == 1);
     drop(window.listener);
     let greeted = standin.greeted.load(Ordering::Acquire);

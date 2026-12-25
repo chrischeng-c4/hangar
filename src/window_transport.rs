@@ -20,7 +20,7 @@ use crate::daemon_client::{
 };
 use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
-use crate::names::CLI;
+use crate::names::{CLI, DAEMON};
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
@@ -339,11 +339,11 @@ struct Listening {
 
 impl Listener {
     /// Returns at once: the window has no picture yet and must not wait. `pid`
-    /// is the `rustermd` that the window greeted, if it answered.
+    /// is the `rustermd` whose tabs the window has.
     pub(crate) fn start(
         client: &Arc<DaemonClient>,
         readers: &Arc<Readers>,
-        pid: Option<u32>,
+        pid: u32,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<Self> {
         Self::start_within(client, readers, pid, CLIENT_IO_TIMEOUT, on_push)
@@ -353,7 +353,7 @@ impl Listener {
     fn start_within(
         client: &Arc<DaemonClient>,
         readers: &Arc<Readers>,
-        mut pid: Option<u32>,
+        pid: u32,
         limit: Duration,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<Self> {
@@ -364,7 +364,7 @@ impl Listener {
             .name("rustermd-sub".into())
             .spawn(move || {
                 while let Some(mut subscription) =
-                    listening.subscribe(&client, &readers, &mut pid, limit)
+                    listening.subscribe(&client, &readers, pid, limit)
                 {
                     let since = Instant::now();
                     if subscription.hear(&on_push) {
@@ -402,32 +402,44 @@ impl Listening {
         &self,
         client: &DaemonClient,
         readers: &Shared,
-        pid: &mut Option<u32>,
+        pid: u32,
         limit: Duration,
     ) -> Option<Subscription> {
+        let mut said = false;
         loop {
             if lock(&self.now).1 {
                 return None;
             }
-            match client.hello(DAEMON_PROTOCOL_VERSION) {
-                Ok(info) if *pid.get_or_insert(info.daemon_pid) != info.daemon_pid => {
+            let opened = match client.hello(DAEMON_PROTOCOL_VERSION) {
+                Ok(info) if info.daemon_pid != pid => {
                     readers.ended.store(true, Ordering::Release);
                     return None;
                 }
-                Ok(_) => {
-                    if let Ok(next) = client.open_subscription_within(limit) {
-                        let mut now = lock(&self.now);
-                        if now.1 {
-                            return None;
-                        }
-                        now.0 = next.stream().ok();
-                        drop(now);
-                        // What changed meanwhile, nobody has said.
-                        readers.mark_all();
-                        return Some(next);
+                Ok(_) => client.open_subscription_within(limit),
+                Err(error) => {
+                    if daemon_gone(&error) {
+                        readers.lost.store(true, Ordering::Release);
                     }
+                    Err(error)
                 }
-                Err(error) if daemon_gone(&error) => readers.lost.store(true, Ordering::Release),
+            };
+            match opened {
+                Ok(next) => {
+                    let mut now = lock(&self.now);
+                    if now.1 {
+                        return None;
+                    }
+                    now.0 = next.stream().ok();
+                    drop(now);
+                    // What changed meanwhile, nobody has said.
+                    readers.mark_all();
+                    return Some(next);
+                }
+                // Not for each try: there is one every second.
+                Err(error) if !said => {
+                    said = true;
+                    eprintln!("{CLI}: no news of the tabs from {DAEMON}, trying again: {error}");
+                }
                 Err(_) => {}
             }
             self.pause(LATER);
@@ -1220,7 +1232,7 @@ mod tests {
         let (server, client, readers, tab) = attached("again-shown");
         let id = tab.id;
         let push = Arc::clone(&readers);
-        let listener = Listener::start(&client, &readers, None, move |message| {
+        let listener = Listener::start(&client, &readers, std::process::id(), move |message| {
             if let DaemonPush::Wake { session_id } = message {
                 push.mark(session_id);
             }
@@ -1485,7 +1497,7 @@ mod tests {
     fn the_end_of_rustermd_is_known_without_a_question() {
         let (server, client, readers, tab) = attached("end");
         until("the first read", || lock(&tab.mirror.state).asked > 0);
-        let subscription = Listener::start(&client, &readers, None, |_| {}).unwrap();
+        let subscription = Listener::start(&client, &readers, std::process::id(), |_| {}).unwrap();
         until("a subscription", || lock(&subscription.0.now).0.is_some());
         assert!(!readers.lost());
         server.shutdown();
