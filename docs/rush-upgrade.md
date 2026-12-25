@@ -71,8 +71,8 @@ RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒�
 |---|---|---|---|---|
 | 1. 請舊 daemon 準備 | 沒有回答：請它取消，30 秒後再試 | 忙碌不算失敗 | Update pending | 舊 daemon 10 秒後自己恢復 |
 | 2. 請舊 daemon 停止 | 沒有回答：請它取消。它答應取消，就會繼續服務；否則當成正在停止，進入步驟 3，每次輪詢再問 | 無 | Update pending | 同步驟 1 或 3 |
-| 3. 等舊程序結束 | 不啟動任何 daemon，也不計次數，每次輪詢再看。結束後若程式已換成別的 commit，或無法啟動，就不判定它，直接進入步驟 5 | 無 | Update pending，30 秒後 Unavailable | 沒有 daemon，直到下一個 `rustermd` 直接啟動新版，與重開機後相同 |
-| 4. 等新 daemon 就緒 | 啟動後 10 秒仍未就緒，或自己以 exit 0 結束。從未送出 `activate`，或 `activate` 被拒絕時，停止它並進入步驟 5。`activate` 送出後沒有回答時，它可能已在工作，**不停止它**，每次輪詢再問，直到它啟用或結束 | 其他 exit code、signal，或回答了但狀態、commit 不對：進入步驟 5 | Update pending，30 秒後 Unavailable | 它 10 秒後自己結束，或已啟用並繼續服務 |
+| 3. 等舊程序結束 | 不啟動任何 daemon，也不計次數，每次輪詢再看。結束後若程式約 5 秒內都沒有回答版本、已換成別的 commit，或無法啟動，就不判定它，直接進入步驟 5 | 無 | Update pending，30 秒後 Unavailable | 沒有 daemon，直到下一個 `rustermd` 直接啟動新版，與重開機後相同 |
+| 4. 等新 daemon 就緒 | 啟動後 10 秒仍未就緒、自己以 exit 0 結束，或被外來的 signal 結束（例如 Mac 關機時的 TERM、KILL）。從未送出 `activate`，或 `activate` 被拒絕時，停止它並進入步驟 5。`activate` 送出後沒有回答時，它可能已在工作，**不停止它**，每次輪詢再問，直到它啟用或結束 | 其他 exit code、當機的 signal（ABRT、SEGV、BUS、ILL、TRAP、FPE、SYS），或回答了但狀態、commit 不對（之後不論怎麼結束都算）：進入步驟 5 | Update pending，30 秒後 Unavailable | 它 10 秒後自己結束，或已啟用並繼續服務 |
 | 5. 舊版重新啟動 | 不停止它，每次輪詢再看 | 它結束：由例行檢查直接啟動新版 | Unavailable；舊版回答後，太晚顯示 Update pending，失敗顯示 Mismatch | 舊版繼續啟動 |
 
 - 舊 daemon 以**程序已結束**為準，不看 `daemon.pid`：Rush 先刪除這個檔案，之後才放開 `daemon.lock` 與 `state/state.lock`。它的 pid 可能已被別的程式重用，所以 `daemon.lock` 連續 1 秒沒有人持有，也算結束；這個檔案不在時無法判斷，就繼續等。
@@ -86,5 +86,7 @@ RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒�
 已知限制：
 
 - **更新 App 後，仍在執行的舊 `rustermd` 用舊的規則交接**（各步驟 5 秒，太晚就寫成失敗）。新規則從新版 `rustermd` 第一次啟動起生效，那時沒有 `reason` 的記錄會再試一次。
-- 永遠卡住的 daemon 會一直佔著 `daemon.lock`，其他 daemon 無法接手。
+- 永遠卡住的 daemon 會一直佔著 `daemon.lock`，其他 daemon 無法接手。新的 daemon 也一樣：它收到 `activate` 後沒有回答，又永遠卡住時，因為可能已在工作，所以不會被停止，`rustermd` 結束時也不會。在它的程序結束前沒有 daemon 服務。
+- 每次嘗試都會讓閒置的舊 daemon 重新啟動一次，太晚的那幾次也是。Rush 只放在記憶體裡的內容會不見，例如各 session 的項目與 debug 開關。
+- 新的 Rush 因為機器的問題而以 exit 1 結束時（例如讀不到要還原的狀態），無法與 Rush 本身的錯誤分辨，仍算失敗。
 - 例行檢查不看 `upgrade-error`：已記為失敗的 Rush，在沒有任何 daemon 時仍會被直接啟動。

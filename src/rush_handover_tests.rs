@@ -378,7 +378,6 @@ fn a_new_daemon_that_is_ended_from_outside_is_only_late() {
 /// Without a real crash, because macOS keeps a report of each.
 #[test]
 fn only_a_crash_or_an_exit_code_speaks_against_a_new_daemon() {
-    use std::os::unix::process::ExitStatusExt;
     let fault = |raw| super::fault(ExitStatus::from_raw(raw));
     for signal in [
         libc::SIGABRT,

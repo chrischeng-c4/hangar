@@ -5,6 +5,7 @@ use crate::build_info::{ask_revision, limit, Late};
 use crate::build_info::{revision, TEST_LIMIT};
 use crate::old_rush::locked;
 use serde_json::{json, Value};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 
 /// How often the versions are compared.
@@ -97,7 +98,7 @@ struct Started {
     idle: bool,
 }
 impl Started {
-    fn new(dir: &Path, program: &Path, candidate: bool) -> io::Result<Self> {
+    fn new(dir: &Path, program: &Path, candidate: bool) -> Option<Self> {
         let mut command = Command::new(program);
         command
             .arg("--daemon")
@@ -108,12 +109,17 @@ impl Started {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         crate::open_files::restore(&mut command);
-        let child = command.spawn()?;
-        // Only a candidate waits for a word before it takes work.
-        Ok(Self {
-            child,
-            idle: candidate,
-        })
+        match command.spawn() {
+            // Only a candidate waits for a word before it takes work.
+            Ok(child) => Some(Self {
+                child,
+                idle: candidate,
+            }),
+            Err(err) => {
+                eprintln!("{CLI}: cannot start {}: {err}", program.display());
+                None
+            }
+        }
     }
     fn ended(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
@@ -147,9 +153,13 @@ struct Handover {
     step: Step,
 }
 enum Step {
-    /// The old daemon ends. `sure` when it said so, and `free` since nobody has
-    /// its lock.
-    Ends { sure: bool, free: Option<Instant> },
+    /// The old daemon ends. `sure` when it said so, `free` since nobody has its
+    /// lock, and `gone` since it was found to have ended.
+    Ends {
+        sure: bool,
+        free: Option<Instant>,
+        gone: Option<Instant>,
+    },
     /// The new one gets ready. `no` is what is wrong with its last answer.
     Starts {
         daemon: Started,
@@ -161,9 +171,23 @@ enum Step {
         failed: Option<String>,
     },
 }
-/// What the end of a new daemon says against it.
+/// What the end of a new daemon says against it. Another signal than that of a
+/// crash comes from outside, for example when the Mac shuts down.
 fn fault(status: ExitStatus) -> Option<String> {
-    (!status.success()).then(|| status.to_string())
+    let own = match status.signal() {
+        Some(signal) => matches!(
+            signal,
+            libc::SIGABRT
+                | libc::SIGSEGV
+                | libc::SIGBUS
+                | libc::SIGILL
+                | libc::SIGTRAP
+                | libc::SIGFPE
+                | libc::SIGSYS
+        ),
+        None => !status.success(),
+    };
+    own.then(|| status.to_string())
 }
 /// How a handover ended.
 enum End {
@@ -192,7 +216,7 @@ impl Handover {
             failed,
         });
         if let Step::Returns { daemon, .. } = &mut self.step {
-            *daemon = Started::new(dir, &self.program.with_extension("previous"), false).ok();
+            *daemon = Started::new(dir, &self.program.with_extension("previous"), false);
         }
         None
     }
@@ -210,7 +234,11 @@ impl Handover {
     fn look(&mut self, dir: &Path) -> Option<End> {
         let seen = fetch_status(dir).ok().filter(|s| s.ok);
         match &mut self.step {
-            Step::Ends { sure, free } => {
+            Step::Ends { sure, free, gone } => {
+                // Somebody else serves. The old one can still answer while it ends.
+                if seen.is_some_and(|s| s.daemon_pid != self.old_pid) {
+                    return Some(End::NotNow);
+                }
                 // Its files go before its locks, so only its end counts.
                 // SAFETY: signal 0 only asks whether the process is there.
                 let there = unsafe { libc::kill(self.old_pid as libc::pid_t, 0) } == 0
@@ -224,15 +252,13 @@ impl Handover {
                     let goes_on = !*sure && rpc(dir, "cancel_upgrade", self.old_pid);
                     return goes_on.then_some(End::NotNow);
                 }
-                // The old one can have answered just before it ended.
-                if seen.is_some_and(|s| s.daemon_pid != self.old_pid) {
-                    return Some(End::NotNow);
-                }
+                // Nobody serves now, and the old version could.
+                let gone = *gone.get_or_insert_with(now);
                 // This can be long after the last look at the program.
                 let ready = match ask_revision(&self.program) {
-                    Err(Late) if now() < self.since + PENDING => return None,
+                    Err(Late) if !over(gone + limit(STEP)) => return None,
                     Ok(Some(commit)) if commit == self.new => {
-                        Started::new(dir, &self.program, true).ok()
+                        Started::new(dir, &self.program, true)
                     }
                     _ => None,
                 };
@@ -425,6 +451,7 @@ impl Supervisor {
             step: Step::Ends {
                 sure: stops.is_some(),
                 free: None,
+                gone: None,
             },
         });
         Ok(self.go_on(dir))
