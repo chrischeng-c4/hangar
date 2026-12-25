@@ -28,9 +28,13 @@ const COLUMNS: u32 = 200;
 const ROWS: u32 = 60;
 /// Each has a full screen that no other tab has.
 const TABS: usize = 24;
-/// What showing all the other tabs may add. The cache of shaped rows has a
-/// limit of 64 MiB, and each tab also has its screen and its grid.
-const MOST: usize = 120 << 20;
+/// What one more tab of this test holds whatever it prints: its terminal, which
+/// is in the test program here, its screen and its grid. 3.3 MiB were measured
+/// with empty screens.
+const TAB: usize = 4 << 20;
+/// What showing all the other tabs may add: the tabs, and the cache of shaped
+/// rows, which has a limit of 64 MiB.
+const MOST: usize = (TABS - 1) * TAB + (80 << 20);
 
 /// A screen of lines in which every second word is Chinese, so no row is one run.
 fn screen(seed: usize) -> String {
