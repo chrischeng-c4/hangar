@@ -17,14 +17,14 @@ All of them share one connection, locked from the question to the answer. So the
 
 **After the first frame, the thread of the window makes no request to `rustermd` and runs no git.** It reads what it knows, leaves work in a queue, and hears of the result by a wake.
 
-A build with debug assertions counts the requests that this thread makes, and the tests require that the count stays 0. What happens before the first frame may wait: there is nothing yet that could stall.
+A build with debug assertions counts the requests that this thread makes, and the tests require that the count stays 0. What happens before the first frame may wait: there is nothing yet that could stall. The subscription does not wait there either, because it is the one question that `rustermd` can leave open while it answers all others ([below](#the-first-answer-to-the-subscription-322)).
 
 ## Threads and connections
 
 | Thread | How many | What it does |
 |---|---|---|
 | Window | 1 | Draws, takes input, reads the mirror of a tab, puts work in queues |
-| Subscription (`rustermd-sub`, exists today) | 1 | Hears the wakes of `rustermd` and marks the tab as changed |
+| Subscription (`rustermd-sub`, exists today) | 1 | Subscribes, at the start and after a break, hears the wakes of `rustermd` and marks the tab as changed |
 | Screen reader | 2 | Fetches the state and the screen of changed tabs that are shown |
 | State reader | 1 | Fetches the state, without the screen, of changed tabs that are hidden, or in a [window that nobody sees](#a-window-that-nobody-sees-329) |
 | Tab writer (`tab-input`) | 1 for each tab with work, ends 2 s after its queue is empty | Sends the queue of one tab in order |
@@ -72,6 +72,47 @@ So while macOS says that no part of a window of the app is seen, **the screen of
 - Until macOS says something, the window counts as seen. A window without `rustermd` reads its screens as before.
 
 The build and the layout of a hidden window were left as they are. With 10 working tabs they take 0.2 % of a core, with 50 tabs 0.6 %, and the size of a terminal comes from the layout. `tests/wake_cost.rs` has the measurement.
+
+### The first answer to the subscription (#322)
+
+`rustermd` answers a subscription with "ok" and then sends news when there is some, which can be hours later. So the wait for news has no limit, but the wait for the "ok" needs one. It had none: with a `rustermd` that took the connection and did not answer, the window stayed without a picture for ever, or got no news any more after a break.
+
+- **The limit is 10 s for the whole "ok"**, as for other answers. It is not a limit for each read, because an answer that comes in pieces would start it again with each piece.
+- **After the "ok" there is no limit.** The limit belongs to the socket and not to one copy of it, so taking it off once is enough for all of them. News that arrive together with the "ok" stay in the buffer and are heard first. macOS refuses to change the limit of a socket whose other end is gone; that is no error here, because what has arrived can still be read, and after that the end is seen at once.
+
+**The window does not wait for it at the start.** A limit alone would still be 10 s without a picture. So `Listener::start` returns at once, and the thread `rustermd-sub` subscribes, in the same way as after a break: greet, compare the process with the one that the window greeted first, subscribe, mark all tabs. The marks are needed because tabs may have changed before the subscription was there.
+
+Until then the tabs are there and take input. Each one shows the screen that was read when it was attached. New output by itself shows when the subscription is there; a resize or a scroll reads the screen before that too. This is what a subscription that broke looks like too, and nothing new is shown to the user.
+
+When the subscription fails, the window tries again after 1 s, for as long as it is open, and writes one line to the log for the first of these failures. Before this change an error at the start made the window go on without `rustermd`, with shells of its own, although one ran and had the tabs. Only the guard before a resume then kept their Claude conversations from being resumed a second time.
+
+**A subscription that ends right after its "ok"** is not opened again at once: from one "ok" to the next try it takes at least 1 s. Without this pause a `rustermd` that ends each subscription would keep the thread busy without rest.
+
+### A `rustermd` that greets and then does not answer (#322)
+
+The window asks for the status before it opens, with the list of the running tabs. **No answer does not mean that there are no tabs.** A window that took it for that would start all saved tabs beside those that run, and store a layout without them. So the status belongs to the question whether there is a `rustermd` (`live_app_after_move`), and an error in it leads to the same places as one in the greeting:
+
+| After the greeting | What the window shows |
+|---|---|
+| It does not answer within 10 s, or answers something else, and still listens | "Rusterm cannot reach rustermd", with "Try again". Nothing is started or stopped. |
+| A stop of it has begun | "Your tabs are still ending". The window waits, as when it is opened during a stop. |
+| Nothing listens any more | A window with shells of its own, as without a `rustermd` |
+
+The process id of the subscription comes from this answer too, so the window never takes the news of another `rustermd` for those of its own tabs.
+
+**Limit:** a stop that begins after the status, while the window is being set up, is seen too late. Its tabs then say "Try again", and that works only after Rusterm was opened again.
+
+**How long the first picture can take.** Normally these questions take a few milliseconds. In the worst case, when each answer comes just within its limit:
+
+| Step | At most |
+|---|---|
+| Wait for a stop that has begun | 1.3 s |
+| Greeting, a pause of 0.5 s, and a second greeting | 20.5 s, and up to 10 s more when a `rustermd` has to be started |
+| Status, asked once | 10 s |
+| The first `save_layout`, asked twice when the first fails | 20 s |
+| Sum | about 52 s, or 62 s with a start |
+
+A `rustermd` that does not answer at all gives the message after about 21 s, and one that freezes after the greeting after 10 s. One that freezes after the status holds the picture back for 20 s, and then the window has its tabs. The subscription is not in this sum any more. A picture before the answers is #352.
 
 ### What a screen that is late does
 
@@ -289,7 +330,8 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | the main checkout of a folder, which only reads files | workspace settings, each time they were drawn | a thread, once | 4, first step |
 | the checkout of a folder for the [pull request line](pull-request-lookup.md#the-window-does-not-read-the-checkout-itself-298), which only reads files | a switch to a tab of an agent while the Inspector is open, an answer that came in or expired | a thread, only the newest folder | #298 |
 | `shutdown` | Stop all | worker | 4 |
-| `hello`, `status`, `subscribe`, the first `save_layout` | start of the window | stay: before the first frame | – |
+| `hello`, `status`, the first `save_layout` | start of the window | stay: before the first frame, see [how long that can take](#a-rustermd-that-greets-and-then-does-not-answer-322) | – |
+| `subscribe`, with the `hello` before it | start of the window, a subscription that broke | the thread of the subscription | #322 |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
 
 ## The layout and the Auto-Ask switches
@@ -389,6 +431,8 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The disk is late when a tab starts, with a stand-in for the choice of the shell that waits: the window goes on for a new tab and for each command, the choice is never made on the thread of the window, a tab that was closed does not come back, and an error shows where it did (`tests/start_disk.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - Nobody sees the window: a tab that prints all the time gets about one screen in a second, its state arrives at once, and the newest screen is there right after the window is seen again (`src/window_transport.rs`, `tests/seen.rs`).
+- A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
+- A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
 - The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).

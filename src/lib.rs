@@ -2962,7 +2962,13 @@ pub fn live_app_with_daemon_and_control(
     socket_path: PathBuf,
     control_socket: Option<PathBuf>,
 ) -> WeaveApp {
-    let client = DaemonClient::connect(&socket_path).ok().map(Arc::new);
+    let found = match DaemonClient::connect(&socket_path).map(with_status) {
+        Ok(Ok(found)) => Some(found),
+        Ok(Err(err)) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
+            return silent(wake, &err);
+        }
+        _ => None,
+    };
     window(
         wake,
         launch,
@@ -2973,7 +2979,30 @@ pub fn live_app_with_daemon_and_control(
         control_socket,
         notifier,
         DEFAULT_UNDO_GRACE,
-        client,
+        found,
+    )
+}
+
+/// A `rustermd`, and what it said of its tabs.
+type Found = (Arc<DaemonClient>, daemon::DaemonStatus);
+
+/// Asks for the tabs before there is a window. No answer does not mean that
+/// there are none: the window would start them all beside those that run.
+fn with_status(client: DaemonClient) -> std::io::Result<Found> {
+    let status = client.status_within(daemon_client::CLIENT_IO_TIMEOUT)?;
+    Ok((Arc::new(client), status))
+}
+
+/// The window for a `rustermd` that listens and does not answer.
+fn silent(wake: impl Fn() + Send + Sync + 'static, err: &std::io::Error) -> WeaveApp {
+    eprintln!("{CLI}: {DAEMON} does not answer: {err}");
+    daemon_upgrade::unreachable(
+        wake,
+        daemon_upgrade::Unreachable::Silent,
+        daemon_upgrade::silence(err),
+        || {
+            daemon_upgrade::relaunch();
+        },
     )
 }
 
@@ -3033,8 +3062,8 @@ pub fn live_app_after_move(
         std::thread::sleep(Duration::from_millis(500));
         connected = DaemonClient::connect_or_spawn(&socket_path);
     }
-    let client = match connected {
-        Ok(client) => Some(Arc::new(client)),
+    let found = match connected.and_then(with_status) {
+        Ok(found) => Some(found),
         // The stop was sent while this window was asking.
         Err(_) if daemon_client::still_ending(&socket_path) => return waiting(wake, socket_path),
         Err(err) if err.to_string().contains("protocol version mismatch") => {
@@ -3060,15 +3089,7 @@ pub fn live_app_after_move(
         // Something listens there and may hold the tabs. Local shells beside
         // it would resume each Claude conversation a second time.
         Err(err) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
-            eprintln!("{CLI}: {DAEMON} does not answer: {err}");
-            return daemon_upgrade::unreachable(
-                wake,
-                daemon_upgrade::Unreachable::Silent,
-                daemon_upgrade::silence(&err),
-                || {
-                    daemon_upgrade::relaunch();
-                },
-            );
+            return silent(wake, &err);
         }
         Err(err) => {
             eprintln!(
@@ -3098,7 +3119,7 @@ pub fn live_app_after_move(
         control_socket,
         notifier,
         DEFAULT_UNDO_GRACE,
-        client,
+        found,
     )
 }
 
@@ -3205,7 +3226,7 @@ fn window(
     control_socket: Option<PathBuf>,
     notifier: Arc<dyn notify::Notifier>,
     undo_grace: Duration,
-    daemon_client: Option<Arc<DaemonClient>>,
+    found: Option<Found>,
 ) -> WeaveApp {
     WeaveApp::new(wake, |cx| {
         // A terminal calls this from its I/O thread. It only queues the ID of
@@ -3221,7 +3242,7 @@ fn window(
         restart_window::check_update(update_tx);
         let (profile_tx, profile_rx) = cx.channel::<profile_view::Reply>();
         let (hive_tx, hive_rx) = cx.channel::<hive_view::Reply>();
-        let hive_link = daemon_client.as_ref().map(|client| hive_view::Link {
+        let hive_link = found.as_ref().map(|(client, _)| hive_view::Link {
             socket: client.socket_path().to_owned(),
             tx: hive_tx,
             clipboard: clipboard.clone(),
@@ -3251,7 +3272,9 @@ fn window(
                 telemetry_tx,
                 sys_tx,
                 Arc::new(before_read),
-                daemon_client,
+                found
+                    .as_ref()
+                    .map(|(client, status)| (Arc::clone(client), status.daemon_pid)),
             )
             .with_folder_picker(pick_folder)
             .with_control_server(control_server)
@@ -3274,8 +3297,10 @@ fn window(
             .map(restart_window::tab_ids)
             .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
-        let daemon_status = sessions.daemon_status();
-        let mut rusterm = if let Some(status) = daemon_status.filter(|s| !s.sessions.is_empty()) {
+        let status = found
+            .map(|(_, status)| status)
+            .filter(|status| sessions.is_daemon_connected() && !status.sessions.is_empty());
+        let mut rusterm = if let Some(status) = status {
             Rusterm::reattach_from_daemon(&status, &sessions, kept.as_ref())
         } else {
             let mut h = match kept {

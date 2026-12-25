@@ -995,6 +995,26 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
 
+    #[test]
+    fn try_again_opens_rusterm_again_once() {
+        let opened = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&opened);
+        let mut harness = Harness::open(900., 620., move |wake| {
+            let relaunch = move || seen.set(seen.get() + 1);
+            unreachable(
+                move || wake.wake(),
+                Unreachable::Silent,
+                String::new(),
+                relaunch,
+            )
+        });
+        harness.draw();
+        harness.runtime_mut().activate("unreachable-again").unwrap();
+        harness.draw();
+        assert_eq!(opened.get(), 1);
+        assert!(harness.runtime_mut().take_close());
+    }
+
     type Answers = Arc<Mutex<Vec<Result<Vec<String>, String>>>>;
 
     /// The screen over a rustermd that is not there, so a stop succeeds at once.
