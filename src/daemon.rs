@@ -1197,6 +1197,14 @@ impl DaemonState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_subscriber(&self) -> bool {
+        let subscribers = self.subscribers.lock();
+        !subscribers
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     fn register_subscriber(&self) -> Arc<Subscriber> {
         let sub = Subscriber::new();
         self.subscribers
