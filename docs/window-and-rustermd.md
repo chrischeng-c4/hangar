@@ -132,6 +132,32 @@ So the answer to the question for a screen, and only that one, is read straight 
 
 `src/daemon_answer_tests.rs` counts the allocations, compares every kind of answer and thousands of broken lines with the reading in two steps, and has the measurement (`measure_the_answer_with_a_screen`, not part of the suite).
 
+### How the answer with a screen gets through the socket (#353)
+
+A screen of 200x60 is an answer of about 900 KB. macOS gives a Unix socket a send buffer of 8 KB. So `rustermd` wrote 8 KB and slept, the reader woke, took 8 KB and slept, 109 times for one screen, and on a busy Mac each change of thread waits for the processor. The answer was always made completely and written with one call, and no lock of a tab is held while it is written: the rounds came from the buffer alone.
+
+- **`rustermd` asks for a send buffer of 2 MB (`ANSWER_ROOM`) before the first answer of a connection.** Then macOS takes a whole answer at once, up to a screen of about 28,000 cells of plain text or 22,000 full of colours (200x60 has 12,000), and `rustermd` is done with it before the reader begins. A larger answer still goes in a few pieces. Only the buffer of the sender counts: a larger receive buffer in the window changed nothing, so the window cannot correct this for an older `rustermd`.
+- **The window reads up to 256 KB at a time (`READ_SIZE`)**, so it takes such an answer with 4 or 5 calls and not with 109. Each connection keeps this memory, and at most four idle ones are kept.
+- **When macOS refuses the size**, the connection goes on with 8 KB, as before. It does that when the other end has closed already. A size over the limit of the system (`kern.ipc.maxsockbuf`, 8 MB) is no error: macOS takes the limit.
+- **The subscription keeps the 8 KB.** Its messages are small except for the telemetry, and `rustermd` drops a subscriber that does not read for 2 s. With a large buffer it would notice that only tens of thousands of messages later.
+
+**Other large messages.** All answers of `rustermd` on such a connection have the 2 MB, so a long copy, the matches of a search and the status with its layout go in one piece too, up to that size. These stay in pieces of 8 KB, and each is still written with one call:
+
+| Message | Size with 130 tabs (estimated from its fields) | Who waits for it |
+|---|---|---|
+| The telemetry on the subscription | 20 to 30 KB, at most twice in a second | A wake that comes in the same moment, for 3 or 4 pieces |
+| The layout, from the window | 50 to 60 KB | Nobody: it has a thread of its own |
+| A large paste, from the window | 4/3 of the text | The later keys of the same tab |
+| Answers of the control socket, such as `tab list` | about 85 KB | The program that asked |
+
+The requests of the window keep the small buffer for a reason: the queue of a tab must know whether `rustermd` has a request completely ([keys](#keys-part-2-first-pull-request)), and with a large buffer a long one could be written while nothing of it was read.
+
+What is sent does not change, and the protocol version stays 2. An older window reads the answer in pieces of 8 KB, but does not have to wait for each of them. A window with this change and an older `rustermd` work as before.
+
+**A reader that stops in the middle of an answer.** Before, the thread of its connection slept in the write for up to 15 s and then closed the connection. Now the write of an answer up to 2 MB is done, the thread waits for the next question as on every idle connection, and it ends when the reader closes its end. A larger answer waits as before. Other connections and tabs never waited for it, before or after.
+
+**Memory.** The size is a limit and not an allocation: a connection with nothing on its way costs nothing more. What waits in the kernel is what a reader has not taken yet, and `rustermd` had that in its own memory before. A window has at most 26 questions for a screen on their way (2 readers, 24 queues). If all of them stopped at once, 23 MB would wait for screens of 200x60, and 52 MB is the most. The Mac of the measurement allows 512 MB for all sockets together (`kern.ipc.nmbclusters`).
+
 ## Keys (part 2, first pull request)
 
 Each tab has one queue for everything that changes it: keys, pastes, mouse reports, text of control commands, size, scrolling, clearing, the acknowledgement, and the checked line of the resume guard. One writer sends them one after the other and waits for each answer. So the order is the order in which the window took them, across all these kinds.
@@ -421,6 +447,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
 - A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
+- A screen is in the socket completely before anything of it is read, the window takes it in a few reads, readers that stop or leave hold nobody, a screen larger than the buffer arrives complete, and a subscriber that does not read is dropped (`src/daemon_socket_tests.rs`, which also has the measurement `measure_the_way_of_a_screen`).
 - The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
 - An equal answer, and a report of a hidden tab that the window does not show, give no frame; the newest one is there when the tab is shown, after 5 s and at a quit (`tests/window_redraws.rs`, `src/window_transport.rs`).
