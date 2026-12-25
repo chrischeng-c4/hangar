@@ -5,6 +5,14 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use block2::RcBlock;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidChangeOcclusionStateNotification, NSApplicationOcclusionState,
+};
+use objc2_foundation::NSNotificationCenter;
+
 type Told = Box<dyn Fn(bool) + Send>;
 
 struct Inner {
@@ -68,22 +76,46 @@ pub fn watch(seen: &Seen) {
     follow(seen, any_window_is_seen);
 }
 
-fn follow(_seen: &Seen, _look: fn() -> bool) {}
+/// The second message is for one of the first kind that was lost.
+fn follow(seen: &Seen, look: fn() -> bool) {
+    // SAFETY: the names belong to AppKit and live as long as the app.
+    let names = unsafe {
+        [
+            NSApplicationDidChangeOcclusionStateNotification,
+            NSApplicationDidBecomeActiveNotification,
+        ]
+    };
+    for name in names {
+        let seen = seen.clone();
+        let heard = RcBlock::new(move |_| seen.set(look()));
+        // SAFETY: no object is asked for. Without a queue the block runs on
+        // the thread that sends the message, which is the main one for AppKit;
+        // `Seen` may be used on any thread.
+        let observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(name),
+                None,
+                None,
+                &heard,
+            )
+        };
+        // For as long as the app runs.
+        std::mem::forget(observer);
+    }
+}
 
 /// Whether any part of any window of the app can be seen, also of a dialog.
 /// In doubt it can.
 fn any_window_is_seen() -> bool {
-    true
+    MainThreadMarker::new().is_none_or(|main| {
+        let state = NSApplication::sharedApplication(main).occlusionState();
+        state.contains(NSApplicationOcclusionState::Visible)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    use objc2_app_kit::{
-        NSApplicationDidBecomeActiveNotification, NSApplicationDidChangeOcclusionStateNotification,
-    };
-    use objc2_foundation::NSNotificationCenter;
 
     use super::*;
 

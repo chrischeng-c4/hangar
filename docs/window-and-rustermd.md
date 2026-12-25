@@ -68,6 +68,7 @@ So while macOS says that no part of a window of the app is seen, **the screen of
 - **When the window is seen again**, the screen is read at once. Until it is there, the last one is in view, at most a second older than it would have been, and the wheel and the pointer do nothing, as in a tab that was just shown.
 - A screen that was never read, and that of a tab that was just shown, do not wait.
 - `tab read` and `tab send` ask `rustermd` themselves and never see an old screen.
+- **A key or the wheel in the terminal**, or a click in a program that takes the mouse, shows that the window is in use. The tab is then read at full speed, whatever macOS says. What happens when a message of macOS is wrong or lost is in [app-nap](app-nap.md#when-macos-is-wrong-about-a-hidden-window).
 - Until macOS says something, the window counts as seen. A window without `rustermd` reads its screens as before.
 
 The build and the layout of a hidden window were left as they are. With 10 working tabs they take 0.2 % of a core, with 50 tabs 0.6 %, and the size of a terminal comes from the layout. `tests/wake_cost.rs` has the measurement.

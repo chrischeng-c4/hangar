@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
+use rusterm::seen::{self, Seen};
 use support::slow_app::empty_home;
 use support::slow_daemon::SlowDaemon;
 use support::{sh, PATIENCE};
@@ -528,7 +529,7 @@ fn agents(
 }
 
 /// How often the window is woken, and what its threads use, while 0, 10 and
-/// 50 tabs work. The wakes are held together as Surface does for a window that
+/// 50 tabs work, and what is left when macOS says that nobody sees it. The wakes are held together as Surface does for a window that
 /// nobody sees.
 fn share(tag: &str, size: (f32, f32)) {
     const SPAN: Duration = Duration::from_secs(15);
@@ -538,6 +539,8 @@ fn share(tag: &str, size: (f32, f32)) {
     let client = DaemonClient::connect(&daemon.direct).expect("connect");
     let tabs = made_up_tabs(&client);
     let shown = tabs[0];
+    let seen = Seen::default();
+    seen::tell_next_window(&seen);
     let mut window = Window::open(&daemon, size);
     window.settle(Duration::from_millis(1500));
     let screen = client.snapshot(shown).expect("a screen").size;
@@ -558,7 +561,17 @@ fn share(tag: &str, size: (f32, f32)) {
         screen.columns,
         screen.rows
     );
-    for (count, in_view) in [(0, false), (10, false), (50, false), (1, true), (50, true)] {
+    let cases = [
+        (0, false, true),
+        (10, false, true),
+        (50, false, true),
+        (1, true, true),
+        (1, true, false),
+        (50, true, true),
+        (50, true, false),
+    ];
+    for (count, in_view, is_seen) in cases {
+        seen.set(is_seen);
         // The tab in view is the first one.
         let working: Vec<u64> = tabs
             .iter()
@@ -589,9 +602,10 @@ fn share(tag: &str, size: (f32, f32)) {
             sum.as_secs_f64() * 1000. / seconds
         };
         println!(
-            "load {load_before:.0}, {count} tabs work, the one in view {}: {:.1} wakes/s; \
+            "load {load_before:.0}, {count} tabs work, the one in view {}, {}: {:.1} wakes/s; \
              ms in a second: wake {:.1}, build {:.1}, layout {:.1}",
             if in_view { "too" } else { "is quiet" },
+            if is_seen { "seen" } else { "not seen" },
             costs.len() as f64 / seconds,
             each(|cost| cost.wake),
             each(|cost| cost.build),
@@ -604,6 +618,30 @@ fn share(tag: &str, size: (f32, f32)) {
         println!();
         window.settle(Duration::from_millis(500));
     }
+    // How long the old screen stays when the window is seen again.
+    let mut times: Vec<Duration> = (0..9)
+        .map(|n| {
+            seen.set(false);
+            // The first line is read at once, so the second one has to wait.
+            for text in [format!("first-{n}"), format!("second-{n}")] {
+                let line = format!("{text}\r");
+                client.write_user(shown, line.as_bytes()).expect("write");
+                window.next(Duration::from_millis(150));
+            }
+            let start = Instant::now();
+            seen.set(true);
+            while !window.shown_text(shown).contains(&format!("second-{n}")) {
+                assert!(start.elapsed() < PATIENCE, "no screen");
+                window.next(Duration::from_millis(100));
+            }
+            start.elapsed()
+        })
+        .collect();
+    times.sort_unstable();
+    println!(
+        "seen again until the newest screen is drawn: least {:.1?}, median {:.1?}, most {:.1?}",
+        times[0], times[4], times[8]
+    );
     let _ = std::fs::remove_file(file);
 }
 

@@ -25,6 +25,17 @@ It does not matter whether the window is seen: an app in front is not held back 
 
 The activity makes the threads quick again, also those that work for nobody. What a hidden window leaves out is in [window-and-rustermd](window-and-rustermd.md#a-window-that-nobody-sees-329).
 
+## When macOS is wrong about a hidden window
+
+While nobody sees the window it reads the screen of its tab in view once in a second. That goes by what macOS says, and a message can be late, wrong or lost: just after a start, with a change of the Space, in full screen, or when the display wakes up. In doubt the window counts as seen:
+
+- **No message at all:** the window counts as seen from its start, and nothing is slower than before.
+- **"Seen" never comes:** the window asks macOS again when it becomes the app in front. A key or the wheel in the terminal ends the wait too, and so does a click in a program that takes the mouse, whatever macOS says, until macOS says again that nobody sees the window.
+- **Until then** the tab in view is slow, not stopped: its screen is at most about one second old, and every command, its state and all notices are as quick as usual. A paste, a click that only selects text and a Run button do not end the wait.
+- **"Not seen" never comes:** the window works for nobody, as before #329.
+
+Any part of any window of the app counts, also a dialog. macOS counts them all together.
+
 ## The options
 
 `NSActivityUserInitiatedAllowingIdleSystemSleep` together with `NSActivityLatencyCritical`. Measured on macOS 27.2, hidden window, busy Mac:
