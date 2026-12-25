@@ -343,6 +343,32 @@ fn scrollback_is_bounded_and_can_be_viewed() {
 }
 
 #[test]
+fn a_view_that_is_scrolled_up_stays_while_a_part_of_the_screen_scrolls() {
+    // A file says when to go on: a key would move the view itself.
+    let go_on = PathBuf::from(format!("/tmp/hg-part-{}", std::process::id()));
+    let _ = std::fs::remove_file(&go_on);
+    let mut options = options(concat!(
+        "i=1; while [ $i -le 15 ]; do echo line$i; i=$((i+1)); done; printf '\\033]0;ready\\007'; ",
+        "until [ -e \"$GO_ON\" ]; do sleep 0.02; done; printf '\\033[3;8r\\033[8;1H'; ",
+        "i=1; while [ $i -le 2000 ]; do echo part$i; i=$((i+1)); done; ",
+        "printf '\\033]0;done\\007'; read x"
+    ))
+    .env("GO_ON", &go_on);
+    options.rows = 10;
+    let run = start(options);
+    run.wait("ready", |s| s.title.as_deref() == Some("ready"));
+    run.terminal.scroll(2);
+    let before = run.terminal.snapshot();
+    assert_eq!((before.history, before.scroll_offset), (6, 2));
+    std::fs::write(&go_on, "").unwrap();
+    let after = run.wait("the end", |s| s.title.as_deref() == Some("done"));
+    let _ = std::fs::remove_file(&go_on);
+    assert_eq!((after.history, after.scroll_offset), (6, 2));
+    assert_eq!(after.row_text(0), before.row_text(0));
+    assert_eq!(after.row_text(1), before.row_text(1));
+}
+
+#[test]
 fn an_unfinished_synchronized_update_is_shown_after_its_time_limit() {
     let run = sh("printf '\\033[?2026hheld'; read x");
     run.see("held");

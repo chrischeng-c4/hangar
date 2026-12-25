@@ -8,6 +8,9 @@
 
 mod support;
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -575,7 +578,7 @@ fn daemon_cli_serve_status_stop_lifecycle() {
     let bin = env!("CARGO_BIN_EXE_rusterm");
 
     // Start `rusterm daemon serve --socket <sock>` in a child process.
-    let mut child = std::process::Command::new(bin)
+    let mut child = rusterm_bin::command(bin)
         .args(["daemon", "serve", "--socket"])
         .arg(&sock)
         .stdin(std::process::Stdio::null())
@@ -586,7 +589,7 @@ fn daemon_cli_serve_status_stop_lifecycle() {
 
     let deadline = Instant::now() + PATIENCE;
     let status_out = loop {
-        let out = std::process::Command::new(bin)
+        let out = rusterm_bin::command(bin)
             .args(["daemon", "status", "--socket"])
             .arg(&sock)
             .output()
@@ -609,7 +612,7 @@ fn daemon_cli_serve_status_stop_lifecycle() {
     );
 
     // Stop via `rusterm daemon stop --socket <sock>`.
-    let stop_out = std::process::Command::new(bin)
+    let stop_out = rusterm_bin::command(bin)
         .args(["daemon", "stop", "--socket"])
         .arg(&sock)
         .output()
@@ -625,7 +628,7 @@ fn daemon_cli_serve_status_stop_lifecycle() {
     assert!(!sock.exists(), "socket must be unlinked after stop");
 
     // Status now reports not running (non-zero).
-    let after = std::process::Command::new(bin)
+    let after = rusterm_bin::command(bin)
         .args(["daemon", "status", "--socket"])
         .arg(&sock)
         .output()
@@ -698,7 +701,7 @@ fn upgraded_cli_can_inspect_and_stop_the_previous_daemon() {
         }
     });
     let run = |op: &str| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        let out = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", op, "--socket"])
             .arg(&socket)
             .output()

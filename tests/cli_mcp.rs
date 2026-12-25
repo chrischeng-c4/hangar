@@ -13,6 +13,9 @@ use rusterm::cli::{parse_command, run_with_io, Command, HelpTopic};
 use rusterm::mcp::serve_io;
 use serde_json::{json, Value};
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 fn temp_socket_path(label: &str) -> PathBuf {
@@ -1541,7 +1544,7 @@ fn mcp_and_cli_bind_to_process_origin_and_ignore_spoofed_scope() {
         |r| json!({"ok":true,"id":r["id"],"result":{"ok":true}}),
     );
     let command = || {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        let mut cmd = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"));
         cmd.env("RUSTERM_SOCKET", &server.path)
             .env("RUSTERM_PROFILE_ID", "a".repeat(32))
             .env("RUSTERM_SESSION_ID", "0");
@@ -1632,7 +1635,7 @@ fn preview_bundle_and_its_private_rusterm_symlink_use_the_same_identity() {
     std::fs::copy(env!("CARGO_BIN_EXE_rusterm"), &exe).unwrap();
     symlink(&exe, &alias).unwrap();
     for path in [exe, alias] {
-        let result = std::process::Command::new(&path)
+        let result = rusterm_bin::command(&path)
             .args(["--version", "--json"])
             .output()
             .unwrap();
@@ -1690,7 +1693,7 @@ fn a_tab_is_an_external_client_of_another_instance() {
 #[test]
 fn a_missing_home_is_said_in_a_sentence() {
     for command in ["move-in", "move-back"] {
-        let done = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        let done = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
             .arg(command)
             .env_remove("HOME")
             .stdin(std::process::Stdio::null())
@@ -1702,4 +1705,103 @@ fn a_missing_home_is_said_in_a_sentence() {
             format!("{} {command}: HOME is not set.\n", rusterm::names::CLI)
         );
     }
+}
+
+#[test]
+fn a_rusterm_started_by_a_test_gets_nothing_of_the_tab_that_runs_the_tests() {
+    let mut command = std::process::Command::new("rusterm");
+    rusterm_bin::apart(
+        &mut command,
+        [
+            "RUSTERM_TAB_SOCKET",
+            "RUSTERM_WORKSPACE",
+            "RUSTERM_SOCKET",
+            "PATH",
+        ]
+        .map(std::ffi::OsString::from),
+    );
+    let envs: Vec<(String, Option<String>)> = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let value = |name: &str| {
+        envs.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(value("RUSTERM_TAB_SOCKET"), Some(None));
+    assert_eq!(value("RUSTERM_WORKSPACE"), Some(None));
+    for name in ["RUSTERM_SOCKET", "RUSTERM_PTY_SOCKET"] {
+        let path = PathBuf::from(value(name).flatten().expect(name));
+        let folder = path.parent().unwrap();
+        assert!(
+            !folder.exists(),
+            "{name} is in a folder that exists: {path:?}"
+        );
+    }
+    assert!(value("PATH").is_none(), "PATH is changed by the helper");
+}
+
+/// Every start of the built `rusterm` in `tests/` either clears the environment
+/// with `alone()` (`tests/support/home.rs`)
+/// or goes through the helper, so none gets the variables of the tab around it.
+/// It does not see a start by way of a copy or a link. After `alone` a test
+/// that uses the control socket has to name one itself.
+#[test]
+fn every_test_starts_rusterm_apart_from_the_running_app() {
+    // The needles are built from pieces, so that this test does not find itself.
+    let direct = concat!("Command::new(env!(\"CARGO_BIN_", "EXE_rusterm\"))");
+    let binding = concat!("env!(\"CARGO_BIN_", "EXE_rusterm\")");
+    let helper = concat!("rusterm_bin::", "command(");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension() == Some(std::ffi::OsStr::new("rs")))
+        .collect();
+    files.sort();
+    let mut found = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // Names bound to the binary, as in `let bin = env!(...)`.
+        let names: Vec<String> = lines
+            .iter()
+            .filter(|line| line.contains(binding) && line.contains("let "))
+            .filter_map(|line| {
+                let after = line.split("let ").nth(1)?;
+                let after = after.strip_prefix("mut ").unwrap_or(after);
+                let name = after
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()?;
+                Some(format!("Command::new({name})"))
+            })
+            .collect();
+        let file = path.file_name().unwrap().to_string_lossy();
+        for (i, line) in lines.iter().enumerate() {
+            let starts = line.contains(direct) || names.iter().any(|n| line.contains(n.as_str()));
+            let uses_helper = line.contains(helper);
+            if !starts && !uses_helper {
+                continue;
+            }
+            // The statement and the 12 lines after it.
+            let window = lines[i..lines.len().min(i + 13)].join("\n");
+            let clears = window.contains(".alone()");
+            if starts && !clears {
+                found.push(format!("{file}:{}", i + 1));
+            }
+            if uses_helper && clears {
+                found.push(format!("{file}:{} (helper, then alone)", i + 1));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "starts that inherit RUSTERM_*: {found:#?}"
+    );
 }

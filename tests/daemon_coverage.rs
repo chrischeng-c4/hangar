@@ -7,10 +7,13 @@
 
 mod support;
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -399,16 +402,19 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     let ctl_sock = iso_sock("bin-ctl");
 
     // Usage / error exit codes on bad args.
-    let bad_daemon = Command::new(bin)
+    let bad_daemon = rusterm_bin::command(bin)
         .args(["daemon", "bogus"])
         .output()
         .unwrap();
     assert_eq!(bad_daemon.status.code(), Some(2));
 
-    let bad_tab = Command::new(bin).args(["tab", "bogus"]).output().unwrap();
+    let bad_tab = rusterm_bin::command(bin)
+        .args(["tab", "bogus"])
+        .output()
+        .unwrap();
     assert_eq!(bad_tab.status.code(), Some(2));
 
-    let bad_stop = Command::new(bin)
+    let bad_stop = rusterm_bin::command(bin)
         .args(["daemon", "stop", "--socket"])
         .arg(&pty_sock)
         .output()
@@ -416,7 +422,7 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     assert!(!bad_stop.status.success());
 
     // Failed control-plane call when no daemon is listening.
-    let fail_list = Command::new(bin)
+    let fail_list = rusterm_bin::command(bin)
         .args(["tab", "list"])
         .env("RUSTERM_SOCKET", &ctl_sock)
         .output()
@@ -424,7 +430,7 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     assert!(!fail_list.status.success());
 
     // Spawn `rusterm daemon serve --socket=<pty_sock>` with isolated RUSTERM_SOCKET.
-    let mut daemon_proc = Command::new(bin)
+    let mut daemon_proc = rusterm_bin::command(bin)
         .arg("daemon")
         .arg("serve")
         .arg(format!("--socket={}", pty_sock.display()))
@@ -452,7 +458,7 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     let transport = DaemonSessionTransport::new(Arc::new(client), info.id);
     wait_tail(&transport, "cli-ready");
 
-    let status_out = Command::new(bin)
+    let status_out = rusterm_bin::command(bin)
         .args([
             "daemon",
             "status",
@@ -469,7 +475,7 @@ fn main_binary_cli_daemon_control_and_mcp_subcommands() {
     assert!(status_stdout.contains("sessions=1"), "{status_stdout}");
 
     // Run `rusterm mcp` initialize handshake over stdin/stdout via real binary!
-    let mut mcp_child = Command::new(bin)
+    let mut mcp_child = rusterm_bin::command(bin)
         .arg("mcp")
         .env("RUSTERM_SOCKET", &ctl_sock)
         .env("RUSTERM_WORKSPACE", "cli-ws")
@@ -563,7 +569,7 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
 
     // `rusterm daemon serve --socket=/nonexistent/...` fails cleanly with non-zero exit code.
     let bin = env!("CARGO_BIN_EXE_rusterm");
-    let bad_bind = Command::new(bin)
+    let bad_bind = rusterm_bin::command(bin)
         .args([
             "daemon",
             "serve",
@@ -575,7 +581,7 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
 
     // `rusterm daemon serve` with an unwritable `RUSTERM_SOCKET` logs a warning and still serves PTYs.
     let warn_sock = iso_sock("ctl-warn");
-    let warn_proc = Command::new(bin)
+    let warn_proc = rusterm_bin::command(bin)
         .args([
             "daemon",
             "serve",
@@ -592,7 +598,7 @@ fn daemon_folder_change_subscriber_shutdown_and_drop_cleanup() {
         assert!(Instant::now() < deadline, "warn rustermd never bound");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let stop_out = Command::new(bin)
+    let stop_out = rusterm_bin::command(bin)
         .args([
             "daemon",
             "stop",

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_info::limit;
 use crate::live::SessionId;
 use crate::terminal::SpawnOptions;
 
@@ -582,8 +583,8 @@ fn rpc_roundtrip(runtime_dir: &Path, request: &serde_json::Value) -> io::Result<
 
 fn rpc_roundtrip_uds(sock: &Path, request_line: &str) -> io::Result<String> {
     let stream = UnixStream::connect(sock)?;
-    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(limit(RPC_TIMEOUT)));
+    let _ = stream.set_write_timeout(Some(limit(RPC_TIMEOUT)));
     rpc_on_stream(stream, request_line)
 }
 
@@ -615,7 +616,7 @@ fn rpc_roundtrip_fifo(runtime_dir: &Path, request: &serde_json::Value) -> io::Re
         req_file.write_all(line.as_bytes())?;
     }
 
-    let deadline = Instant::now() + RPC_TIMEOUT;
+    let deadline = Instant::now() + limit(RPC_TIMEOUT);
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 4096];
     let fd = reply_file.as_raw_fd();
@@ -778,6 +779,8 @@ pub(crate) fn ensure_daemon(runtime_dir: &Path, rush_program: &Path) {
     match command.spawn() {
         // Wait for it on a thread of its own, so that it leaves no zombie.
         Ok(mut child) => {
+            #[cfg(test)]
+            repair_tests::note_start(runtime_dir, &command);
             let _ = thread::Builder::new()
                 .name("rusterm-rush-reap".to_owned())
                 .spawn(move || {
@@ -1116,16 +1119,11 @@ mod repair_tests {
             Self(dir)
         }
 
-        /// A stub `rush` that writes its arguments to `<name>.log` and ends,
-        /// as a daemon that is gone again at once.
+        /// A stub `rush` that ends, as a daemon that is gone again at once. When
+        /// it gets to run is not known: macOS looks at a new program first.
         fn rush(&self, name: &str) -> PathBuf {
             let path = self.0.join(name);
-            let log = self.0.join(format!("{name}.log"));
-            fs::write(
-                &path,
-                format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display()),
-            )
-            .unwrap();
+            fs::write(&path, "#!/bin/sh\n").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             path
         }
@@ -1134,10 +1132,33 @@ mod repair_tests {
             RushDirs::under(self.0.join("rt"))
         }
 
-        fn starts(&self, name: &str) -> usize {
-            fs::read_to_string(self.0.join(format!("{name}.log")))
-                .map_or(0, |log| log.lines().count())
+        /// The daemons that the app started: the program and its arguments.
+        fn starts(&self) -> Vec<Vec<OsString>> {
+            let daemon = self.dirs().daemon;
+            let starts = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+            let mine = starts.iter().filter(|(dir, _)| *dir == daemon);
+            mine.map(|(_, line)| line.clone()).collect()
         }
+
+        /// What one start of the daemon `rush` looks like in [`Scratch::starts`].
+        fn daemon_of(&self, rush: &Path) -> Vec<OsString> {
+            let daemon = self.dirs().daemon;
+            let line = [rush.as_ref(), "--daemon".as_ref(), "--dir".as_ref()];
+            let line = line.into_iter().chain([daemon.as_os_str()]);
+            line.map(OsStr::to_owned).collect()
+        }
+    }
+
+    /// Every daemon that was started, by its folder. Noted when the start has
+    /// succeeded, so a test need not wait until the program gets to run.
+    static STARTS: Mutex<Vec<(PathBuf, Vec<OsString>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn note_start(runtime_dir: &Path, command: &Command) {
+        let line = std::iter::once(command.get_program()).chain(command.get_args());
+        STARTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((runtime_dir.to_owned(), line.map(OsStr::to_owned).collect()));
     }
 
     impl Drop for Scratch {
@@ -1282,7 +1303,9 @@ mod repair_tests {
         let scratch = Scratch::new("periodic");
         let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
         let _bridge = bridge(&rush, &dirs, SOON);
-        fs::remove_dir_all(&dirs.root).unwrap();
+        // In one step: the bridge puts the links back while they are removed one
+        // after the other, and the folder is then not empty.
+        fs::rename(&dirs.root, scratch.0.join("gone")).unwrap();
 
         eventually("shims never came back", || shims_point_at(&dirs, &rush));
     }
@@ -1304,11 +1327,11 @@ mod repair_tests {
         let scratch = Scratch::new("daemon-spawn");
         let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
         let bridge = bridge(&rush, &dirs, NEVER);
-        eventually("first daemon never ran", || scratch.starts("rush") == 1);
+        assert_eq!(scratch.starts(), [scratch.daemon_of(&rush)]);
 
         spawn_options(&bridge, &rush).0.unwrap();
 
-        eventually("daemon not started again", || scratch.starts("rush") >= 2);
+        assert_eq!(scratch.starts(), vec![scratch.daemon_of(&rush); 2]);
     }
 
     #[test]
@@ -1317,12 +1340,8 @@ mod repair_tests {
         let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
         let _bridge = bridge(&rush, &dirs, SOON);
 
-        eventually("daemon not started again", || scratch.starts("rush") >= 3);
-        let log = fs::read_to_string(scratch.0.join("rush.log")).unwrap();
-        assert_eq!(
-            log.lines().last(),
-            Some(format!("--daemon --dir {}", dirs.daemon.display()).as_str())
-        );
+        eventually("daemon not started again", || scratch.starts().len() >= 3);
+        assert_eq!(scratch.starts().last(), Some(&scratch.daemon_of(&rush)));
     }
 
     #[test]
@@ -1330,16 +1349,14 @@ mod repair_tests {
         let scratch = Scratch::new("handoff");
         let (rush, dirs) = (scratch.rush("rush"), scratch.dirs());
         let bridge = bridge(&rush, &dirs, NEVER);
-        eventually("first daemon never ran", || scratch.starts("rush") == 1);
+        assert_eq!(scratch.starts().len(), 1);
         fs::remove_dir_all(dirs.shims()).unwrap();
 
         let held = bridge.daemon.lock().unwrap();
         spawn_options(&bridge, &rush).0.unwrap();
-        // Long enough for a stub that was started to have logged it.
-        thread::sleep(Duration::from_millis(300));
 
         assert!(shims_point_at(&dirs, &rush), "the shims are still repaired");
-        assert_eq!(scratch.starts("rush"), 1, "no daemon during a handover");
+        assert_eq!(scratch.starts().len(), 1, "no daemon during a handover");
         drop(held);
     }
 

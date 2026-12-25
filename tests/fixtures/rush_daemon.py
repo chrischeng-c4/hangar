@@ -44,6 +44,11 @@ with socket.socket(socket.AF_UNIX) as server:
                 prepared = not busy
                 busy = False
                 reply["ok"] = prepared
+                late = root / "late-when-prepared"
+                if prepared and late.exists():
+                    Path(late.read_text()).touch()
+            elif op == "cancel_upgrade":
+                prepared = False
             elif op == "activate" and candidate:
                 candidate = False
             elif op == "shutdown_for_upgrade" and prepared:

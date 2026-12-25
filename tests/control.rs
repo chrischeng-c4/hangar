@@ -20,6 +20,9 @@ use serde_json::{json, Value};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -885,8 +888,10 @@ fn tab_close_soft_vs_force_closed_list_and_reopen_roundtrip() {
             "workspace": "proj-a",
             "cwd": proj_dir.to_string_lossy(),
             // Output need not start a line: a shell that was resized while it
-            // started draws its input again and leaves out the line break.
-            "cmd": "KEEP_RPC=still_here_99; printf 'joined '; echo \"START:$$:$KEEP_RPC\"",
+            // started draws its input again and leaves out the line break. So the
+            // line that is looked for begins with a break of its own, and does
+            // not go over the edge of the grid.
+            "cmd": "KEEP_RPC=still_here_99; printf '%070d' 0; echo; echo \"START:$$:$KEEP_RPC\"",
         }),
     );
     let sid = tab["session_id"].as_u64().unwrap();
@@ -1428,8 +1433,9 @@ fn tty_result(win: &mut ControlWindow, mut child: std::process::Child, expected:
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > until {
             let _ = child.kill();
-            let _ = child.wait();
-            panic!("tty command did not return");
+            let said = child.wait_with_output();
+            let tabs = win.rpc("tab.list", json!({}));
+            panic!("tty command did not return: {said:?}, tabs {tabs:?}");
         }
         win.harness.take_wake(Duration::from_millis(10));
     }
@@ -1446,7 +1452,12 @@ fn tty_result(win: &mut ControlWindow, mut child: std::process::Child, expected:
 fn wait_for_tty(win: &mut ControlWindow, ready: &Path) -> u64 {
     let until = Instant::now() + Duration::from_secs(5);
     while !ready.exists() {
-        assert!(Instant::now() < until, "interactive program did not start");
+        if Instant::now() > until {
+            // With a second tab the program runs and is late, without one the
+            // command did not get that far.
+            let tabs = win.rpc("tab.list", json!({}));
+            panic!("interactive program did not start: tabs {tabs:?}");
+        }
         win.harness.take_wake(Duration::from_millis(10));
     }
     let tabs = win.rpc_ok("tab.list", json!({}));
@@ -1602,6 +1613,10 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
         export PATH="$PWD:/usr/bin:/bin"
         stty -echo
         printf '\033]7501;app=claude-code:state=blocked\007'
+        # A shell that is resized while it starts this draws its line again and
+        # leaves out the line break.
+        printf '%s' '$ exec /bin/sh ./agent'
+        echo
         printf '%s\n' "  ! /bin/sh ./login 'two words' && printf private" READY
         IFS= read -r cmd
         case "$cmd" in '!rusterm tty -- '*) ;; *) echo WRONG_MODE; exit 8;; esac
@@ -1636,7 +1651,10 @@ fn terminal_button_waits_in_the_original_claude_bash_command() {
     let button = format!("bang-tty-{original}-0");
     let deadline = Instant::now() + Duration::from_secs(5);
     while win.harness.runtime().dom().by_id(&button).is_none() {
-        assert!(Instant::now() < deadline, "missing Terminal button");
+        if Instant::now() > deadline {
+            let screen = win.rpc("tab.read", json!({"session_id":original}));
+            panic!("missing Terminal button: {screen:?}");
+        }
         win.harness.take_wake(Duration::from_millis(10));
     }
     let rt = win.harness.runtime_mut();
@@ -1717,7 +1735,11 @@ fn tty_keyboard_ctrl_c_interrupts_the_pty_and_returns_130() {
     let caller = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"]
         .as_u64()
         .unwrap();
-    let child = start_tty(&win, dir.path(), caller, "stty -echo; touch ready; read x");
+    // The shell makes the file itself and then becomes the program. While it waits
+    // for another one (`touch ready`), it leaves the signal to that program, and goes on
+    // as if nothing had come when that one ends with 0.
+    let script = "stty -echo; : > ready; exec /bin/cat";
+    let child = start_tty(&win, dir.path(), caller, script);
     let tty_id = wait_for_tty(&mut win, &dir.path().join("ready"));
     assert_ne!(tty_id, caller);
     let control = Modifiers {
@@ -2186,7 +2208,7 @@ esac
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("fake"));
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+    let out = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
         .env("HOME", home.path())
         .env("CLAUDE_CONFIG_DIR", &dir)
         .env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")

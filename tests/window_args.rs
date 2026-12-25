@@ -4,9 +4,12 @@
 mod home;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
 
 /// A temporary `HOME` with its own sockets, removed when the test ends.
 struct Sandbox {
@@ -37,7 +40,7 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Run {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        let mut child = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
             .args(args)
             .env("HOME", self.home())
             .env("RUSTERM_SOCKET", self.control_socket())

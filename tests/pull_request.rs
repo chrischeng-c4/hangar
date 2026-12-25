@@ -44,7 +44,7 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now(&self) -> Duration {
         let gated_open = match self.gate.lock().unwrap().as_ref() {
-            Some(file) => file.exists(),
+            Some(file) => read_pid(file).is_some(),
             None => true,
         };
         let step = if gated_open {
@@ -87,7 +87,9 @@ impl Drop for Scratch {
 /// - `args`: the arguments of every call; `count`: the number of calls;
 /// - `pid`: the process id of the stub; `hold`: while it exists, the stub waits
 ///   (at most 20 seconds); `spawn`: when it exists, the stub starts a
-///   long-running child, whose id is written to `child`.
+///   long-running child, whose id is written to `child`; `late`: when it
+///   exists, both ids are written a moment after their files are made, as a
+///   shell does that has to wait between the two.
 struct Stub {
     dir: PathBuf,
     program: PathBuf,
@@ -106,9 +108,10 @@ echo $((n + 1)) > "$d/count"
 printf '%s\n' "$@" >> "$d/args"
 echo '--' >> "$d/args"
 case "$1" in auth) p=auth_ ;; *) p= ;; esac
-echo $$ > "$d/pid"
+late() {{ if [ -f "$d/late" ]; then sleep 0.3; fi; }}
+{{ late; echo $$; }} > "$d/pid"
 printenv PATH > "$d/envpath"
-if [ -f "$d/spawn" ]; then sleep 30 & echo $! > "$d/child"; fi
+if [ -f "$d/spawn" ]; then sleep 30 & {{ late; echo $!; }} > "$d/child"; fi
 if [ -f "$d/session" ]; then perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); close $f; exec "sleep", "30"' "$d/ready" & echo $! > "$d/child"; j=0; while [ ! -f "$d/ready" ] && [ $j -lt 100 ]; do sleep 0.02; j=$((j + 1)); done; fi
 i=0
 while [ -f "$d/hold" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
@@ -141,6 +144,11 @@ exit "$(cat "$d/$p"code 2>/dev/null || echo 0)"
 
     fn release(&self) {
         let _ = fs::remove_file(self.dir.join("hold"));
+    }
+
+    /// The stub makes the files of its process ids before it writes them.
+    fn write_ids_late(&self) {
+        fs::write(self.dir.join("late"), "").unwrap();
     }
 
     fn spawn_child(&self) {
@@ -819,12 +827,13 @@ fn a_program_that_runs_too_long_is_killed_with_what_it_started() {
     // Every read of the clock moves it 1 second on, so a 2.5 second limit is
     // reached after a few polls without waiting for real time.
     clock.step.store(1_000, Ordering::SeqCst);
-    // The clock starts to move only when the stub has started its child, so
-    // the timeout cannot end the test before the stub exists.
+    // The clock starts to move only when the stub has written the id of its
+    // child, so the timeout cannot end the stub before that.
     *clock.gate.lock().unwrap() = Some(gh.dir.join("child"));
     settings.timeout = Duration::from_millis(2_500);
     gh.respond(GH_FOUND, "", 0);
     gh.spawn_child();
+    gh.write_ids_late();
     gh.hold();
 
     assert_eq!(
@@ -1142,7 +1151,7 @@ fn dropping_lookups_joins_its_workers_and_drops_the_waiting_request() {
     assert_eq!(lookups.request(&folder_one), Status::Pending);
     assert_eq!(lookups.request(&folder_two), Status::Pending);
     // The first program must have started before it is released and the lookup dropped.
-    wait_for_file(&gh.dir.join("pid"));
+    wait_for_pid(&gh.dir.join("pid"));
     gh.release();
     drop(lookups);
     assert_eq!(gh.calls(), 1, "the waiting request never started");
@@ -1311,16 +1320,17 @@ fn glab_unauthenticated_output_is_signed_out() {
 
 // ---- Round 3: cancel on drop, search folders, private output files ---------
 
-/// Waits, in real time, until `path` exists. Used only to know that a stub
-/// has started; the clock of the lookup is not involved.
-fn wait_for_file(path: &Path) {
+/// Waits, in real time, until a stub has written its process id to `path`. Used
+/// only to know that it has started; the clock of the lookup is not involved.
+/// The file alone is no sign: a shell makes it before it writes the number.
+fn wait_for_pid(path: &Path) -> u32 {
     for _ in 0..500 {
-        if path.exists() {
-            return;
+        if let Some(pid) = read_pid(path) {
+            return pid;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("{} never appeared", path.display());
+    panic!("no process id in {}", path.display());
 }
 
 #[test]
@@ -1332,11 +1342,12 @@ fn drop_cancels_a_running_program_and_returns_at_once() {
     let (on_ready, finished) = counting_on_ready();
     let folder = repo_folder(&scratch, "repo", "feat/x", "git@github.com:owner/repo.git");
     gh.respond(GH_FOUND, "", 0);
+    gh.write_ids_late();
     gh.hold();
 
     let lookups = Lookups::new(settings(&gh, &glab, &clock), on_ready);
     assert_eq!(lookups.request(&folder), Status::Pending);
-    wait_for_file(&gh.dir.join("pid"));
+    let pid = wait_for_pid(&gh.dir.join("pid"));
 
     // The fake clock never moves, so only a cancelled run can end here. The
     // stub holds for 20 seconds; drop must not wait for that.
@@ -1349,7 +1360,6 @@ fn drop_cancels_a_running_program_and_returns_at_once() {
         .recv_timeout(Duration::from_secs(5))
         .expect("drop waited for the running program");
 
-    let pid = gh.pid().expect("the stub started");
     let mut waited = 0;
     while alive(pid) && waited < 100 {
         std::thread::sleep(Duration::from_millis(20));
@@ -1418,7 +1428,7 @@ fn output_files_are_readable_only_by_the_user() {
     gh.hold();
     let checkout = github("x");
     let running = std::thread::spawn(move || lookup(&checkout, &settings));
-    wait_for_file(&gh.dir.join("pid"));
+    wait_for_pid(&gh.dir.join("pid"));
 
     // While the program runs, its output files exist in the temporary folder.
     let prefix = format!("rusterm-pr-{}-", std::process::id());

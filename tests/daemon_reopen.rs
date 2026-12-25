@@ -129,6 +129,20 @@ impl Daemon {
         self.open("/bin/bash", &["-c", &line, self.dir.to_str().unwrap()])
     }
 
+    /// As `open_claude`, below a program that does not ask how its children
+    /// ended. The process id stays in use after the stand-in has ended, as it
+    /// does for a moment when the system is slow to clear an orphan away. That
+    /// program ends when the folder of the test is gone.
+    fn open_claude_that_nobody_waits_for(&self, seconds: u32) -> libc::pid_t {
+        fs::write(self.dir.join("standin"), CLAUDE).unwrap();
+        let line = format!(
+            "set -m; cd \"$0\" && (SECONDS_TO_LIVE={seconds} exec /usr/bin/perl -e \
+             '$SIG{{HUP}} = \"IGNORE\"; if (!fork) {{ exec {{\"/bin/bash\"}} \"claude\", @ARGV }} \
+             for (1..40) {{ last if !-e $ARGV[0]; sleep 1 }}' standin \"$1\") </dev/null >/dev/null 2>&1 & wait"
+        );
+        self.open("/bin/bash", &["-c", &line, self.dir.to_str().unwrap()])
+    }
+
     fn record(&self) -> PathBuf {
         self.dir.join("pty.sock.stopping")
     }
@@ -196,9 +210,24 @@ fn read_pid(file: &Path) -> Option<libc::pid_t> {
     fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
+/// The state that `ps` shows for a process; empty when there is none.
+fn state_of(pid: libc::pid_t) -> String {
+    let shown = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+    // `ps` ends with 1 and says nothing when there is no such process.
+    let none = shown.status.code() == Some(1) && shown.stderr.is_empty();
+    assert!(none || !state.is_empty(), "ps does not work: {shown:?}");
+    state
+}
+
+/// A program that has ended keeps its process id until its parent, or the system
+/// for an orphan, asks how it ended. It is not alive then, for the app neither.
 fn alive(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only checks.
-    unsafe { libc::kill(pid, 0) == 0 }
+    let state = state_of(pid);
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// The window as `main` opens it, and how many shells it started itself.
@@ -319,13 +348,18 @@ fn wait_for(window: &mut Harness, mut done: impl FnMut(&Harness) -> bool) {
 #[test]
 fn it_goes_on_by_itself_once_after_the_old_programs_have_ended() {
     let daemon = Daemon::start();
-    let pid = daemon.open_claude("standin", "", 12);
+    let pid = daemon.open_claude_that_nobody_waits_for(12);
     daemon.stop();
+    let record = fs::read_to_string(daemon.record());
     let (mut window, relaunched) = waiting(&daemon.socket, PATIENCE);
     let shown = texts(&window);
     assert!(shown.contains("This can take up to 30 seconds."), "{shown}");
     wait_for(&mut window, |_| relaunched.load(Ordering::SeqCst) == 1);
-    assert!(!alive(pid), "it went on while the program lived");
+    assert!(
+        !alive(pid),
+        "it went on while the program lived: {pid} is {:?}, the record was {record:?}",
+        state_of(pid)
+    );
     assert!(window.runtime_mut().take_close());
 }
 

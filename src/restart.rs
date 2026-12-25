@@ -1338,13 +1338,90 @@ mod handoff {
         dir
     }
 
+    /// The environment variable that lets the next test run.
+    const LOCK_PROBE: &str = "RUSTERM_LOCK_PROBE";
+
+    /// Run by the test after it, in a process of its own: a program that another
+    /// test starts would have a copy of the lock for a moment.
     #[test]
-    fn one_holds_the_lock_at_a_time_and_a_dropped_lock_is_free() {
+    #[ignore = "a probe that another test runs in its own process"]
+    fn lock_probe() {
+        if std::env::var_os(LOCK_PROBE).is_none() {
+            return;
+        }
         let dir = scratch("one");
         let held = lock(&dir).expect("free");
         assert!(lock(&dir).is_none());
         drop(held);
         assert!(lock(&dir).is_some());
+
+        // Why it must be alone: the lock is held as long as any copy is open.
+        let held = lock(&dir).expect("free");
+        let start = StartedProgram::before_its_exec();
+        drop(held);
+        assert!(lock(&dir).is_none());
+        drop(start);
+        assert!(lock(&dir).is_some());
+        println!("lock-probe-ran");
+    }
+
+    #[test]
+    fn one_holds_the_lock_at_a_time_and_a_dropped_lock_is_free() {
+        let module = module_path!().split_once("::").expect("a module path").1;
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg(format!("{module}::lock_probe"))
+            .args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(LOCK_PROBE, "1")
+            .output()
+            .expect("run the probe");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("lock-probe-ran"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A program that another thread starts, stopped between `fork` and `exec`:
+    /// until its `exec` it has a copy of every open file of this process.
+    struct StartedProgram {
+        pid: libc::pid_t,
+        go_on: Option<std::os::fd::OwnedFd>,
+    }
+
+    impl StartedProgram {
+        fn before_its_exec() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let mut ends = [0; 2];
+            // SAFETY: `ends` has room for the two descriptors.
+            assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+            // SAFETY: both are open and belong to nobody else.
+            let [wait, go_on] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+            let (wait_fd, go_on_fd) = (wait.as_raw_fd(), go_on.as_raw_fd());
+            // SAFETY: the child calls only functions that are safe after a fork.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: as above; `read` ends when the parent closes its end.
+                unsafe {
+                    libc::close(go_on_fd);
+                    libc::read(wait_fd, [0u8; 1].as_mut_ptr().cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            assert!(pid > 0);
+            Self {
+                pid,
+                go_on: Some(go_on),
+            }
+        }
+    }
+
+    impl Drop for StartedProgram {
+        fn drop(&mut self) {
+            drop(self.go_on.take());
+            // SAFETY: a child of this process that nobody else waits for.
+            unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) };
+        }
     }
 
     #[test]

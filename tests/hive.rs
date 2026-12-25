@@ -39,7 +39,7 @@ case "$PWD" in
     *-left) echo left > original.txt ;;
     *-right) echo right > original.txt ;;
     *-badref) git -c user.name=fake -c user.email=fake@example.org commit --allow-empty -qm other ;;
-    *-dwell) echo "$$" > "$HOME/worker-pid"; sleep 20 ;;
+    *-dwell) { sleep .3; echo "$$"; } > "$HOME/worker-pid.new"; mv "$HOME/worker-pid.new" "$HOME/worker-pid"; sleep 20 ;;
     *-rogue) echo forbidden > illegal.txt ;;
     *-delay) sleep .35 ;;
     *-slow) sleep 1.5 ;;
@@ -907,7 +907,7 @@ fn claude_profile_owns_the_launch_and_the_pipeline_across_retries() {
     let fake = FAKE.replace(
         "'claude auth') echo '{\"loggedIn\":true}'; exit 0 ;;",
         r#"'claude auth') echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0 ;;
-    'claude --resume') echo "resume:$2" > "$HOME/observed"; exit 0 ;;"#,
+    'claude --resume') { sleep .3; echo "resume:$2"; } > "$HOME/observed.new"; mv "$HOME/observed.new" "$HOME/observed"; exit 0 ;;"#,
     );
     fs::write(f.root.join(".local/bin/claude"), fake).unwrap();
     let plan = json!([{"id":"read","role":"sa"}]);
