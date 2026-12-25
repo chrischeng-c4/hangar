@@ -121,12 +121,12 @@ The questions of the start (is a stop under way, the greeting, the status) used 
 | After that | "Waiting for your tabs", why there are none yet, that nothing is started or stopped, and "Close window". |
 | When the answers are there | The tabs, or the page that says what is wrong. Nothing has to be clicked. |
 
-**What does not change.** The questions, their order and their limits are the same, and the outcomes too. Nothing is started and no layout is stored before the status has come: the thread hands over only what `rustermd` said, and the thread of the window makes the tabs from it.
+**What does not change.** The questions, their order and their limits are the same, and the outcomes too. Nothing is started and no layout is stored before the status has come: the thread hands over only what `rustermd` said, and the thread of the window makes the tabs from it. The control socket comes with the tabs too: a `rusterm` command that arrives during the wait finds no window, as before.
 
 **Input during the wait**
 
 - Close window, the close button of macOS and Quit work at once. No answer is waited for. A `rustermd` that the thread has started stays, as after each closed window.
-- ⌘, opens the app settings once the tabs are there. Pressed twice, it still opens them once. When there are no tabs in the end but another page, it does nothing.
+- ⌘, opens the app settings once the tabs are there. Pressed twice, it still opens them once. When another page comes first in the end (one of the pages of #322, or the report of the move from the old app), it does nothing.
 - Every other key, and typed text, is dropped. Nobody can see yet which tab would get it, so none of it is kept for a tab.
 
 **A question that ends with a panic** counts as a `rustermd` that does not answer: nothing is started, and the page offers "Try again". When no thread can be started, the window asks by itself, as it did before.

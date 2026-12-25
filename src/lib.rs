@@ -218,6 +218,7 @@ use rush_bridge::TelemetrySnapshot;
 use sessions::{Sessions, Tab};
 pub use sessions::{DEFAULT_UNDO_GRACE, MAX_CLOSED_TABS};
 pub use sort::SortOrder;
+use start_window::Asked;
 pub use start_window::StartWindow;
 pub use store::{FeatureFlag, FeatureOverrides, GlobalFeatureFlags};
 use store::{Loaded, Saved, SavedDesk, SavedTab, SavedWorkspace, Saver};
@@ -3031,6 +3032,82 @@ pub fn live_app_after_move(
     socket_path: PathBuf,
     arrival: Option<Box<move_view::Arrival>>,
 ) -> WeaveApp {
+    let (file, control_socket) = kept_at(file);
+    let asked = start_window::ask(&socket_path, file.as_deref());
+    answered(
+        wake,
+        launch,
+        clipboard,
+        file,
+        notifier,
+        socket_path,
+        arrival,
+        control_socket,
+        asked,
+    )
+}
+
+/// The window of a start as `main` opens it: [`live_app_after_move`] with a
+/// picture before `rustermd` has answered.
+pub fn open_window(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    arrival: Option<Box<move_view::Arrival>>,
+) -> StartWindow {
+    let (file, control_socket) = kept_at(file);
+    open_window_with_control(
+        wake,
+        launch,
+        clipboard,
+        file,
+        notifier,
+        socket_path,
+        arrival,
+        control_socket,
+    )
+}
+
+/// [`open_window`] with a control socket given by the caller, so that a test
+/// does not take the one of the running app.
+#[allow(clippy::too_many_arguments)]
+pub fn open_window_with_control(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    arrival: Option<Box<move_view::Arrival>>,
+    control_socket: Option<PathBuf>,
+) -> StartWindow {
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+    let told = Arc::clone(&wake);
+    let (socket, kept) = (socket_path.clone(), file.clone());
+    StartWindow::asking(
+        wake,
+        move || start_window::ask(&socket, kept.as_deref()),
+        move |asked| {
+            answered(
+                move || told(),
+                launch,
+                clipboard,
+                file,
+                notifier,
+                socket_path,
+                arrival,
+                control_socket,
+                asked,
+            )
+        },
+    )
+}
+
+/// Where the window keeps its workspaces, and its control socket.
+fn kept_at(file: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
     // The opt-in preview launcher runs alongside an installed Rusterm. Never
     // restore live sessions from its layout or claim its GUI control socket.
     let preview = std::env::var_os(crate::names::var!("HIVE_PREVIEW")).as_deref()
@@ -3042,64 +3119,6 @@ pub fn live_app_after_move(
             path
         }
     });
-    // An old rustermd may still be ending its tabs; a short stop is waited out.
-    let waiting = |wake, socket| {
-        daemon_upgrade::still_stopping(
-            wake,
-            socket,
-            daemon_upgrade::relaunch,
-            daemon_client::STOP_TIMEOUT,
-        )
-    };
-    if daemon_client::still_ending_after(&socket_path, Duration::from_secs(1)) {
-        return waiting(wake, socket_path);
-    }
-    let mut connected = DaemonClient::connect_or_spawn(&socket_path);
-    // A busy rustermd may answer the second time.
-    if connected
-        .as_ref()
-        .is_err_and(|err| !err.to_string().contains("protocol version mismatch"))
-    {
-        std::thread::sleep(Duration::from_millis(500));
-        connected = DaemonClient::connect_or_spawn(&socket_path);
-    }
-    let found = match connected.and_then(with_status) {
-        Ok(found) => Some(found),
-        // The stop was sent while this window was asking.
-        Err(_) if daemon_client::still_ending(&socket_path) => return waiting(wake, socket_path),
-        Err(err) if err.to_string().contains("protocol version mismatch") => {
-            eprintln!("{CLI}: {err}. The old {DAEMON} keeps its tabs until you stop it.");
-            let relaunch = || {
-                daemon_upgrade::relaunch();
-            };
-            return daemon_upgrade::app(wake, socket_path, file, relaunch);
-        }
-        // A socket that is not this user's: nothing is sent to it, and no
-        // local shell runs beside tabs that may still be running.
-        Err(err) if peer::refused(&err) => {
-            eprintln!("{CLI}: {err}");
-            return daemon_upgrade::unreachable(
-                wake,
-                daemon_upgrade::Unreachable::Refused,
-                err.to_string(),
-                || {
-                    daemon_upgrade::relaunch();
-                },
-            );
-        }
-        // Something listens there and may hold the tabs. Local shells beside
-        // it would resume each Claude conversation a second time.
-        Err(err) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
-            return silent(wake, &err);
-        }
-        Err(err) => {
-            eprintln!(
-                "{CLI}: cannot connect or spawn {DAEMON} at {}: {err}; using in-process sessions",
-                socket_path.display()
-            );
-            None
-        }
-    };
     let control_socket = file.as_ref().map(|_| {
         if preview {
             control::client_socket_path()
@@ -3107,6 +3126,45 @@ pub fn live_app_after_move(
             control::default_socket_path()
         }
     });
+    (file, control_socket)
+}
+
+/// The window that the answers of `rustermd` lead to.
+#[allow(clippy::too_many_arguments)]
+fn answered(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    arrival: Option<Box<move_view::Arrival>>,
+    control_socket: Option<PathBuf>,
+    asked: Asked,
+) -> WeaveApp {
+    let relaunch = || {
+        daemon_upgrade::relaunch();
+    };
+    let found = match asked {
+        Asked::Found(found) => Some(found),
+        Asked::Alone => None,
+        Asked::Stopping => {
+            return daemon_upgrade::still_stopping(
+                wake,
+                socket_path,
+                daemon_upgrade::relaunch,
+                daemon_client::STOP_TIMEOUT,
+            );
+        }
+        Asked::Old(counts) => {
+            return daemon_upgrade::app(wake, socket_path, file, counts, relaunch);
+        }
+        Asked::Refused(error) => {
+            let refused = daemon_upgrade::Unreachable::Refused;
+            return daemon_upgrade::unreachable(wake, refused, error, relaunch);
+        }
+        Asked::Silent(err) => return silent(wake, &err),
+    };
     // Only now: the windows above open the app again, and that start needs the
     // lock of the move.
     move_view::expect(arrival);
@@ -3124,32 +3182,6 @@ pub fn live_app_after_move(
     )
 }
 
-/// The window of a start as `main` opens it, with a control socket given by the
-/// caller.
-#[allow(clippy::too_many_arguments)]
-pub fn open_window_with_control(
-    wake: impl Fn() + Send + Sync + 'static,
-    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
-    clipboard: Clipboard,
-    file: Option<PathBuf>,
-    notifier: Arc<dyn notify::Notifier>,
-    socket_path: PathBuf,
-    arrival: Option<Box<move_view::Arrival>>,
-    _control_socket: Option<PathBuf>,
-) -> StartWindow {
-    assert!(file.is_none(), "the control socket is not used yet");
-    live_app_after_move(
-        wake,
-        launch,
-        clipboard,
-        file,
-        notifier,
-        socket_path,
-        arrival,
-    )
-    .into()
-}
-
 /// The window that [`live_app_auto_daemon`] shows for a rustermd of another
 /// protocol, with the step that reopens Rusterm given by the caller.
 pub fn daemon_upgrade_app(
@@ -3158,7 +3190,8 @@ pub fn daemon_upgrade_app(
     file: Option<PathBuf>,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
-    daemon_upgrade::app(wake, socket_path, file, relaunch)
+    let counts = daemon_upgrade::Counts::look(&socket_path, file.as_deref());
+    daemon_upgrade::app(wake, socket_path, file, counts, relaunch)
 }
 
 /// The window that [`live_app_auto_daemon`] shows while the previous rustermd is

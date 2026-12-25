@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use surface::{Align, Color, Insets, Length, Node, Role, Style};
-use surface_app::{CursorStyle, ModalDismissal, Queue, View};
+use surface_app::{CursorStyle, ModalDismissal, Queue, Shortcut, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, WeaveApp};
 use weave_reactive::{signal, ReadSignal, WriteSignal};
@@ -29,9 +29,20 @@ const WIDTH: f32 = 600.;
 
 /// What can be known about the tabs. `None` is a number that nothing gave.
 #[derive(Clone)]
-struct Counts {
+pub(crate) struct Counts {
     running: Option<usize>,
     saved: Option<Saved>,
+}
+
+impl Counts {
+    /// Asks the old rustermd and reads the file, so not on the thread of a
+    /// window that is there already.
+    pub(crate) fn look(socket: &Path, file: Option<&Path>) -> Self {
+        Self {
+            running: running_tabs(socket),
+            saved: file.and_then(saved_tabs),
+        }
+    }
 }
 
 /// The saved tabs of every profile.
@@ -165,9 +176,11 @@ pub(crate) fn app(
     wake: impl Fn() + Send + Sync + 'static,
     socket: PathBuf,
     file: Option<PathBuf>,
+    counts: Counts,
     relaunch: impl Fn() + 'static,
 ) -> WeaveApp {
-    app_with(wake, socket, file, relaunch, std::sync::Arc::new(save_ids))
+    let check = std::sync::Arc::new(save_ids);
+    app_with(wake, socket, file, counts, relaunch, check)
 }
 
 /// Saves the Claude ids of the tabs, and names those that have none.
@@ -183,13 +196,10 @@ fn app_with(
     wake: impl Fn() + Send + Sync + 'static,
     socket: PathBuf,
     file: Option<PathBuf>,
+    counts: Counts,
     relaunch: impl Fn() + 'static,
     check: SaveIds,
 ) -> WeaveApp {
-    let counts = Counts {
-        running: running_tabs(&socket),
-        saved: file.as_deref().and_then(saved_tabs),
-    };
     WeaveApp::new(wake, move |cx| {
         cx.title(concat!(crate::names::app!(), " · Daemon update required"));
         let close: Close = Rc::default();
@@ -736,23 +746,16 @@ enum Waited {
 }
 
 fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
-    let explanation = |words: &str| text(words, 14., ON_SURFACE_VARIANT);
-    let buttons = std::iter::once(pill(
-        "stopping-close",
-        "Close window",
-        SECONDARY_CONTAINER,
-        ON_SECONDARY_CONTAINER,
-        close_window.clone(),
-    ))
-    .chain(late.then(|| {
-        pill(
+    let mut buttons = vec![close_pill("stopping-close", close_window)];
+    if late {
+        buttons.push(pill(
             "stopping-again",
             "Check again",
             PRIMARY,
             SURFACE_LOWEST,
             again.clone(),
-        )
-    }));
+        ));
+    }
     let below = if late {
         concat!(
             "If it stays like this, restart your Mac and open ",
@@ -763,6 +766,43 @@ fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
     } else {
         format!("This can take up to {} seconds.", STOP_TIMEOUT.as_secs())
     };
+    waiting_page(
+        "stopping-icon",
+        "Your tabs are still ending",
+        [
+            concat!(
+                crate::names::app!(),
+                " was told to stop all tabs, and not all of their programs have ended yet."
+            ),
+            concat!(
+                crate::names::app!(),
+                " opens your tabs by itself when they have ended."
+            ),
+        ],
+        buttons,
+        &below,
+    )
+}
+
+fn close_pill(id: &str, close_window: &Action) -> V {
+    pill(
+        id,
+        "Close window",
+        SECONDARY_CONTAINER,
+        ON_SECONDARY_CONTAINER,
+        close_window.clone(),
+    )
+}
+
+/// A page that goes on by itself.
+fn waiting_page(
+    icon: &str,
+    heading: &str,
+    explanation: [&str; 2],
+    buttons: Vec<V>,
+    below: &str,
+) -> V {
+    let [first, second] = explanation.map(|words| text(words, 14., ON_SURFACE_VARIANT));
     let body = [
         group(
             "",
@@ -777,24 +817,26 @@ fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
                     .justify(Align::Center)
                     .background(SECONDARY_CONTAINER),
                 [symbol(
-                    "stopping-icon",
+                    icon,
                     MaterialSymbol::HourglassEmpty,
                     ON_SECONDARY_CONTAINER,
                 )],
             )],
         ),
-        medium("Your tabs are still ending", 22., ON_SURFACE),
-        explanation(concat!(
-            crate::names::app!(),
-            " was told to stop all tabs, and not all of their programs have ended yet."
-        )),
-        explanation(concat!(
-            crate::names::app!(),
-            " opens your tabs by itself when they have ended."
-        )),
+        medium(heading, 22., ON_SURFACE),
+        first,
+        second,
         inline(10., buttons),
-        text(&below, 12., ON_SURFACE_VARIANT),
+        text(below, 12., ON_SURFACE_VARIANT),
     ];
+    empty_window().children([group(
+        "",
+        Style::column().width(Length::Px(WIDTH)).gap(18.),
+        body,
+    )])
+}
+
+fn empty_window() -> V {
     View::new(
         Node::new(Role::Window, crate::names::APP)
             .id("window")
@@ -805,11 +847,62 @@ fn waiting_view(late: bool, close_window: &Action, again: &Action) -> V {
                     .justify(Align::Center),
             ),
     )
-    .children([group(
-        "",
-        Style::column().width(Length::Px(WIDTH)).gap(18.),
-        body,
-    )])
+}
+
+/// The window while `rustermd` has not said yet which tabs there are: empty
+/// for `quiet`, so that a normal start does not flicker, and then a page that
+/// says so. `shortcuts` are the only keys that it takes.
+pub(crate) fn no_answer_yet(
+    wake: impl Fn() + Send + Sync + 'static,
+    quiet: Duration,
+    shortcuts: impl Fn() -> Vec<Shortcut<Action>> + 'static,
+) -> WeaveApp {
+    WeaveApp::new(wake, move |cx| {
+        cx.title(crate::names::APP);
+        let close: Close = Rc::default();
+        let attached = Rc::clone(&close);
+        cx.attach_queue(move |queue: Queue<Action>| {
+            *attached.borrow_mut() = Some(Box::new(move || queue.close()));
+        });
+        cx.shortcuts(shortcuts);
+        let late = signal(false);
+        let (told, results) = cx.channel::<()>();
+        let waits = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(quiet);
+            told.send(());
+        });
+        if waits.is_err() {
+            late.1.set(true);
+        }
+        cx.receive(results, move |()| late.1.set(true));
+        let close_window = action(move || {
+            if let Some(close) = &*close.borrow() {
+                close();
+            }
+        });
+        move || {
+            if !late.0.get() {
+                return empty_window();
+            }
+            waiting_page(
+                "waiting-icon",
+                "Waiting for your tabs",
+                [
+                    concat!(
+                        crate::names::daemon!(),
+                        " runs your tabs in the background, and it has not answered yet."
+                    ),
+                    concat!(
+                        crate::names::app!(),
+                        " opens your tabs by itself when it answers. Until then nothing is \
+                         started or stopped."
+                    ),
+                ],
+                vec![close_pill("waiting-close", &close_window)],
+                "This can take up to 40 seconds.",
+            )
+        }
+    })
 }
 
 /// Why the window has no connection to rustermd.
@@ -1033,10 +1126,12 @@ mod tests {
         });
         let socket = std::env::temp_dir().join("rusterm-no-such-rustermd.sock");
         let harness = Harness::open(1280., 800., move |wake| {
+            let counts = Counts::look(&socket, None);
             app_with(
                 move || wake.wake(),
                 socket,
                 None,
+                counts,
                 move || seen.set(true),
                 check,
             )

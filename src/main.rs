@@ -14,6 +14,7 @@ use rusterm::daemon_client::DaemonClient;
 use rusterm::move_view::{self, Begin};
 use rusterm::old_install;
 use rusterm::window_args::{classify, Launch, WindowArgs};
+use rusterm::StartWindow;
 use surface_app::Runtime;
 use surface_platform::{Clipboard, HostConfig, HostError, Options};
 
@@ -267,17 +268,17 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
         let arrival = match begun {
             Begin::Window(moving) => {
                 let app = move_view::app(wake, &rusterm::names::CURRENT, *moving);
-                let runtime =
-                    Runtime::new(app).map_err(|error| HostError::new(error.to_string()))?;
+                let runtime = Runtime::new(StartWindow::from(app))
+                    .map_err(|error| HostError::new(error.to_string()))?;
                 return Ok(Rc::new(RefCell::new(runtime)));
             }
             Begin::Usual(arrival) => arrival,
             Begin::End(_) => None,
         };
         let app = if let Some(reason) = &arrival_failed {
-            rusterm::restart_failed_app(wake, reason.clone())
+            rusterm::restart_failed_app(wake, reason.clone()).into()
         } else if sample {
-            rusterm::app(wake, rusterm::Rusterm::default())
+            rusterm::app(wake, rusterm::Rusterm::default()).into()
         } else if smoke {
             rusterm::live_app_with_notifier(
                 wake,
@@ -286,12 +287,13 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
                 file,
                 std::sync::Arc::new(rusterm::notify::MacOsNotifier),
             )
+            .into()
         } else {
             if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
                 rusterm::use_context_folders(std::path::Path::new(&home));
             }
             rusterm::awake::hold_with(rusterm::awake::MacOs::default(), rusterm::awake::AFTER);
-            rusterm::live_app_after_move(
+            rusterm::open_window(
                 wake,
                 launch,
                 clipboard,
