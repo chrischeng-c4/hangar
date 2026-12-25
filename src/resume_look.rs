@@ -965,7 +965,7 @@ impl Rusterm {
     }
 
     /// Whether any tab waits for the disk, also a closed one.
-    fn waits_for_disk(&self) -> bool {
+    fn has_waiting_tabs(&self) -> bool {
         self.profiles.iter().any(|p| {
             let mut open = p.workspaces.iter().flat_map(|w| &w.sessions);
             let mut closed = p.closed_tabs.iter().map(|closed| &closed.session);
@@ -1062,7 +1062,7 @@ pub(crate) fn woken(shared: Shared, sessions: &Rc<Sessions>) {
     looked(shared, sessions);
     give_up_late(shared, sessions);
     shared.0.with(|h| {
-        if h.waits_for_disk() {
+        if h.has_waiting_tabs() {
             h.looks.look_again();
         }
     });
