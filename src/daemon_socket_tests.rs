@@ -248,11 +248,9 @@ fn a_subscriber_that_does_not_read_is_still_dropped() {
     assert_eq!(ok.trim(), line_of(&DaemonResponse::Ok));
 
     // It is on the list of rustermd a moment after the "ok".
+    wait_for("the subscriber", || real.state.has_subscriber());
     let news = "n".repeat(5 * SMALL);
-    wait_for("the news", || {
-        real.state.notify_auto_nudge_fired(7, news.clone(), 1);
-        waiting(conn.reader.get_ref()) > 0
-    });
+    real.state.notify_auto_nudge_fired(7, news, 1);
     // Nothing is read until rustermd hangs up. macOS then refuses a new limit.
     wait_for("the end", || conn.set_limit(PATIENCE).is_err());
     let mut rest = Vec::new();
