@@ -583,11 +583,17 @@ fn a_layout_without_ids_takes_them_from_the_file() {
             Some(control),
         )
     });
-    let status = serde_json::to_value(client.status().expect("status")).unwrap();
-    assert_eq!(
-        status["layout"]["workspaces"][0]["tabs"][1]["tab_id"],
-        json!(id)
-    );
+    // The window does not wait until rustermd has its layout (#352).
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let status = serde_json::to_value(client.status().expect("status")).unwrap();
+        let told = &status["layout"]["workspaces"][0]["tabs"][1]["tab_id"];
+        if *told == json!(id) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{told}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(gui);
     client.shutdown().expect("shutdown");
 }
@@ -627,7 +633,8 @@ fn the_id_survives_a_gui_that_attaches_to_the_daemon_again() {
     let (session, layout) = loop {
         first.draw();
         let found = held(&status());
-        if found.0.is_some() || Instant::now() > deadline {
+        // Neither for its layout (#352).
+        if (found.0.is_some() && found.1.is_some()) || Instant::now() > deadline {
             break found;
         }
         first.take_wake(Duration::from_millis(15));
