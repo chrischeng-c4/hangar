@@ -113,7 +113,7 @@ impl Loop {
         let (loop_state, socket) = (Arc::clone(&state), folder.socket());
         let stop = state.stop_signal().unwrap();
         thread::spawn(move || {
-            accept_loop(door, stop, loop_state, socket);
+            accept_loop(door, stop, loop_state, &socket);
             let _ = end.send(());
         });
         Self {
@@ -203,9 +203,10 @@ fn each_connection_wakes_rustermd() {
     running.stop();
 }
 
+type Error = fn(&Seen) -> &AtomicBool;
+
 /// Each error that can stay: of `accept`, and of the wait before it.
-const ERRORS: [(&str, fn(&Seen) -> &AtomicBool); 2] =
-    [("full", |seen| &seen.full), ("deaf", |seen| &seen.deaf)];
+const ERRORS: [(&str, Error); 2] = [("full", |seen| &seen.full), ("deaf", |seen| &seen.deaf)];
 
 #[test]
 fn an_error_that_stays_does_not_keep_the_loop_busy() {
@@ -214,7 +215,7 @@ fn an_error_that_stays_does_not_keep_the_loop_busy() {
     }
 }
 
-fn error_that_stays(name: &str, error: fn(&Seen) -> &AtomicBool) {
+fn error_that_stays(name: &str, error: Error) {
     let running = Loop::start(name);
     error(&running.seen).store(true, Ordering::SeqCst);
     // The first one ends a wait that had begun before.

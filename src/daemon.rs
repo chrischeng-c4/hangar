@@ -62,8 +62,8 @@ const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// is a limit and takes no memory by itself.
 const ANSWER_ROOM: libc::c_int = 2 * 1024 * 1024;
 /// How long the accept loop leaves its socket alone after an error, such as no
-/// more open files. macOS drops the connection for which there was no file, and
-/// those behind it wait meanwhile.
+/// more open files. macOS drops one waiting connection at each such try, so the
+/// others are kept longer this way.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Resolves the PTY daemon UDS socket path using `override_env` when non-empty,
@@ -1333,6 +1333,7 @@ impl DaemonServer {
 
         let stop = state.stop_signal()?;
         let listener = UnixListener::bind(&socket_path)?;
+        let bound = file_at(&socket_path);
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let _ = state.hive_socket.set(socket_path.clone());
@@ -1347,7 +1348,11 @@ impl DaemonServer {
         let accept_thread = thread::Builder::new()
             .name("rustermd-accept".into())
             .spawn(move || {
-                accept_loop(listener, stop, server_state, server_path);
+                accept_loop(listener, stop, server_state, &server_path);
+                // Another `rustermd` may have the path by now.
+                if file_at(&server_path) == bound {
+                    let _ = fs::remove_file(&server_path);
+                }
             })?;
 
         Ok(Self {
@@ -1388,6 +1393,12 @@ impl Drop for DaemonServer {
     }
 }
 
+/// Which file is at this path. A new one with the same name is another one.
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    let found = fs::symlink_metadata(path).ok()?;
+    Some((found.dev(), found.ino()))
+}
+
 /// Where the connections come from. The tests put a stand-in here that counts how
 /// often [`accept_loop`] looks.
 trait Door: AsRawFd + Sized {
@@ -1420,9 +1431,19 @@ fn wait_for_someone(door: &impl Door, stop: &UnixStream) -> io::Result<()> {
 
 /// Serves each connection on a thread of its own until a stop begins, which it
 /// hears at `stop`. `door` must not block. See `docs/window-and-rustermd.md`.
-fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socket_path: PathBuf) {
+fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socket_path: &Path) {
     while !state.is_shutting_down() {
-        match door.wait(&stop).and_then(|()| door.take()) {
+        match door.wait(&stop) {
+            Ok(()) => {}
+            // A signal.
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            // No memory in the kernel, for example. It would say so again at once.
+            Err(_) => {
+                thread::sleep(ACCEPT_PAUSE);
+                continue;
+            }
+        }
+        match door.take() {
             Ok(stream) => {
                 let _ = stream.set_nonblocking(false);
                 if state.is_shutting_down() {
@@ -1430,7 +1451,7 @@ fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socke
                 }
                 // Only a program of this user gets to the tabs.
                 let own = crate::peer::own_uid();
-                if crate::peer::check_peer(&stream, &socket_path, own).is_err() {
+                if crate::peer::check_peer(&stream, socket_path, own).is_err() {
                     continue;
                 }
                 let conn_state = Arc::clone(&state);
@@ -1440,18 +1461,13 @@ fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socke
                         handle_connection(stream, conn_state);
                     });
             }
-            // A signal, or it was the stop and nobody has connected.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) => {}
+            // It was the stop, and nobody has connected.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             // It would be there again at once, and this thread would only turn.
             Err(_) => thread::sleep(ACCEPT_PAUSE),
         }
     }
     state.shutdown();
-    let _ = fs::remove_file(&socket_path);
 }
 
 fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
