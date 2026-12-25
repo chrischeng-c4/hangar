@@ -289,6 +289,39 @@ fn an_old_daemon_that_is_prepared_and_does_not_say_so_is_let_go() {
     assert!(!ends, "the daemon still waits for the update");
 }
 
+/// Half an answer is not a no. It can have work, so nobody stops it.
+#[test]
+fn a_new_daemon_whose_answer_breaks_off_is_not_stopped() {
+    let handover = Handover::new("half", &["half-active-b", "mute-active-b"]);
+    let mut supervisor = Supervisor::default();
+    let state = handover.until_held(&mut supervisor, "mute-active-b");
+    assert_eq!(state, "Update pending");
+    assert_eq!(handover.starts(), "a plain, b candidate");
+    no_hurry();
+    handover.unset("half-active-b");
+    handover.unset("mute-active-b");
+    handover.until(&mut supervisor, "Synced");
+    assert_eq!(handover.starts(), "a plain, b candidate");
+}
+
+/// Without the file nobody can say who has the lock, and the old one lives.
+#[test]
+fn an_old_daemon_whose_lock_file_is_gone_is_still_waited_for() {
+    let handover = Handover::new("no-lock", &["slow-end-a"]);
+    let mut supervisor = Supervisor::default();
+    handover.until_held(&mut supervisor, "slow-end-a");
+    fs::remove_file(handover.run.join("daemon.lock")).unwrap();
+    // Each of them waits 2 s for an answer, so one that is started shows up.
+    for _ in 0..5 {
+        assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    }
+    assert_eq!(handover.starts(), "a plain");
+    no_hurry();
+    handover.unset("slow-end-a");
+    handover.until(&mut supervisor, "Synced");
+    assert_eq!(handover.starts(), "a plain, b candidate");
+}
+
 /// A no to `activate` says nothing about the Rush. It has no work, so it is
 /// stopped, and tried again later.
 #[test]
