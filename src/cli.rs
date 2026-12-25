@@ -194,7 +194,8 @@ fn execute_parsed<W: Write, E: Write>(
                 let _ = match topic {
                     HelpTopic::Main => write!(
                         stdout,
-                        "\nHIVE PREVIEW:\n  {CLI} pipeline <subcommand>    Submit and monitor local Hive workflows\n"
+                        "\nHIVE PREVIEW:\n  {CLI} pipeline <subcommand>    Submit and monitor local Hive workflows\n  \
+                         'pipeline' ends with 1 for each error, also when it is not known.\n"
                     ),
                     HelpTopic::Agent => {
                         write!(stdout, "\n{}", include_str!("../docs/agent-pipeline.md"))
@@ -2986,7 +2987,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  3  Not known: look before you try again. --json prints \"outcome\": \"unknown\"\n",
             "  'tty' passes on the code of its program, and uses 125 for its own errors.\n",
             "  'restart': 0 restarted, 1 waits for a yes in the window, 2 not started, 3 failed or\n",
-            "  not known. 'pipeline' ends with 1 for each error, also when it is not known.\n\n",
+            "  not known.\n\n",
             "ENVIRONMENT:\n",
             concat!("  ", crate::names::var_prefix!(), "TAB_ID     Stable UUID of the calling tab\n"),
             concat!("  ", crate::names::var_prefix!(), "SESSION_ID Numeric ID of the calling tab, independent of focus\n"),
