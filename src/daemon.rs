@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,11 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 pub const STOP_LIMIT: Duration = STOP_GRACE.saturating_add(Duration::from_secs(10));
 /// Read/write timeout for synchronous RPC connections.
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// How much of an answer the socket takes before the reader has read any of it.
+/// A screen of 200x60 is about 900 KB, and with the 8 KB that macOS gives by
+/// itself, each piece waits until the reader and this end had the processor. It
+/// is a limit and takes no memory by itself.
+const ANSWER_ROOM: libc::c_int = 2 * 1024 * 1024;
 
 /// Resolves the PTY daemon UDS socket path using `override_env` when non-empty,
 /// falling back to `/tmp/rusterm-pty-<euid>.sock`.
@@ -1407,6 +1413,7 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: P
     let mut reader = BufReader::new(stream);
     let mut writer = writer_stream;
     let mut line = String::new();
+    let mut has_room = false;
 
     loop {
         line.clear();
@@ -1451,6 +1458,12 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: P
             return;
         }
 
+        // Not for a subscription: it is dropped when it does not read, and with
+        // much room that would be noticed late.
+        if !has_room {
+            has_room = true;
+            make_room(&writer);
+        }
         let is_shutdown = matches!(req, DaemonRequest::Shutdown);
         let resp = dispatch_request(&state, req);
         if write_json_line(&mut writer, &resp).is_err() {
@@ -1812,6 +1825,23 @@ fn run_subscriber_loop(mut writer: UnixStream, state: Arc<DaemonState>) {
             sub.close();
             return;
         }
+    }
+}
+
+/// Gives the answers on this connection [`ANSWER_ROOM`]. When macOS refuses it,
+/// as when the other end is gone, they go in smaller pieces.
+fn make_room(stream: &UnixStream) {
+    let size: *const libc::c_int = &ANSWER_ROOM;
+    // SAFETY: the descriptor is open for as long as `stream`, and `size` points
+    // to a constant of the given length.
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            size.cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 }
 
