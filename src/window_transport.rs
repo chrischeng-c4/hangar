@@ -1262,35 +1262,60 @@ mod tests {
         (server, client, tab, seen)
     }
 
+    /// The next screen of the tab is due in a minute, so no test here depends
+    /// on how fast the machine is.
+    fn waits_long(tab: &WindowTransport) {
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut work = lock(&tab.readers.shared.work);
+        work.tabs.get_mut(&tab.id).unwrap().screen_at = Some(later);
+    }
+
+    /// Types `text` into the tab, and marks it when `rustermd` has it.
+    fn prints(client: &DaemonClient, tab: &WindowTransport, text: &str) {
+        client.write_user(tab.id, text.as_bytes()).unwrap();
+        until(text, || {
+            let lines = client.tail_lines(tab.id, 3).unwrap();
+            lines.concat().contains(text)
+        });
+        tab.readers.mark(tab.id);
+    }
+
     /// As in a tab that was just shown: the wheel and the pointer must not act
     /// on a screen that is a second old.
     #[test]
     fn a_window_that_is_seen_again_has_no_current_screen_until_it_is_read() {
         let (server, client, tab, seen) = covered("seen-again");
-        let prints = |text: &str| {
-            client.write_user(tab.id, text.as_bytes()).unwrap();
-            until(text, || {
-                client
-                    .tail_lines(tab.id, 3)
-                    .unwrap()
-                    .concat()
-                    .contains(text)
-            });
-            tab.readers.mark(tab.id);
+        waits_long(&tab);
+        prints(&client, &tab, "newest");
+        let quiet = || {
+            let work = lock(&tab.readers.shared.work);
+            !work.tabs[&tab.id].state_due && !work.tabs[&tab.id].state_asked
         };
-        let waits = || lock(&tab.readers.shared.work).tabs[&tab.id].screen_due;
-        // One of these comes right after a screen, so it has to wait.
-        let waited = (0..20).any(|n| {
-            prints(&format!("a{n}-"));
-            thread::sleep(Duration::from_millis(100));
-            waits()
-        });
-        assert!(waited, "each screen was read at once");
+        until("its state", quiet);
         assert!(tab.is_current(), "nobody looks, so nothing changes");
-        prints("last");
+        assert!(!tab.snapshot().text().contains("newest"), "it did not wait");
+        // No answer can be put in its place while this is held.
+        let screen = lock(&tab.mirror.screen);
         seen.set(true);
-        until("a current screen", || tab.is_current() && !waits());
-        assert!(tab.snapshot().text().contains("last"));
+        assert!(!tab.is_current(), "the old screen counts as current");
+        drop(screen);
+        until("a current screen", || tab.is_current());
+        assert!(tab.snapshot().text().contains("newest"));
+        server.shutdown();
+    }
+
+    /// By a command, for example. The wait was for the time before.
+    #[test]
+    fn a_tab_that_is_shown_in_a_covered_window_is_read_at_once() {
+        let (server, client, tab, _seen) = covered("shown-covered");
+        waits_long(&tab);
+        tab.set_shown(false);
+        prints(&client, &tab, "while-hidden");
+        assert!(!tab.snapshot().text().contains("while-hidden"));
+        tab.set_shown(true);
+        until("its screen", || {
+            tab.snapshot().text().contains("while-hidden")
+        });
         server.shutdown();
     }
 

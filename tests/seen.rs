@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rusterm::redraws::counts;
 use rusterm::seen::{self, Seen};
-use support::slow_app::{command, empty_home, grid, prompt, wait, App};
+use support::slow_app::{empty_home, grid, prompt, wait, App, PROMPT};
 use support::PATIENCE;
 use surface_app::{Key, KeyPress, Modifiers};
 
@@ -138,34 +138,6 @@ fn reports_that_nobody_can_see_do_not_wake_a_covered_window() {
 }
 
 #[test]
-fn a_tab_that_a_command_shows_in_a_covered_window_is_read_at_once() {
-    let (mut app, seen) = open("shows");
-    app.second_tab();
-    seen.set(false);
-    app.settle();
-    let times: Vec<Duration> = (0..3)
-        .map(|n| {
-            // The tab 1 is in view, and was read just now.
-            let text = format!("while-hidden-{n}");
-            app.print(0, &text);
-            let start = Instant::now();
-            command(&mut app.harness, "[", true);
-            wait(&mut app.harness, "the other tab", |h| {
-                grid(h, 0).contains(&text)
-            });
-            let took = start.elapsed();
-            command(&mut app.harness, "]", true);
-            app.settle();
-            took
-        })
-        .collect();
-    assert!(
-        times.iter().min() < Some(&Duration::from_millis(500)),
-        "{times:?}"
-    );
-}
-
-#[test]
 fn a_key_in_a_window_that_macos_wrongly_calls_covered_ends_the_wait() {
     let (mut app, seen) = open("key");
     seen.set(false);
@@ -182,16 +154,20 @@ fn a_covered_window_answers_commands_at_once_and_with_the_newest_text() {
     let (mut app, seen) = open("commands");
     seen.set(false);
     just_read(&mut app, "in-view");
-    let mut n = 0;
-    prompt("tab.read", || {
-        n += 1;
-        let line = format!("newer-{n}");
-        app.print(0, &line);
-        let told = app.call(
-            "tab.read",
-            serde_json::json!({ "session_id": 0, "lines": 5 }),
-        );
-        assert!(told.to_string().contains(&line), "{told}");
-    });
+    let times: Vec<Duration> = (0..3)
+        .map(|n| {
+            let line = format!("newer-{n}");
+            app.print(0, &line);
+            let start = Instant::now();
+            let told = app.call(
+                "tab.read",
+                serde_json::json!({ "session_id": 0, "lines": 5 }),
+            );
+            let took = start.elapsed();
+            assert!(told.to_string().contains(&line), "{told}");
+            took
+        })
+        .collect();
+    assert!(times.iter().min() < Some(&PROMPT), "tab.read: {times:?}");
     prompt("tab.list", || drop(app.ask("tab.list")));
 }

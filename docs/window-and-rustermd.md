@@ -63,10 +63,11 @@ The tab in view counts as shown also when the window is covered, minimized or on
 So while macOS says that no part of a window of the app is seen, **the screen of the tab in view is read at most once in a second**. `src/seen.rs` hears it from macOS (`NSApplication.occlusionState`) and tells the readers.
 
 - **The tab goes on to be the shown one.** Nothing else that asks which tab is shown changes: notices, the size, the keyboard, a tab that starts. Hiding the tab instead was rejected: a tab that starts waits for its screen, and would wait until somebody looks.
-- **Its state is not later than before.** The state reader takes it, as for a hidden tab. A change of the state wakes the window at once, so notices, the list of tabs and the hold against App Nap ([app-nap](app-nap.md)) are as quick as in a window that is seen. What only the Inspector shows waits, as for a [hidden tab](#frames-without-a-visible-change-234).
+- **Its state does not wait for its screen.** The state reader takes it, as for a hidden tab. A change of the state wakes the window at once, so notices, the list of tabs and the hold against App Nap ([app-nap](app-nap.md)) do not wait for the second to pass. The one state reader is shared with all hidden tabs: behind an answer of `rustermd` that is late, the state of the tab in view can be up to about one second later than in a window that is seen, and then comes with its screen. What only the Inspector shows waits, as for a [hidden tab](#frames-without-a-visible-change-234).
 - **`rustermd` does less too.** It announces output once until the screen is read, so a program that prints without a pause costs one screen in a second.
 - **When the window is seen again**, the screen is read at once. Until it is there, the last one is in view, at most a second older than it would have been, and the wheel and the pointer do nothing, as in a tab that was just shown.
 - A screen that was never read, and that of a tab that was just shown, do not wait.
+- **A shell that starts** can have an empty first screen. Its tab then shows "Starting this tab…" for up to a second longer. Keys, `tab send` and the resume line do not wait for the end of that: they go by the shell and by what Claude reports. Only the next group of pinned tabs starts up to a second later, and so does the answer to a held text that its conversation was not resumed.
 - `tab read` and `tab send` ask `rustermd` themselves and never see an old screen.
 - **A key or the wheel in the terminal**, or a click in a program that takes the mouse, shows that the window is in use. The tab is then read at full speed, whatever macOS says. What happens when a message of macOS is wrong or lost is in [app-nap](app-nap.md#when-macos-is-wrong-about-a-hidden-window).
 - Until macOS says something, the window counts as seen. A window without `rustermd` reads its screens as before.
@@ -82,7 +83,11 @@ Measured with an agent at work in the tab in view, window and `rustermd` togethe
 
 From the moment that the window is seen again until its newest screen is laid out it took 7 ms (143x41) and 32 ms (287x158) in the middle of 15 tries, and 82 ms at most.
 
-The build and the layout of a hidden window were left as they are. With 10 working tabs they take 0.2 % of a core, with 50 tabs 0.6 %, and the size of a terminal comes from the layout. `tests/wake_cost.rs` has the measurement.
+The build and the layout of a hidden window were left as they are. With 10 working tabs they take 0.2 % of a core, with 50 tabs 0.6 %, and the size of a terminal comes from the layout. `tests/wake_cost.rs` has the measurement. The numbers above are from its tests one by one, each in a process of its own, on a busy Mac:
+
+```text
+cargo test --release --test wake_cost -- --ignored --nocapture --test-threads=1 share_in_a_small_window
+```
 
 ### The first answer to the subscription (#322)
 

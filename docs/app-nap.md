@@ -31,7 +31,8 @@ While nobody sees the window it reads the screen of its tab in view once in a se
 
 - **No message at all:** the window counts as seen from its start, and nothing is slower than before.
 - **"Seen" never comes:** the window asks macOS again when it becomes the app in front. A key or the wheel in the terminal ends the wait too, and so does a click in a program that takes the mouse, whatever macOS says, until macOS says again that nobody sees the window.
-- **Until then** the tab in view is slow, not stopped: its screen is at most about one second old, and every command, its state and all notices are as quick as usual. A paste, a click that only selects text and a Run button do not end the wait.
+- **Until then** the tab in view is slow, not stopped: its screen is at most about one second old. Commands, its state and notices do not wait for that. A paste, a click that only selects text and a Run button do not end the wait.
+- **The wheel or a click can act on that old screen**, because it counts as current while nobody sees the window. When a program that takes the mouse has just ended, its mouse input can reach the shell. In a window that is seen again this cannot happen: its screen does not count as current until it is read.
 - **"Not seen" never comes:** the window works for nobody, as before #329.
 
 Any part of any window of the app counts, also a dialog. macOS counts them all together.

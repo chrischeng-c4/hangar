@@ -1,11 +1,14 @@
 //! What one wake of the window costs, with 100 made-up tabs (#329).
 //!
 //! It prints numbers and checks nothing. Nothing here opens a window, and
-//! nothing uses the GPU. Run it by name, in an optimized build:
+//! nothing uses the GPU. Run it in an optimized build and one test at a time:
+//! the time of a thread is that of all threads with its name in the process.
 //!
 //! ```text
-//! cargo test --release --test wake_cost -- --ignored --nocapture
+//! cargo test --release --test wake_cost -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! A name at the end runs one of them, for example `share_in_a_small_window`.
 //!
 //! It counts the processor time of the thread of the window, not the time on
 //! the clock: on a busy Mac the thread waits for its turn, and that is not the
