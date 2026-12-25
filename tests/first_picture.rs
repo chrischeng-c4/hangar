@@ -156,6 +156,10 @@ impl Host {
             self.draw();
         }
     }
+    /// The line of the cursor: equal lines of an earlier start are above it.
+    fn last_line(&self) -> String {
+        self.shown().trim_end().lines().last().unwrap_or_default().trim_end().to_owned()
+    }
     fn shown(&self) -> String {
         let dom = self.rt.dom();
         (0..60).find_map(|n| {
@@ -208,7 +212,10 @@ fn one_start() {
     let first = Instant::now();
     step!("FIRST PICTURE");
     host.draw();
-    while !host.shown().contains("ready") {
+    // The keys of the start before may have moved "ready" out of the view.
+    let new_tab = std::env::var("FP_FILE").unwrap().ends_with("tabs-0.json");
+    let there = |shown: String| if new_tab { shown.contains("ready") } else { !shown.trim().is_empty() };
+    while !there(host.shown()) {
         assert!(first.elapsed() < Duration::from_secs(60), "no text");
         host.serve(Duration::from_millis(20));
     }
@@ -229,7 +236,7 @@ fn one_start() {
         let pressed = Instant::now();
         host.rt.dispatch(Event::Text(c.to_string())).unwrap();
         let end = pressed + Duration::from_secs(20);
-        while !host.shown().lines().any(|l| l.trim_end() == typed) {
+        while host.last_line() != typed {
             assert!(Instant::now() < end, "no {typed}: {}", host.shown());
             host.serve(Duration::from_millis(5));
         }
