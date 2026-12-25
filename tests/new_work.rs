@@ -2,6 +2,9 @@
 //! runs the typed line with `/bin/sh`; `claude` is a script; `origin` is a
 //! folder. No network, no window, no real home folder.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -14,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::new_work::{self, Env, Request, Started};
 use serde_json::{json, Map, Value};
 
@@ -161,7 +165,7 @@ impl App {
                             shell
                                 .args(["-c", params["cmd"].as_str().expect("a line")])
                                 .current_dir(params["cwd"].as_str().expect("a folder"))
-                                .env_clear()
+                                .alone()
                                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                                 .env("HOME", &home)
                                 .env("OUT", &out)
@@ -775,7 +779,7 @@ fn a_tab_that_never_runs_the_line_times_out_and_starts_nothing_later() {
         .to_owned();
     let late = Command::new("/bin/sh")
         .args(["-c", &line])
-        .env_clear()
+        .alone()
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
@@ -991,7 +995,7 @@ fn program(world: &World, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(&world.main)
-        .env_clear()
+        .alone()
         .env("PATH", "/usr/bin:/bin")
         .env("TMPDIR", &env.temp)
         .env("RUSTERM_SOCKET", &world.app.socket)

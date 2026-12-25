@@ -19,6 +19,7 @@ use rusterm::transport::{
     default_control_socket_path, resolve_control_socket_path, InProcessTransport, SessionTransport,
 };
 use rusterm::Launch;
+use support::home::Alone;
 use support::{sh as support_sh, Window};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -32,7 +33,7 @@ fn sh_options(script: &str) -> SpawnOptions {
     let mut options = SpawnOptions::new("/bin/sh", "/")
         .args(["-c", script])
         .env("PATH", "/usr/bin:/bin");
-    options.inherit_env = false;
+    options.alone();
     options
 }
 
@@ -441,7 +442,7 @@ fn empty_control_input() {
     use rusterm::transport::{InProcessTransport, SessionTransport};
 
     let mut opts = SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "cat"]);
-    opts.inherit_env = false;
+    opts.alone();
     let term = Terminal::spawn(opts, || {}).unwrap();
     let tr = InProcessTransport::new(term);
     assert!(tr.terminal().pid() > 0);

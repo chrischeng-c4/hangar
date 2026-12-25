@@ -26,6 +26,7 @@ use rusterm::daemon_client::{DaemonClient, DaemonSessionTransport};
 use rusterm::terminal::{Position, SpawnOptions};
 use rusterm::transport::SessionTransport;
 use rusterm::Launch;
+use support::home::Alone;
 use support::{alive, pid_on, sh as support_sh, wait_until_gone, PATIENCE};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
@@ -46,7 +47,7 @@ fn sh_req(workspace: &str, script: &str) -> SpawnSessionRequest {
         .args(["-c", script])
         .env("PATH", "/usr/bin:/bin")
         .env("PS1", "$ ");
-    options.inherit_env = false;
+    options.alone();
     SpawnSessionRequest::from_options(workspace.to_owned(), options, false)
 }
 

@@ -60,6 +60,16 @@ fn open_dialog() -> Window {
     window
 }
 
+/// Makes the folders that come first by name in the home of these tests, the
+/// first one last.
+fn first_folders_in_home() -> [&'static str; 2] {
+    let names = ["a-folder", "B-folder"];
+    for name in names.iter().rev() {
+        std::fs::create_dir_all(home::home().join(name)).unwrap();
+    }
+    names
+}
+
 fn value(window: &Window, id: &str) -> String {
     let dom = window.runtime().dom();
     let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
@@ -164,6 +174,7 @@ fn error(window: &Window) -> Option<String> {
 
 #[test]
 fn the_button_opens_the_dialog_with_the_keyboard_in_folder() {
+    first_folders_in_home();
     let mut window = open_dialog();
     assert_eq!(focused(&window), Some(FOLDER));
     assert_eq!(value(&window, FOLDER), "");
@@ -270,21 +281,15 @@ fn hidden_folders_are_listed_only_for_a_typed_dot() {
 
 #[test]
 fn a_tilde_is_the_home_folder() {
-    let home = std::env::var("HOME").expect("a home folder");
-    let mut names: Vec<String> = std::fs::read_dir(&home)
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.') && !name.contains(char::is_control))
-        .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    let first = names.first().expect("a folder in the home folder");
+    let folders = first_folders_in_home();
 
     let mut window = open_dialog();
     window.type_text("~/");
     window.wait("the folders", |w| w.has("folder-row-0"));
-    assert_eq!(window.name("folder-row-0"), format!("~/{first}"));
+    for (row, folder) in folders.iter().enumerate() {
+        let shown = window.name(&format!("folder-row-{row}"));
+        assert_eq!(shown, format!("~/{folder}"));
+    }
 }
 
 #[test]
@@ -1079,23 +1084,9 @@ fn browse_button_picks_a_folder_updates_fields_lists_children_and_creates() {
 
 #[test]
 fn browse_button_formats_home_path_with_tilde_and_respects_edited_name() {
-    let home = std::fs::canonicalize(std::env::var_os("HOME").expect("HOME")).unwrap();
-    // Use an existing subfolder of HOME (no filesystem mutations inside HOME).
-    let sub = std::fs::read_dir(&home)
-        .unwrap()
-        .flatten()
-        .find(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| !name.starts_with('.'))
-        })
-        .expect("a subfolder in HOME");
-    let sub_path = sub.path();
-    let sub_name = sub.file_name().into_string().unwrap();
-
-    let picked = sub_path.clone();
+    let sub_name = "picked-in-home";
+    let picked = home::home().join(sub_name);
+    std::fs::create_dir_all(&picked).unwrap();
     let mut app = PickingHarness::open(move |_| Some(picked.clone()));
 
     // Edit Name first so picking a folder must preserve the user's custom name.

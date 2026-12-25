@@ -2,6 +2,9 @@
 //! from its own Claude folder. No `claude` is started: the shells are scripts
 //! that write the session file as it does, and echo what is typed.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 

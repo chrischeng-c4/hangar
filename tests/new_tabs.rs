@@ -873,10 +873,9 @@ fn a_tab_that_starts_is_saved_and_counted_by_the_quit_question() {
 }
 
 /// A window in which ⌘⇧T brings back a tab with a conversation.
-fn with_closed_conversation(tag: &str, folder: &Folder) -> App {
+fn with_closed_conversation(tag: &str, conversation: &str, folder: &Folder) -> App {
     empty_home();
     let file = folder.0.join("workspaces.json");
-    let conversation = "00000000-0000-4000-9000-0000000000aa";
     let state = json!({"version": 1, "selected": 0, "workspaces": [{
     "name": "home", "folder": folder.0, "selected": 0, "tabs": [
         {"tab_id": "00000000-0000-4000-8000-000000000001", "folder": folder.0},
@@ -947,7 +946,11 @@ fn with_the_search_bar_open_a_new_tab_gets_the_keyboard() {
 #[test]
 fn with_the_search_bar_open_a_reopened_conversation_gets_the_keyboard() {
     let folder = Folder::new();
-    let mut app = with_closed_conversation("new-find-back", &folder);
+    let mut app = with_closed_conversation(
+        "new-find-back",
+        "00000000-0000-4000-9000-0000000000aa",
+        &folder,
+    );
     command(&mut app.harness, "f", false);
     app.daemon.hold(&["spawn_session"], LATE);
     command(&mut app.harness, "t", true);
@@ -1006,7 +1009,11 @@ fn a_click_on_a_starting_tab_gives_its_field_the_keyboard() {
 #[test]
 fn a_reopened_conversation_takes_no_keys() {
     let folder = Folder::new();
-    let mut app = with_closed_conversation("new-resume", &folder);
+    let mut app = with_closed_conversation(
+        "new-resume",
+        "00000000-0000-4000-9000-0000000000bb",
+        &folder,
+    );
     app.daemon.hold(&["spawn_session"], LATE);
     command(&mut app.harness, "t", true);
     app.harness.draw();

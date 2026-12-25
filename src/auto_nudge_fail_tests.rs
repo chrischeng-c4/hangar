@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use super::*;
 use crate::daemon::{DaemonServer, SpawnSessionRequest};
+use crate::home::Alone;
 use crate::terminal::SpawnOptions;
 
 /// A wait this long only ends a hang.
@@ -44,7 +45,7 @@ impl Desk {
     fn new(name: &str, engine: AutoNudgeEngine) -> Self {
         let dir = PathBuf::from(format!("/tmp/hg-nudge-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("home")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
         let dir = fs::canonicalize(dir).unwrap();
         let daemon = DaemonServer::start(dir.join("sock")).unwrap();
         let config = AutoNudgeConfig {
@@ -88,12 +89,10 @@ impl Desk {
         let mut options = SpawnOptions::new("/bin/sh", &folder)
             .args(["-c", TURNS])
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.dir.join("home"))
-            .env("HISTFILE", "/dev/null")
             .env("GO", folder.join("go"))
             .env("TURNS", turns.to_string())
             .env("EDGE", "─".repeat(80));
-        options.inherit_env = false;
+        options.alone();
         let request = SpawnSessionRequest::from_options("w".into(), options, false);
         self.daemon.state().spawn_session(request).unwrap().id
     }

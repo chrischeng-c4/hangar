@@ -1,11 +1,15 @@
 //! Integration tests for Claude Code Auto-Ask nudge (`#36`, Stitch Screen `c63ede278bcb4b7792ba368670c0f8aa`).
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::auto_nudge::{attach_auto_nudge, AutoNudgeConfig, AutoNudgeNotice};
 use rusterm::claude_session::encode_project_dir;
 use rusterm::daemon::{DaemonEvent, DaemonServer, SpawnSessionRequest};
@@ -78,7 +82,7 @@ fn start_turn(
         .args(["-c", script])
         .env("PATH", "/usr/bin:/bin")
         .env("GO", go);
-    opts.inherit_env = false;
+    opts.alone();
     let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
     let id = daemon.state().spawn_session(req).unwrap().id;
     std::fs::write(go, "").unwrap();
