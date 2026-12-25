@@ -15,10 +15,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonPush, ProgramStatusReply, SessionInfo, DAEMON_PROTOCOL_VERSION};
-use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscription};
+use crate::daemon_client::{
+    line_in, DaemonClient, DaemonSessionTransport, Subscription, CLIENT_IO_TIMEOUT,
+};
 use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
-use crate::names::CLI;
+use crate::names::{CLI, DAEMON};
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
@@ -336,27 +338,42 @@ struct Listening {
 }
 
 impl Listener {
+    /// Returns at once: the window has no picture yet and must not wait. `pid`
+    /// is the `rustermd` whose tabs the window has.
     pub(crate) fn start(
         client: &Arc<DaemonClient>,
         readers: &Arc<Readers>,
+        pid: u32,
+        on_push: impl Fn(DaemonPush) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_within(client, readers, pid, CLIENT_IO_TIMEOUT, on_push)
+    }
+
+    /// `limit` is for the first answer to each subscription.
+    fn start_within(
+        client: &Arc<DaemonClient>,
+        readers: &Arc<Readers>,
+        pid: u32,
+        limit: Duration,
         on_push: impl Fn(DaemonPush) + Send + 'static,
     ) -> io::Result<Self> {
         let shared = Arc::<Listening>::default();
-        let first = client.open_subscription()?;
-        lock(&shared.now).0 = Some(first.stream()?);
-        let pid = client.hello(DAEMON_PROTOCOL_VERSION)?.daemon_pid;
         let (listening, client) = (Arc::clone(&shared), Arc::clone(client));
         let readers = Arc::clone(&readers.shared);
         thread::Builder::new()
             .name("rustermd-sub".into())
             .spawn(move || {
-                let mut next = Some(first);
-                while let Some(mut subscription) = next {
+                while let Some(mut subscription) =
+                    listening.subscribe(&client, &readers, pid, limit)
+                {
+                    let since = Instant::now();
                     if subscription.hear(&on_push) {
                         readers.ended.store(true, Ordering::Release);
                         return;
                     }
-                    next = listening.again(&client, &readers, pid);
+                    // One that ends at once each time must not keep this
+                    // thread busy.
+                    listening.pause(LATER.saturating_sub(since.elapsed()));
                 }
             })?;
         Ok(Self(shared))
@@ -379,39 +396,61 @@ impl Drop for Listener {
 }
 
 impl Listening {
-    /// Subscribes again, as soon as the same `rustermd` answers. `None` when
-    /// it is another one, whose tabs have the same numbers, or at the end.
-    fn again(&self, client: &DaemonClient, readers: &Shared, pid: u32) -> Option<Subscription> {
+    /// Subscribes, as soon as the same `rustermd` answers. `None` when it is
+    /// another one, whose tabs have the same numbers, or at the end.
+    fn subscribe(
+        &self,
+        client: &DaemonClient,
+        readers: &Shared,
+        pid: u32,
+        limit: Duration,
+    ) -> Option<Subscription> {
+        let mut said = false;
         loop {
             if lock(&self.now).1 {
                 return None;
             }
-            match client.hello(DAEMON_PROTOCOL_VERSION) {
+            let opened = match client.hello(DAEMON_PROTOCOL_VERSION) {
                 Ok(info) if info.daemon_pid != pid => {
                     readers.ended.store(true, Ordering::Release);
                     return None;
                 }
-                Ok(_) => {
-                    if let Ok(next) = client.open_subscription() {
-                        let mut now = lock(&self.now);
-                        if now.1 {
-                            return None;
-                        }
-                        now.0 = next.stream().ok();
-                        drop(now);
-                        // What changed meanwhile, nobody has said.
-                        readers.mark_all();
-                        return Some(next);
+                Ok(_) => client.open_subscription_within(limit),
+                Err(error) => {
+                    if daemon_gone(&error) {
+                        readers.lost.store(true, Ordering::Release);
                     }
+                    Err(error)
                 }
-                Err(error) if daemon_gone(&error) => readers.lost.store(true, Ordering::Release),
+            };
+            match opened {
+                Ok(next) => {
+                    let mut now = lock(&self.now);
+                    if now.1 {
+                        return None;
+                    }
+                    now.0 = next.stream().ok();
+                    drop(now);
+                    // What changed meanwhile, nobody has said.
+                    readers.mark_all();
+                    return Some(next);
+                }
+                // Not for each try: there is one every second.
+                Err(error) if !said => {
+                    said = true;
+                    eprintln!("{CLI}: no news of the tabs from {DAEMON}, trying again: {error}");
+                }
                 Err(_) => {}
             }
-            let now = lock(&self.now);
-            if !now.1 {
-                drop(self.changed.wait_timeout(now, LATER));
-            }
+            self.pause(LATER);
         }
+    }
+
+    /// Ends early when the window ends.
+    fn pause(&self, limit: Duration) {
+        let now = lock(&self.now);
+        let waited = self.changed.wait_timeout_while(now, limit, |now| !now.1);
+        drop(waited);
     }
 }
 
@@ -917,6 +956,10 @@ impl SessionTransport for WindowTransport {
 }
 
 #[cfg(test)]
+#[path = "subscription_tests.rs"]
+mod subscription_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::{DaemonServer, SpawnSessionRequest};
@@ -1189,12 +1232,13 @@ mod tests {
         let (server, client, readers, tab) = attached("again-shown");
         let id = tab.id;
         let push = Arc::clone(&readers);
-        let listener = Listener::start(&client, &readers, move |message| {
+        let listener = Listener::start(&client, &readers, std::process::id(), move |message| {
             if let DaemonPush::Wake { session_id } = message {
                 push.mark(session_id);
             }
         })
         .unwrap();
+        until("a subscription", || lock(&listener.0.now).0.is_some());
         let types = |live: &crate::live::Live, text: &str| {
             client.write_user(id, text.as_bytes()).unwrap();
             until(text, || live.transport().snapshot().text().contains(text));
@@ -1453,7 +1497,8 @@ mod tests {
     fn the_end_of_rustermd_is_known_without_a_question() {
         let (server, client, readers, tab) = attached("end");
         until("the first read", || lock(&tab.mirror.state).asked > 0);
-        let subscription = Listener::start(&client, &readers, |_| {}).unwrap();
+        let subscription = Listener::start(&client, &readers, std::process::id(), |_| {}).unwrap();
+        until("a subscription", || lock(&subscription.0.now).0.is_some());
         assert!(!readers.lost());
         server.shutdown();
         until("the end", || readers.lost());
