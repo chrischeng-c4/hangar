@@ -2773,6 +2773,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::home::Alone;
     use surface::Rect;
 
     fn raw_pointer(
@@ -2798,7 +2799,7 @@ mod tests {
             .args(["-c", script])
             .env("PATH", "/usr/bin:/bin")
             .size(cols, rows);
-        opts.inherit_env = false;
+        opts.alone();
         let (tx, rx) = mpsc::channel();
         let live = Live::start(0, opts, Clipboard::memory(), move |id| {
             let _ = tx.send(id);
@@ -3369,7 +3370,7 @@ mod tests {
     #[test]
     fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
         let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
-        options.inherit_env = false;
+        options.alone();
         let terminal = Terminal::spawn(options, || {}).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !terminal.snapshot().text().contains("ab ab") {
@@ -3433,7 +3434,7 @@ mod tests {
             .args(["-c", script])
             .size(40, 8);
         options.scrollback = 50;
-        options.inherit_env = false;
+        options.alone();
         let terminal = Terminal::spawn(options, || {}).unwrap();
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
