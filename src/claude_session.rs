@@ -116,8 +116,7 @@ impl Processes for Live {
         crate::folder::of_process(pid)
     }
     fn start(&self, pid: u32) -> Option<i64> {
-        // The system says 0 when it does not tell it.
-        process_start(pid).filter(|&start| start > 0)
+        starts_of(process_start)(pid)
     }
 }
 
