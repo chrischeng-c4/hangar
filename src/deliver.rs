@@ -96,6 +96,8 @@ pub enum Why {
     NotShown,
     QuestionCame,
     OtherInput,
+    /// The same behind the message, so an Enter there has sent it.
+    TypedBehind,
     StillThere,
     Ended,
     Gone,
@@ -144,6 +146,10 @@ impl Why {
                 "the input box does not hold exactly the message, so Enter was not pressed"
             }
             Self::OtherInput => "something else typed into the tab, so Enter was not pressed",
+            Self::TypedBehind => {
+                "something else typed into the tab behind the message, so Enter was not pressed; \
+                 the message may have been sent with that"
+            }
             Self::StillThere => "the message is still in the input box after Enter",
             Self::Ended => "the program has ended, or the tab was closed",
             Self::Gone => "the sender did not wait",
@@ -1413,17 +1419,40 @@ mod tests {
         assert!(tab.claude.question);
         assert!(tab.claude.sent.is_empty());
         assert!(!Why::QuestionCame.passes());
+        // Nobody else typed, so there was no Enter.
+        assert_eq!(outcome(Why::QuestionCame), Outcome::NotDone);
+        assert_eq!(outcome(Why::NotShown), Outcome::NotDone);
+    }
+
+    fn outcome(why: Why) -> Outcome {
+        not(why).not_sent().expect("a reason").1
+    }
+
+    /// It can be about the message, when the other keys had an Enter.
+    #[test]
+    fn a_question_behind_keys_of_another_client_leaves_it_open() {
+        let mut claude = FakeClaude::default();
+        claude.asks_after_paste = true;
+        let mut tab = Model::new(claude);
+        tab.other_after = Some(1);
+        assert_eq!(tab.send("hi"), not(Why::TypedBehind));
     }
 
     #[test]
     fn keys_of_another_client_stop_it_before_the_enter() {
-        for (draft, writes) in [("", 1), ("my draft", 2)] {
+        for (draft, writes, reason, known) in [
+            ("", 1, Why::TypedBehind, Outcome::Unknown),
+            ("my draft", 2, Why::TypedBehind, Outcome::Unknown),
+            // Before the message was typed.
+            ("my draft", 1, Why::OtherInput, Outcome::NotDone),
+        ] {
             let mut tab = Model::new(FakeClaude::with_draft(draft));
             tab.other_after = Some(writes);
             let Answer::Not { why, stashed } = tab.send("hi") else {
                 panic!("sent");
             };
-            assert_eq!((why, stashed), (Why::OtherInput, !draft.is_empty()));
+            assert_eq!((why, stashed), (reason, !draft.is_empty()));
+            assert_eq!(outcome(why), known);
             assert!(tab.claude.sent.is_empty());
         }
     }

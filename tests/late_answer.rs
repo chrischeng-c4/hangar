@@ -23,18 +23,21 @@ const SOON: Limits = Limits {
     window: LONG,
     still_waiting: LONG,
     caller: Duration::from_millis(300),
+    tool: Duration::from_millis(300),
 };
 /// The caller says soon that it still waits, and does not give up.
 const PATIENT: Limits = Limits {
     window: LONG,
     still_waiting: Duration::from_millis(50),
     caller: LONG,
+    tool: LONG,
 };
 /// Nothing is late.
 const PROMPT: Limits = Limits {
     window: LONG,
     still_waiting: LONG,
     caller: LONG,
+    tool: LONG,
 };
 
 /// A window that does with the first connection what the test says.
@@ -165,6 +168,22 @@ fn the_caller_waits_clearly_longer_than_the_window_needs() {
     // The shell of an agent often ends a command after 120 s.
     assert!(limits.caller <= Duration::from_secs(90));
     assert!(limits.still_waiting > limits.window && limits.still_waiting < limits.caller);
+    // Some clients of the tools give up after 60 s.
+    assert!(limits.tool >= limits.window + Duration::from_secs(19));
+    assert!(limits.tool <= Duration::from_secs(50));
+}
+
+/// Its client would give up before the limit of a command.
+#[test]
+fn a_tool_has_a_limit_of_its_own() {
+    let limits = Limits {
+        tool: Duration::from_millis(300),
+        ..PROMPT
+    };
+    let answer = tool(&StandIn::never().0, limits, "rusterm_open_tab", json!({}));
+    assert_eq!(answer["structuredContent"]["outcome"], "unknown");
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("did not answer in 0.3 s"), "{text}");
 }
 
 #[test]
@@ -382,6 +401,31 @@ fn the_texts_of_an_older_window_are_known() {
             "failed to write to terminal: the line of --cmd was not typed".to_owned(),
             3,
         ),
+        // The text can be there, and only the answer to it was lost.
+        (
+            "not sent: rustermd did not answer, so the message was not typed".to_owned(),
+            3,
+        ),
+        ("failed to write to terminal: broken pipe".to_owned(), 3),
+        // The command had begun.
+        (
+            "cannot start a thread: Resource temporarily unavailable".to_owned(),
+            3,
+        ),
+        // The keys behind the message can have had an Enter.
+        (
+            "not sent: something else typed into the tab, so Enter was not pressed".to_owned(),
+            3,
+        ),
+        (
+            "not sent: a question came up while the message was typed, so Enter was not pressed"
+                .to_owned(),
+            3,
+        ),
+        (
+            "not sent: the program waits for an answer of the user".to_owned(),
+            1,
+        ),
     ] {
         let window = StandIn::says(refused(&error, None));
         let ran = run(&window.0, PROMPT, &["tab", "send", "3", "text"]);
@@ -467,24 +511,42 @@ fn the_help_names_the_exit_codes() {
     let main = help_text(HelpTopic::Main);
     assert!(main.contains("EXIT CODES"), "{main}");
     assert!(main.contains("  3  Not known"), "{main}");
+    let codes = main.split("EXIT CODES").nth(1).unwrap();
+    let codes = codes.split("ENVIRONMENT").next().unwrap();
+    for other in ["'tty'", "'restart'", "'pipeline'"] {
+        assert!(codes.contains(other), "no {other}: {codes}");
+    }
     assert!(help_text(HelpTopic::Agent).contains("`3`: **not known.**"));
 }
 
 // The real window.
 
-/// The window gives up soon, its caller does not.
-const SHORT: Limits = Limits {
-    window: Duration::from_millis(1500),
-    still_waiting: LONG,
-    caller: LONG,
-};
-
+/// Its limit is long, for a busy computer. A test of the time-out ends it with
+/// [`time_is_up`], when the command is where the test wants it.
 fn window(tag: &str) -> App {
     empty_home();
-    use_limits(SHORT);
+    use_limits(PROMPT);
     let mut app = App::open(tag);
     app.settle();
     app
+}
+
+/// The time of the window is over, also for a command that has begun. Called
+/// on the thread that has opened the window.
+fn time_is_up() {
+    use_limits(Limits {
+        window: Duration::ZERO,
+        ..PROMPT
+    });
+}
+
+/// Serves the window until `rustermd` has got a request of this kind.
+fn until_asked(app: &mut App, op: &str, tab: Option<u64>, before: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked(op, tab) == before {
+        assert!(Instant::now() < deadline, "no {op}");
+        app.serve(Duration::from_millis(5));
+    }
 }
 
 type Asked = mpsc::Receiver<Ran>;
@@ -516,6 +578,7 @@ fn end(app: &mut App, asked: &Asked) -> Ran {
 #[test]
 fn the_answer_of_a_time_out_does_not_need_the_window_thread() {
     let app = window("still");
+    time_is_up();
     let asked = ask(&app, &["ws", "update", "0", "--name", "no"]);
     let ran = asked.recv_timeout(PATIENCE).expect("an answer");
     ran.is_not_done();
@@ -529,8 +592,11 @@ fn the_answer_of_a_time_out_does_not_need_the_window_thread() {
 #[test]
 fn a_text_on_its_way_is_not_known() {
     let mut app = window("on-its-way");
+    let before = app.daemon.asked("write_user", Some(0));
     app.daemon.hold(&["write_user"], LONG);
     let asked = ask(&app, &["tab", "send", "0", "text", "--json"]);
+    until_asked(&mut app, "write_user", Some(0), before);
+    time_is_up();
     let ran = end(&mut app, &asked);
     ran.is_unknown(&["may still be carried out", "`rusterm tab read"]);
     assert_eq!(ran.json()["outcome"], "unknown");
@@ -539,8 +605,11 @@ fn a_text_on_its_way_is_not_known() {
 #[test]
 fn a_tab_whose_shell_is_on_its_way_is_not_known() {
     let mut app = window("shell-on-its-way");
+    let before = app.daemon.asked("spawn_session", None);
     app.daemon.hold(&["spawn_session"], LONG);
     let asked = ask(&app, &["tab", "open", "--bg"]);
+    until_asked(&mut app, "spawn_session", None, before);
+    time_is_up();
     let ran = end(&mut app, &asked);
     ran.is_unknown(&["second tab", "`tab list`"]);
 }
@@ -553,11 +622,7 @@ fn lose_a_write(app: &mut App, tab: u64, args: &[&str]) -> Ran {
     app.daemon.hold(&["write_user"], LONG);
     app.daemon.cut("write_user", Cut::After);
     let asked = ask(app, args);
-    let deadline = Instant::now() + PATIENCE;
-    while app.daemon.asked("write_user", Some(tab)) == before {
-        assert!(Instant::now() < deadline, "nothing is written");
-        app.serve(Duration::from_millis(5));
-    }
+    until_asked(app, "write_user", Some(tab), before);
     app.direct.write_user(tab, b"o").expect("write");
     app.daemon.release();
     end(app, &asked)
@@ -633,7 +698,6 @@ fn a_worktree_without_a_tab_is_named() {
         assert!(git.status().expect("git").success(), "{args:?}");
     }
     let mut app = window("worktree-left");
-    use_limits(PROMPT);
     for _ in 0..2 {
         app.daemon.cut("spawn_session", Cut::Before);
     }

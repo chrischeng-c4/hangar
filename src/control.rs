@@ -38,6 +38,9 @@ pub struct Limits {
     pub still_waiting: Duration,
     /// The caller gives up.
     pub caller: Duration,
+    /// An MCP tool gives up. Some clients end a tool after 60 s themselves, and
+    /// then nobody hears that it is not known.
+    pub tool: Duration,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -47,20 +50,30 @@ pub const LIMITS: Limits = Limits {
     // work took up to 19 s in a program that macOS held back (#318). And the
     // shell of an agent often ends a command after 120 s.
     caller: Duration::from_secs(60),
+    tool: Duration::from_secs(45),
 };
 
+type SharedLimits = Arc<Mutex<Limits>>;
+
 thread_local! {
-    static OF_THIS_THREAD: std::cell::Cell<Limits> = const { std::cell::Cell::new(LIMITS) };
+    static OF_THIS_THREAD: SharedLimits = Arc::new(Mutex::new(LIMITS));
 }
 
-/// For tests: the limits of the callers and the windows of this thread.
+/// For tests: the limits of the callers and the windows of this thread, also
+/// for a command that has begun already.
 #[doc(hidden)]
 pub fn use_limits(limits: Limits) {
-    OF_THIS_THREAD.set(limits);
+    OF_THIS_THREAD.with(|shared| {
+        *shared.lock().unwrap_or_else(PoisonError::into_inner) = limits;
+    });
 }
 
 pub(crate) fn limits() -> Limits {
-    OF_THIS_THREAD.get()
+    OF_THIS_THREAD.with(read_limits)
+}
+
+fn read_limits(shared: &SharedLimits) -> Limits {
+    *shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How often a request looks whether its caller still waits.
@@ -354,7 +367,7 @@ impl ControlServer {
         let active_clients = Arc::new(AtomicUsize::new(0));
 
         let accept_shutdown = Arc::clone(&shutdown);
-        let limit = limits().window;
+        let limits = OF_THIS_THREAD.with(Arc::clone);
         let thread = thread::Builder::new()
             .name("rusterm-ctl-accept".to_owned())
             .spawn(move || {
@@ -364,7 +377,7 @@ impl ControlServer {
                     &dispatch,
                     &accept_shutdown,
                     &active_clients,
-                    limit,
+                    &limits,
                 );
             })
             .map_err(|err| {
@@ -440,7 +453,7 @@ fn accept_loop(
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &Arc<AtomicBool>,
     active_clients: &Arc<AtomicUsize>,
-    limit: Duration,
+    limits: &SharedLimits,
 ) {
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -496,6 +509,7 @@ fn accept_loop(
                     let dispatch = Arc::clone(dispatch);
                     let shutdown = Arc::clone(shutdown);
                     let active = Arc::clone(active_clients);
+                    let limits = Arc::clone(limits);
                     active.fetch_add(1, Ordering::AcqRel);
                     let spawned = thread::Builder::new()
                         .name("rusterm-ctl-client".to_owned())
@@ -507,7 +521,7 @@ fn accept_loop(
                                 }
                             }
                             let _guard = ActiveGuard(active);
-                            handle_client(stream, &dispatch, &shutdown, limit);
+                            handle_client(stream, &dispatch, &shutdown, &limits);
                         });
                     if spawned.is_err() {
                         active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -587,7 +601,7 @@ fn handle_client(
     stream: UnixStream,
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &AtomicBool,
-    limit: Duration,
+    limits: &SharedLimits,
 ) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
@@ -695,10 +709,11 @@ fn handle_client(
             }
         }
 
-        let end = Instant::now() + limit;
+        let start = Instant::now();
         let mut left_us = false;
         let response = loop {
-            let left = end.saturating_duration_since(Instant::now());
+            let limit = read_limits(limits).window;
+            let left = limit.saturating_sub(start.elapsed());
             match reply_rx.recv_timeout(left.min(LOOK_FOR_CALLER)) {
                 Ok(resp) => break resp.unless_known(call.outcome()),
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
@@ -944,6 +959,44 @@ mod tests {
         let nothing = "nothing was done";
         assert!(timed_out(true, nothing).contains("may still be carried out"));
         assert!(timed_out(false, nothing).contains(nothing));
+    }
+
+    /// What the window gets of a request that lay in the socket until `then`.
+    fn handed_on_after(then: impl FnOnce(UnixStream)) -> usize {
+        let (mut caller, stream) = UnixStream::pair().unwrap();
+        writeln!(caller, "{}", json!({"id": 1, "method": "tab.open"})).unwrap();
+        then(caller);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::clone(&count);
+        let dispatch: Arc<dyn Fn(ControlEnvelope) + Send + Sync> = Arc::new(move |env| {
+            counts.fetch_add(1, Ordering::SeqCst);
+            let _ = env.reply.send(ControlResponse::ok(json!(1), json!(true)));
+        });
+        let limits = Arc::new(Mutex::new(LIMITS));
+        handle_client(stream, &dispatch, &AtomicBool::new(false), &limits);
+        count.load(Ordering::SeqCst)
+    }
+
+    /// The window was held back, and its caller gave up in the meantime (#354).
+    #[test]
+    fn a_request_whose_caller_has_gone_does_not_reach_the_window() {
+        assert_eq!(handed_on_after(drop), 0);
+    }
+
+    /// As `nc -U` does it. The caller still reads.
+    #[test]
+    fn a_request_of_a_half_closed_caller_reaches_the_window() {
+        let mut open = None;
+        let count = handed_on_after(|caller| {
+            caller.shutdown(std::net::Shutdown::Write).unwrap();
+            open = Some(caller);
+        });
+        assert_eq!(count, 1);
+        let mut answer = String::new();
+        BufReader::new(open.unwrap())
+            .read_line(&mut answer)
+            .unwrap();
+        assert!(answer.contains("true"), "{answer}");
     }
 
     /// It closes only its writing side, so it can still read the answer.
