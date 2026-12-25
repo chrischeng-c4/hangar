@@ -32,8 +32,10 @@ For isolated edits, add `--worktree api-check --branch feat/api-check --base mai
 `rusterm wt new <name>` makes a new worktree and branch from the latest `origin/main`, opens a tab in it and starts Claude Code with a first task. It never reuses a folder or a branch. See [new-work.md](new-work.md).
 
 ```sh
-rusterm wt new fix-login --model sonnet --prompt-file task.md --bg --json
+rusterm wt new fix-login --model sonnet --effort medium --prompt-file task.md --bg --json
 ```
+
+`--effort` is `low`, `medium`, `high`, `xhigh` or `max`. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks.
 
 Write a task that stands on its own: the goal, the files, and what "done" means. Afterwards check the tab with `rusterm tab read <id>`.
 
