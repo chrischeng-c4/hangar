@@ -659,7 +659,8 @@ impl Rusterm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resume_guard::tests::{open, rusterm, tab};
+    use crate::resume_guard::tests::{open, rusterm, tab, Home};
+    use weave_desktop::testing::Harness;
 
     /// A new tab has no shell for a moment. Its profile is not empty (#174).
     #[test]
@@ -672,14 +673,13 @@ mod tests {
         assert!(rusterm(vec![new]).has_tabs_in_use());
     }
 
-    /// The disk is late (#298): the other tab does not have the conversation yet
-    /// that was seen in it, and the check of a start counts it all the same.
-    #[test]
-    fn the_check_of_a_start_knows_the_conversation_that_was_seen_in_another_tab() {
-        let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+    /// A tab with the conversation `own` starts, while the disk is late (#298):
+    /// another tab still has "own", and "y" was seen in it.
+    fn start_beside_a_late_look(own: &str) -> (Harness, std::rc::Rc<Sessions>, Rusterm) {
+        let (harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
         let mut other = tab(Some("own"), Some("x"));
         other.live = Some(77);
-        let mut starts = tab(Some("y"), None);
+        let mut starts = tab(Some(own), None);
         let binding = crate::profiles::Binding {
             profile_id: crate::profiles::DEFAULT.to_owned(),
             auth_source: starts.auth_source,
@@ -704,13 +704,35 @@ mod tests {
             resumed: None,
         };
         shown.session_changed(77, None, None, Some(&seen), false);
-        let own = &shown.workspaces[0].sessions[0].claude_session_id;
-        assert_eq!(own.as_deref(), Some("own"));
+        let first = &shown.workspaces[0].sessions[0].claude_session_id;
+        assert_eq!(first.as_deref(), Some("own"));
         shown.check_and_resume((0, 0, 1), &start, &sessions);
+        (harness, sessions, shown)
+    }
+
+    #[test]
+    fn the_check_of_a_start_knows_the_conversation_that_was_seen_in_another_tab() {
+        let (_harness, _sessions, shown) = start_beside_a_late_look("y");
         let Look::First { held, .. } = &shown.pending_resume[0].look else {
             panic!("it was asked already");
         };
         assert_eq!(Vec::from_iter(held), ["y"]);
+    }
+
+    /// The other tab gives it up when the disk answers: if the one that starts
+    /// did so too, no tab had it.
+    #[test]
+    fn a_tab_that_starts_keeps_the_conversation_that_another_one_is_leaving() {
+        let home = Home::new();
+        for id in ["own", "x", "y"] {
+            home.said(id);
+        }
+        let (_harness, sessions, mut shown) = start_beside_a_late_look("own");
+        let pending = std::mem::take(&mut shown.pending_resume);
+        shown.resume_confirmed(crate::resume_once::look(pending), &sessions);
+        let kept = &shown.workspaces[0].sessions[1];
+        let ids = [&kept.claude_session_id, &kept.waiting_claude_session_id];
+        assert!(ids.contains(&&Some("own".to_owned())), "{ids:?}");
     }
 
     #[test]

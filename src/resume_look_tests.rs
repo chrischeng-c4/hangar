@@ -9,7 +9,7 @@ use super::*;
 use crate::claude_scan::{Pass, ScanOutcome};
 use crate::claude_session::{for_process_tree_in, set_test_sessions_dir, ClaudeSessionInfo};
 use crate::profiles::{AuthSource, Binding, DEFAULT};
-use crate::resume_guard::tests::{both, first, ids, open, rusterm, tab, Home, Ids, PROFILE};
+use crate::resume_guard::tests::{after, both, first, ids, open, rusterm, tab, Home, Ids, PROFILE};
 use crate::resume_guard::transcripts_read_by_this_thread as reads;
 use crate::resume_notice::State;
 use crate::resume_once::{Found, Pending};
@@ -578,6 +578,44 @@ fn a_stop_without_an_answer_can_forget_the_first_of_three() {
     assert_eq!(saved_ids(&shown), both(Some("y"), Some("own")));
 }
 
+/// Whether an id of the first tab depends on the sign-in of its profile.
+fn wants_sign_in(shown: &Rusterm, seen: Option<&ClaudeSessionInfo>) -> bool {
+    let question = Question {
+        number: 0,
+        places: Places::current(),
+        profile: shown.profile.id.clone(),
+        ids: first(shown)
+            .waiting_claude_session_id
+            .iter()
+            .cloned()
+            .collect(),
+    };
+    let (sight, chains) = (shown.sight(None, None, seen, true), question.read());
+    let mut links = Links::of(&chains);
+    decide(&mut first(shown).clone(), &sight, &mut links, None, &|_| {
+        false
+    })
+    .wants_sign_in
+}
+
+/// The first answer can come before the user has signed in.
+#[test]
+fn the_sign_in_is_asked_again_while_the_taken_up_conversation_runs() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    let seen = Some(info("x", Some("x")));
+    assert!(wants_sign_in(&shown, seen.as_ref()));
+    let mut shown = after(shown, false, seen.clone());
+    shown.signed_in_answer(PROFILE.to_owned(), false);
+    assert!(wants_sign_in(&shown, seen.as_ref()));
+    assert!(!wants_sign_in(&shown, None));
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    assert!(!wants_sign_in(&shown, seen.as_ref()));
+}
+
 // ----- other ways to the ids of a tab ---------------------------------------------
 
 /// The Claude that the shell `live` of the window shows. The shell is real, and
@@ -696,6 +734,75 @@ fn a_press_in_another_tab_knows_the_conversation_that_was_seen() {
     assert_eq!(open(&shown), ["y"]);
     disk.catch_up(&mut shown);
     assert_eq!(open(&shown), ["y"]);
+}
+
+/// The list that offers conversations leaves out those of other tabs.
+#[test]
+fn a_conversation_that_was_seen_is_not_offered_in_another_tab() {
+    let home = Home::new();
+    chains(&home);
+    let mut shown = rusterm(vec![with_shell(Some("own"), Some("x")), tab(None, None)]);
+    let other = shown.workspaces[0].sessions[1].tab_id.clone();
+    let _disk = Disk::under(&mut shown);
+    happens(&mut shown, &Claude("y", None));
+    let open = crate::start_claude::open_elsewhere(&shown, &other);
+    assert_eq!(open, ["own", "x", "y"]);
+}
+
+/// A window in which nothing happens gets no wake, and the time of a change
+/// would never be over.
+#[test]
+fn a_change_that_waits_wakes_the_window_until_it_is_decided() {
+    let home = Home::new();
+    chains(&home);
+    for answers in [true, false] {
+        let tabs = vec![tab(Some("own"), Some("x"))];
+        let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let count = Rc::clone(&asked);
+        state
+            .1
+            .update(|h| h.looks.clock = Some(Box::new(move || count.set(count.get() + 1))));
+        runs(&home, &sessions, live, Some(info("y", None)));
+        see(state, &sessions, live);
+        assert!(asked.get() > 0, "nothing wakes the window");
+        for _ in 0..3 {
+            asked.set(0);
+            woken(state, &sessions);
+            assert!(asked.get() > 0, "nothing wakes the window again");
+        }
+        let want = if answers {
+            disk.answer(0);
+            both(Some("y"), Some("own"))
+        } else {
+            state.1.update(|h| {
+                let tab = &mut h.workspaces[0].sessions[0];
+                let change = tab.changes.list.front_mut().unwrap();
+                change.since = change.since.checked_sub(LONGEST).unwrap();
+            });
+            both(Some("y"), Some("x"))
+        };
+        asked.set(0);
+        woken(state, &sessions);
+        assert_eq!(state.0.with(|h| ids(first(h))), want);
+        assert_eq!(asked.get(), 0, "it is woken for nothing");
+    }
+}
+
+#[test]
+fn an_answer_ends_the_wait_for_it() {
+    let mailbox = Arc::<Mailbox>::default();
+    let from = Arc::clone(&mailbox);
+    let begun = move || {
+        std::thread::spawn(move || {
+            from.put(Answer {
+                number: 1,
+                chains: Chains::default(),
+            });
+        });
+    };
+    *lock(&mailbox.begun) = Some(Box::new(begun));
+    assert!(mailbox.wait(Instant::now() + Duration::from_secs(60)));
 }
 
 /// Its shell has ended, and the new one starts before the disk has answered:
@@ -966,21 +1073,17 @@ fn a_quit_waits_a_moment_for_the_disk() {
         let (_harness, state, sessions, live, disk) = live_window(&home, tabs);
         runs(&home, &sessions, live, Some(info("y", None)));
         see(state, &sessions, live);
-        let question = disk.asked.borrow_mut().remove(0);
-        let mailbox = Arc::clone(&disk.answers);
-        let reader = std::thread::spawn(move || {
-            if answers {
-                std::thread::sleep(Duration::from_millis(200));
-                mailbox.put(Answer {
-                    number: question.number,
-                    chains: question.read(),
-                });
-            }
-        });
+        if answers {
+            // The answer comes when the quit has begun to wait for it.
+            let question = disk.asked.borrow_mut().remove(0);
+            let (number, mailbox) = (question.number, Arc::clone(&disk.answers));
+            let chains = std::thread::spawn(move || question.read()).join().unwrap();
+            let answer = move || mailbox.put(Answer { number, chains });
+            *lock(&disk.answers.begun) = Some(Box::new(answer));
+        }
         let clock = Instant::now();
         crate::quit_detach(state, &sessions);
         let took = clock.elapsed();
-        reader.join().unwrap();
         assert!(took < Duration::from_secs(4), "{took:?}");
         let saved = state.0.with(saved_ids);
         if answers {

@@ -72,6 +72,9 @@ pub(crate) struct Answer {
 pub(crate) struct Mailbox {
     answers: Mutex<Vec<Answer>>,
     came: Condvar,
+    /// Called once when somebody begins to wait.
+    #[cfg(test)]
+    begun: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Mailbox {
@@ -86,6 +89,10 @@ impl Mailbox {
 
     /// Waits for an answer until `end`. Says whether there is one.
     fn wait(&self, end: Instant) -> bool {
+        #[cfg(test)]
+        if let Some(begun) = lock(&self.begun).take() {
+            begun();
+        }
         let left = end.saturating_duration_since(Instant::now());
         let answers = lock(&self.answers);
         let waited = self
@@ -312,6 +319,8 @@ pub(crate) struct Looks {
     stop: Option<(u64, Vec<SessionId>)>,
     /// When its look began.
     pub(crate) began: Option<Instant>,
+    /// Wakes the window again in a moment, whatever else happens in it.
+    pub(crate) clock: Option<Box<dyn Fn()>>,
 }
 
 impl Looks {
@@ -620,20 +629,6 @@ impl Rusterm {
             || tab.counted_resume.as_ref() != claude.and_then(|info| info.resumed.as_ref())
             || self.is_signed_in(&self.profile.id) && links.shows_waiting(tab, claude)
             || own.is_some_and(|own| links.shows(tab, own, claude))
-    }
-
-    /// Whether an id of the tab depends on the sign-in of its profile.
-    #[cfg(test)]
-    pub(crate) fn wants_sign_in(&self, tab: &Session, seen: Option<&ClaudeSessionInfo>) -> bool {
-        let question = Question {
-            number: 0,
-            places: Places::current(),
-            profile: self.profile.id.clone(),
-            ids: tab.waiting_claude_session_id.iter().cloned().collect(),
-        };
-        let (sight, chains) = (self.sight(None, None, seen, true), question.read());
-        let mut links = Links::of(&chains);
-        decide(&mut tab.clone(), &sight, &mut links, None, &|_| false).wants_sign_in
     }
 
     fn is_elsewhere_than(&self, tab_id: &str, id: &str) -> bool {
@@ -1041,6 +1036,11 @@ pub(crate) fn looked(shared: Shared, sessions: &Rc<Sessions>) {
         settle_all(shared, sessions);
     }
     go_on_with_stop(shared, sessions);
+}
+
+/// A wake of the looks: the disk has answered, or it is time to look again.
+pub(crate) fn woken(shared: Shared, sessions: &Rc<Sessions>) {
+    looked(shared, sessions);
 }
 
 /// Decides what has waited too long, and what can go on.
