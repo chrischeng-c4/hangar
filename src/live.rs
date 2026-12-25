@@ -268,6 +268,8 @@ struct Shown {
     held: Option<Held>,
     link: Found,
     look: LinkLook,
+    /// The text that an input method composes in this tab.
+    composition: Option<Composition>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
     /// [`Times::screens`] just before `snapshot` was taken.
@@ -308,6 +310,7 @@ impl Shown {
             held: None,
             link: Found::default(),
             look,
+            composition: None,
             redraws: 0,
             screens: 0,
         }
@@ -316,6 +319,24 @@ impl Shown {
     /// The row and column under a point from the top left of the grid.
     fn cell_under(&self, (x, y): (f32, f32)) -> (u16, u16) {
         cells::cell_at(&self.snapshot, self.cell, x, y)
+    }
+
+    /// The screen with the text that is being composed, if there is any.
+    fn composed(&self) -> Option<Composed> {
+        Some(Composed::over(
+            self.grid.as_ref()?,
+            self.composition.as_ref()?,
+            self.snapshot.cursor_cell.unwrap_or_default(),
+            self.snapshot.exit.is_some(),
+        ))
+    }
+
+    /// Whether text that is being composed is on a cell. What the program has
+    /// under it cannot be seen, so there is no link and nothing is opened.
+    fn is_composed_on(&self, (row, column): (u16, u16)) -> bool {
+        let column = u32::from(column);
+        self.composed()
+            .is_some_and(|composed| composed.covers(row.into(), column..column + 1))
     }
 
     /// The press that is on its way does nothing any more.
@@ -364,7 +385,8 @@ impl Shown {
         // A press for a selection or for the program is no click on a link, and
         // a click on an old screen opens nothing.
         let opens = matches!(self.gesture, None | Some(PointerGesture::CmdClick { .. }))
-            && self.look.transport.is_current();
+            && self.look.transport.is_current()
+            && !self.is_composed_on(self.cell_under(at));
         let link = opens
             .then(|| {
                 let (row, column) = self.cell_under(at);
@@ -536,8 +558,6 @@ pub(crate) struct Live {
     /// The view was moved since the user typed. The screen that shows it can
     /// be late.
     moved: Cell<bool>,
-    /// The text that an input method composes in this tab.
-    composition: RefCell<Option<Composition>>,
 }
 
 fn rgb(color: Color) -> (u8, u8, u8) {
@@ -745,7 +765,6 @@ impl Live {
             waker: RefCell::new(None),
             copies: RefCell::default(),
             moved: Cell::new(false),
-            composition: RefCell::default(),
         })
     }
 
@@ -2457,7 +2476,7 @@ impl Live {
         }
         let fill = Insets::all(0.);
         let mut children = Vec::new();
-        let composed = self.composed(&shown);
+        let composed = shown.composed();
         let grid = composed.as_ref().map(|composed| &composed.grid);
         if let Some(grid) = grid.or(shown.grid.as_ref()) {
             // The label is what a screen reader and a test read.
@@ -2623,20 +2642,7 @@ impl Live {
         .children([area])
     }
 
-    /// The screen with the text that is being composed, if there is any.
-    fn composed(&self, shown: &Shown) -> Option<Composed> {
-        let composition = self.composition.borrow();
-        let start = shown.snapshot.cursor_cell.unwrap_or_default();
-        Some(Composed::over(
-            shown.grid.as_ref()?,
-            composition.as_ref()?,
-            start,
-            shown.snapshot.exit.is_some(),
-        ))
-    }
-
-    /// Whether a ⌘ press is on text that is being composed. What the program
-    /// has under it cannot be seen, so it is not opened.
+    /// Whether a ⌘ press is on text that is being composed.
     fn command_press_on_composed(&self, input: PointerInput) -> bool {
         if input.phase != PointerPhase::Down
             || input.button != Some(PointerButton::Primary)
@@ -2645,15 +2651,10 @@ impl Live {
             return false;
         }
         let shown = self.shown.borrow();
-        let (row, column) = cells::cell_at(
-            &shown.snapshot,
-            shown.cell,
+        shown.is_composed_on(shown.cell_under((
             input.position.0 - input.bounds.x,
             input.position.1 - input.bounds.y,
-        );
-        let column = u32::from(column);
-        self.composed(&shown)
-            .is_some_and(|composed| composed.covers(row.into(), column..column + 1))
+        )))
     }
 
     /// The input method writes where the cursor is. Its value is always
@@ -2704,7 +2705,11 @@ impl Live {
         })
         .on_composition(move |composition| {
             let live = Rc::clone(&composing);
-            action(move || live.composition.borrow_mut().clone_from(&composition))
+            action(move || {
+                let mut shown = live.shown.borrow_mut();
+                shown.composition.clone_from(&composition);
+                shown.look_again();
+            })
         })
     }
 
