@@ -37,7 +37,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 **`key to picture`**: from a key to the first build of the view with another screen, asked for after everything before the key was done. `program` is the time until the program printed something, `reader` until the new screen was read from `rustermd`, `window` until the view was built with it. When the picture was there before the answer was heard, the picture counts, and `rustermd` ends when the program printed. A key that `rustermd` took late has both lines, unless the program printed something else meanwhile. A large `program` means that the program in the tab was slow, not Rusterm.
 
-**`tab to picture`**: from the change to a tab until the view was built with its current screen.
+**`tab to picture`**: from the change to a tab until the view was built with its current screen. A tab that resumes a conversation which was written less than 60 s before waits about 2 s first, on purpose (`WATCH` in `src/resume_guard.rs`), and that shows here as 2.2 to 2.6 s, nearly all under `window`: it is no stall.
 
 A stage for the frame itself, with `gpu` and `drawable`, follows with the hook of chrischeng-c4/surface#614.
 
