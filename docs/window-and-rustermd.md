@@ -127,10 +127,11 @@ The process id of the subscription comes from this answer too, so the window nev
 | Wait for a stop that has begun | 1.3 s |
 | Greeting, a pause of 0.5 s, and a second greeting | 20.5 s, and up to 10 s more when a `rustermd` has to be started |
 | Status, asked once | 10 s |
+| [The end of tabs that were closed before the last window ended](restart-window.md#closed-tabs-stay-closed-291), all together, only when there are any | 1 s |
 | The first `save_layout`, asked twice when the first fails | 20 s |
-| Sum | about 52 s, or 62 s with a start |
+| Sum | about 53 s, or 63 s with a start |
 
-A `rustermd` that does not answer at all gives the message after about 21 s, and one that freezes after the greeting after 10 s. One that freezes after the status holds the picture back for 20 s, and then the window has its tabs. The subscription is not in this sum any more. A picture before the answers is #352.
+A `rustermd` that does not answer at all gives the message after about 21 s, and one that freezes after the greeting after 10 s. One that freezes after the status holds the picture back for 20 s, or 21 s when there are closed tabs to end, and then the window has its tabs. The subscription is not in this sum any more. A picture before the answers is #352.
 
 ### What a screen that is late does
 
@@ -400,6 +401,7 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 | the transcripts of the conversations of a tab, to see [where they went on](#the-conversation-of-a-tab-298) | a tab that waits for a conversation shows another one | a thread, once for each new conversation | #298 |
 | `shutdown` | Stop all | worker | 4 |
 | `hello`, `status`, the first `save_layout` | start of the window | stay: before the first frame, see [how long that can take](#a-rustermd-that-greets-and-then-does-not-answer-322) | – |
+| `close_session` for tabs that were closed before the last window ended | start of the window | a thread; the window waits for it before the first frame, for 1 s at the most | #291 |
 | `subscribe`, with the `hello` before it | start of the window, a subscription that broke | the thread of the subscription | #322 |
 | `spawn_session` for saved tabs | start of the window | stays: before the first frame. #217 changes it. | – |
 
