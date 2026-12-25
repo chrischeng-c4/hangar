@@ -36,7 +36,19 @@ Two screen readers, so that the tab the user switches to is fetched also while t
 
 **Who owns a connection.** `DaemonClient` keeps a small pool. A request takes an idle connection or opens one, uses it alone, and puts it back after a complete answer. So two threads never wait for each other's answer. After an error or a timeout a connection is closed and never used again: a late answer on it could be taken for the answer to the next question. At most four idle connections are kept. An idle tab costs no thread and no connection. At most 24 writers have a request on its way at the same time; the others wait for their turn. One pair of threads and connections for each tab was rejected: a window with 137 tabs would need more files than the 256 that macOS gives an app ([open-files](open-files.md)).
 
-`rustermd` serves each connection on a thread of its own and does not change. The fix works with a `rustermd` that already runs, so no tab has to stop for it. The protocol stays as it is.
+`rustermd` serves each connection on a thread of its own and does not change for this. The fix works with a `rustermd` that already runs, so no tab has to stop for it. The protocol stays as it is.
+
+### How `rustermd` waits for a connection (#367)
+
+Every new connection begins here: the subscription, the status at the start of the window, the queue of a tab that has work again after a pause, and each `rusterm` command that asks `rustermd` itself. Before, `rustermd` looked for one every 15 ms, so each waited for up to 15 ms, and `rustermd` woke up 66 times in a second also when nobody was there.
+
+Now it sleeps until macOS says that somebody connects, or until it is told to stop. The control socket of the window does the same.
+
+- **A stop wakes it, whoever asks for it**: the request `shutdown`, SIGTERM and SIGINT, or the end of the server in a test. All of them go through `DaemonState::shutdown`, and that writes to a pair of sockets which the loop listens to. It does not need the path of the socket. Before, a stop connected to that path, and when the file was gone or belonged to another `rustermd` by then, the wake went nowhere or to the wrong one.
+- **An error that stays**, such as no more open files, does not keep the thread busy: it waits 100 ms (`ACCEPT_PAUSE`) before it tries again. macOS closes the connection for which there was no file. The one that asked sees the end of the connection and can try again, as before. Those behind it wait in the queue of the socket meanwhile, and are served when files are free again.
+- The start with the file of an earlier `rustermd`, the check of the user on the other end, and the removal of the socket file at the end are as they were.
+
+This is in `rustermd` alone, so the user has it after the next start of `rustermd`.
 
 ## Screens (part 1, first pull request)
 
@@ -447,6 +459,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
 - A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
+- `rustermd` does not look for connections while nobody connects, never looks in vain, waits after an error that stays, and a stop ends the loop without the socket file and leaves another `rustermd` at that path alone (`src/daemon_accept_tests.rs`, `tests/daemon_stop.rs`).
 - A screen is in the socket completely before anything of it is read, the window takes it in a few reads, readers that stop or leave hold nobody, a screen larger than the buffer arrives complete, and a subscriber that does not read is dropped (`src/daemon_socket_tests.rs`, which also has the measurement `measure_the_way_of_a_screen`).
 - The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
