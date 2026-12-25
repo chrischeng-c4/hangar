@@ -3129,6 +3129,15 @@ fn kept_at(file: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
     (file, control_socket)
 }
 
+/// The title of the window of a channel, with its tabs and before them.
+fn window_title(instance: &str) -> &'static str {
+    if instance == names::CLI_PREVIEW {
+        names::APP_PREVIEW
+    } else {
+        names::APP
+    }
+}
+
 /// The window that the answers of `rustermd` lead to.
 #[allow(clippy::too_many_arguments)]
 fn answered(
@@ -3838,11 +3847,7 @@ fn view_of(
             stop_check::flushed((state, set_state), &writing, answer);
         });
     }
-    cx.title(if instance_name() == crate::names::CLI_PREVIEW {
-        crate::names::APP_PREVIEW
-    } else {
-        crate::names::APP
-    });
+    cx.title(window_title(instance_name()));
     let focus_queue: FocusQueue = Rc::new(RefCell::new(None));
     let strip = state.with(|rusterm| rusterm.strip_ctl.clone());
     let reveal_queue = Rc::clone(&focus_queue);

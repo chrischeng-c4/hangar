@@ -346,6 +346,16 @@ mod tests {
         assert_eq!(words, "the question ended with an error");
     }
 
+    /// Both channels can be open, and nothing else tells them apart in the wait.
+    #[test]
+    fn a_preview_is_called_so_from_the_start() {
+        use crate::names::{APP, APP_PREVIEW, CLI_PREVIEW};
+        assert_eq!(crate::window_title(CLI_PREVIEW), APP_PREVIEW);
+        assert_eq!(crate::window_title(CLI), APP);
+        let page = page(|| {}, Rc::default());
+        assert_eq!(page.title(), crate::window_title(crate::instance_name()));
+    }
+
     /// The next window hears what the host told the first one.
     #[test]
     fn the_window_that_follows_knows_its_host() {

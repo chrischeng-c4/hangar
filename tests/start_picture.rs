@@ -222,7 +222,8 @@ fn the_window_closes_at_once_during_the_wait() {
         }
         nothing_was_done(&host, &daemon);
         drop(host);
-        assert!(start.elapsed() < AT_ONCE, "{:?}", start.elapsed());
+        // The question itself is held for much longer.
+        assert!(start.elapsed() < HELD / 9, "{:?}", start.elapsed());
     }
     // An answer that comes when the window is gone does nothing.
     daemon.release();

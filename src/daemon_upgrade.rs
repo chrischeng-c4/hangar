@@ -858,7 +858,7 @@ pub(crate) fn no_answer_yet(
     shortcuts: impl Fn() -> Vec<Shortcut<Action>> + 'static,
 ) -> WeaveApp {
     WeaveApp::new(wake, move |cx| {
-        cx.title(crate::names::APP);
+        cx.title(crate::window_title(crate::instance_name()));
         let close: Close = Rc::default();
         let attached = Rc::clone(&close);
         cx.attach_queue(move |queue: Queue<Action>| {

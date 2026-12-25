@@ -118,16 +118,16 @@ The questions of the start (is a stop under way, the greeting, the status) used 
 | Time | Picture |
 |---|---|
 | Up to 0.3 s | The empty window in its colour. A normal start ends here, so no text flickers. |
-| After that | "Waiting for your tabs", why there are none yet, that nothing is started or stopped, and "Close window". |
+| After that | "Waiting for your tabs", why there are none yet, that nothing is started or stopped, and "Close window". It says "up to 40 seconds": the 32 s or 42 s of the table above, rounded. |
 | When the answers are there | The tabs, or the page that says what is wrong. Nothing has to be clicked. |
 
-**What does not change.** The questions, their order and their limits are the same, and the outcomes too. Nothing is started and no layout is stored before the status has come: the thread hands over only what `rustermd` said, and the thread of the window makes the tabs from it. The control socket comes with the tabs too: a `rusterm` command that arrives during the wait finds no window, as before.
+**What does not change.** The questions, their order and their limits are the same, and the outcomes too. No tab is started and no layout is stored before the status has come. That is what the page means with "nothing is started or stopped": `rustermd` itself is started in this time when there is none. The thread hands over only what `rustermd` said, and the thread of the window makes the tabs from it. The control socket comes with the tabs too: a `rusterm` command that arrives during the wait finds no window, as before.
 
 **Input during the wait**
 
 - Close window, the close button of macOS and Quit work at once. No answer is waited for. A `rustermd` that the thread has started stays, as after each closed window.
 - ⌘, opens the app settings once the tabs are there. Pressed twice, it still opens them once. When another page comes first in the end (one of the pages of #322, or the report of the move from the old app), it does nothing.
-- Every other key, and typed text, is dropped. Nobody can see yet which tab would get it, so none of it is kept for a tab.
+- Tab and Enter work on the button of the page. Every other key, and typed text, is dropped. Nobody can see yet which tab would get it, so none of it is kept for a tab. What is pressed once the answers are there, while the tabs are being made, goes to the window with the tabs, as at each start.
 
 **A question that ends with a panic** counts as a `rustermd` that does not answer: nothing is started, and the page offers "Try again". When no thread can be started, the window asks by itself, as it did before.
 

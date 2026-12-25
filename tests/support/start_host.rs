@@ -15,7 +15,8 @@ use surface::{ExtendedDisplayList, TextMeasurer};
 use surface_app::{Event, Key, KeyPress, Modifiers, Runtime};
 use surface_platform::Clipboard;
 
-use super::PATIENCE;
+/// The longest any wait takes before its test fails.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 pub const SIZE: (f32, f32) = (1000., 600.);
 
