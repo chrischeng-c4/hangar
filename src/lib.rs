@@ -3021,7 +3021,8 @@ pub fn live_app_with_daemon_and_control(
     socket_path: PathBuf,
     control_socket: Option<PathBuf>,
 ) -> WeaveApp {
-    let found = match DaemonClient::connect(&socket_path).map(with_status) {
+    let asked = DaemonClient::connect(&socket_path);
+    let found = match asked.map(|client| with_status(client, file.as_deref())) {
         Ok(Ok(found)) => Some(found),
         Ok(Err(err)) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
             return silent(wake, &err);
@@ -3047,9 +3048,12 @@ type Found = (Arc<DaemonClient>, daemon::DaemonStatus);
 
 /// Asks for the tabs before there is a window. No answer does not mean that
 /// there are none: the window would start them all beside those that run.
-fn with_status(client: DaemonClient) -> std::io::Result<Found> {
-    let status = client.status_within(daemon_client::CLIENT_IO_TIMEOUT)?;
-    Ok((Arc::new(client), status))
+/// The closed tabs of the window before are ended first; `file` has its tabs.
+fn with_status(client: DaemonClient, file: Option<&Path>) -> std::io::Result<Found> {
+    let mut status = client.status_within(daemon_client::CLIENT_IO_TIMEOUT)?;
+    let client = Arc::new(client);
+    closed_tabs::end(&client, &mut status, file);
+    Ok((client, status))
 }
 
 /// The window for a `rustermd` that listens and does not answer.
@@ -3430,12 +3434,9 @@ fn window(
             .map(restart_window::tab_ids)
             .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
-        let mut status = found
+        let status = found
             .map(|(_, status)| status)
             .filter(|_| sessions.is_daemon_connected());
-        if let Some(status) = &mut status {
-            closed_tabs::end(status, kept.as_ref(), |ids| sessions.end_closed(ids));
-        }
         let mut rusterm = if let Some(status) = status.filter(|s| !s.sessions.is_empty()) {
             Rusterm::reattach_from_daemon(&status, &sessions, kept.as_ref())
         } else {

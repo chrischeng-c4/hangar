@@ -3,13 +3,18 @@
 //! for a tab that no list has (#291, docs/restart-window.md).
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::daemon::{DaemonLayout, DaemonStatus};
+use crate::daemon_client::DaemonClient;
+use crate::layouts::LAST_WORDS;
 use crate::live::SessionId;
-use crate::store::Saved;
+use crate::store::{self, Loaded};
 use crate::{restart_window, Rusterm};
 
 /// Where the snapshot names them. A `rustermd` that already runs keeps the
@@ -49,13 +54,20 @@ impl Rusterm {
     }
 }
 
-/// The closed tabs that the layout names and that no list has open.
-fn known_closed(layout: &DaemonLayout, kept: Option<&Saved>) -> BTreeSet<Closed> {
+/// The closed tabs that the layout names and that no list has open, also not
+/// the one in `file`.
+fn known_closed(layout: &DaemonLayout, file: Option<&Path>) -> BTreeSet<Closed> {
     let named = layout.snapshot.as_ref().and_then(|s| s.get(KEY)).cloned();
     let mut closed: BTreeSet<Closed> = named
         .and_then(|named| serde_json::from_value(named).ok())
         .unwrap_or_default();
-    let open = kept.map(restart_window::tab_ids).unwrap_or_default();
+    if closed.is_empty() {
+        return closed;
+    }
+    let open = match file.map(store::load) {
+        Some(Loaded::Saved(saved) | Loaded::Legacy(saved)) => restart_window::tab_ids(&saved),
+        _ => BTreeSet::new(),
+    };
     closed.retain(|closed| {
         let mut tabs = layout.workspaces.iter().flat_map(|w| &w.tabs);
         !open.contains(&closed.tab_id)
@@ -66,15 +78,14 @@ fn known_closed(layout: &DaemonLayout, kept: Option<&Saved>) -> BTreeSet<Closed>
     closed
 }
 
-/// Ends the terminals of the closed tabs and takes them out of `status`. `end`
-/// says which ones it ended. The others stay there, so that none runs unseen.
-pub(crate) fn end(
-    status: &mut DaemonStatus,
-    kept: Option<&Saved>,
-    end: impl FnOnce(Vec<SessionId>) -> Vec<SessionId>,
-) {
+/// Ends the terminals of the closed tabs and takes them out of `status`. Those
+/// that did not end in time stay there, so that none runs unseen.
+///
+/// This waits for up to [`LAST_WORDS`], so it is part of the question for the
+/// status, which the window asks on another thread.
+pub(crate) fn end(client: &Arc<DaemonClient>, status: &mut DaemonStatus, file: Option<&Path>) {
     let Some(layout) = &status.layout else { return };
-    let closed = known_closed(layout, kept);
+    let closed = known_closed(layout, file);
     let sessions = status.sessions.iter().filter(|session| {
         session.tab_id.clone().is_some_and(|tab_id| {
             closed.contains(&Closed {
@@ -87,6 +98,28 @@ pub(crate) fn end(
     if ids.is_empty() {
         return;
     }
-    let ended = end(ids);
+    let ended = end_in_time(client, ids);
     status.sessions.retain(|s| !ended.contains(&s.id));
+}
+
+/// Ends them one after the other up to the first error, and returns those that
+/// ended in time.
+fn end_in_time(client: &Arc<DaemonClient>, ids: Vec<SessionId>) -> Vec<SessionId> {
+    let client = Arc::clone(client);
+    let end = Instant::now() + LAST_WORDS;
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        for id in ids {
+            // One that is not ended in time is shown, so it must run on.
+            if Instant::now() >= end || client.close_session(id).is_err() || tell.send(id).is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut ended = Vec::new();
+    while let Ok(id) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        ended.push(id);
+    }
+    ended
 }

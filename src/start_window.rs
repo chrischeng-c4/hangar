@@ -53,7 +53,7 @@ pub(crate) fn ask(socket: &Path, file: Option<&Path>) -> Asked {
         std::thread::sleep(Duration::from_millis(500));
         connected = DaemonClient::connect_or_spawn(socket);
     }
-    let err = match connected.and_then(with_status) {
+    let err = match connected.and_then(|client| with_status(client, file)) {
         Ok(found) => return Asked::Found(found),
         Err(err) => err,
     };
