@@ -462,8 +462,8 @@ fn order_as_listed(workspaces: &mut [Workspace], sort: bool) -> u64 {
     clock
 }
 
-/// The settings of a tab that the file keeps: its pin, its name and its
-/// Auto-Ask override. Both start paths apply them, so a setting added to
+/// The settings of a tab that the file keeps: its pin, its name, its Auto-Ask
+/// override and the effort of its conversations. Both start paths apply them, so a setting added to
 /// `SavedTab` is added here once.
 fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
     session.pinned = saved.pinned;
@@ -478,6 +478,7 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .clone()
         .or_else(|| session.session_name.clone());
     session.features = saved.features;
+    session.efforts = effort::listed(&saved.claude_efforts, None);
 }
 
 /// The settings of a workspace that the file keeps: its folder for new tabs,
@@ -774,7 +775,7 @@ pub struct Session {
     /// The last session name the tab had, for Start Claude.
     former_name: Option<String>,
     /// The last known effort of each conversation that the tab holds (#384).
-    efforts: std::collections::BTreeMap<String, String>,
+    efforts: effort::Efforts,
     /// Only temporary interactive PTYs have a parent. Never persist them.
     tty_parent: Option<SessionId>,
     /// True while an auto-resumed `claude --resume <id>` is booting on startup,
@@ -2133,6 +2134,7 @@ impl Rusterm {
                 attached.claude_session_id = tab.claude_session_id.take();
                 attached.waiting_claude_session_id = tab.waiting_claude_session_id.take();
                 attached.resume_pending = tab.resume_pending;
+                attached.efforts = std::mem::take(&mut tab.efforts);
                 attached.session_name = tab.session_name.take();
                 attached.former_name = tab.former_name.take();
                 *tab = attached;
@@ -2377,7 +2379,13 @@ impl Rusterm {
                 .or(Some(session.status).filter(|status| *status != Status::Idle))
                 .map(|status| status_str(status).to_owned()),
             task_summary: session.task_summary.clone(),
-            claude_efforts: Default::default(),
+            claude_efforts: effort::listed(
+                &session.efforts,
+                Some(&[
+                    &session.claude_session_id,
+                    &session.waiting_claude_session_id,
+                ]),
+            ),
             features: session.features,
         };
         // The ids that wait for the disk are decided first, when they must be.
@@ -2497,8 +2505,9 @@ impl Rusterm {
         rusterm
     }
 
-    fn resume_command(binding: &Binding, id: &str) -> String {
-        format!("{} --resume {id}\r", binding.auth_source.claude_command())
+    fn resume_command(binding: &Binding, id: &str, effort: Option<&str>) -> String {
+        let line = format!("{} --resume {id}", binding.auth_source.claude_command());
+        format!("{}\r", effort::with(line, effort))
     }
 
     fn shown_live(&self) -> Option<SessionId> {
@@ -5073,6 +5082,7 @@ pub(crate) fn restore_closed_tab(
             s.claude_session_id = kept.claude_session_id;
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
             s.resume_pending = kept.resume_pending;
+            s.efforts = kept.efforts;
             let held_id = [&s.claude_session_id, &s.waiting_claude_session_id]
                 .iter()
                 .any(|id| id.is_some());

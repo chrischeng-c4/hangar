@@ -393,12 +393,9 @@ fn resume_asks_the_guard_again() {
 #[test]
 fn the_start_resumes_with_the_effort_of_the_conversation() {
     for (efforts, line) in [
-        (
-            &[("x", "medium")][..],
-            "claude --resume x --effort medium\r",
-        ),
-        (&[("z", "max")][..], "claude --resume x\r"),
-        (&[][..], "claude --resume x\r"),
+        (&[("x", "medium")][..], "claude --resume x --effort medium"),
+        (&[("z", "max")][..], "claude --resume x"),
+        (&[][..], "claude --resume x"),
     ] {
         let home = Home::new();
         home.said("x");
@@ -406,8 +403,15 @@ fn the_start_resumes_with_the_effort_of_the_conversation() {
         for (id, word) in efforts {
             tab.efforts.insert((*id).to_owned(), (*word).to_owned());
         }
-        let (.., log) = window(&home, vec![tab]);
-        wait_typed(&log, line);
+        let (_window, _state, _sessions, log) = window(&home, vec![tab]);
+        // The whole line, up to its end: a shell that is not yet raw makes a
+        // newline of the Enter.
+        let until = Instant::now() + Duration::from_secs(60);
+        while !typed(&log).ends_with(['\r', '\n']) {
+            assert!(Instant::now() < until, "{:?}", typed(&log));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(typed(&log).trim_end(), line);
     }
 }
 

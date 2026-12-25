@@ -616,7 +616,12 @@ impl Rusterm {
                     if !used && new.is_some() {
                         // The holder of the terminal looks once more whether
                         // the user typed, right before it types.
-                        let line = Self::resume_command(&wait.binding, &end);
+                        let effort = crate::effort::of(&tab.efforts, &[&end, &saved]);
+                        // The conversation keeps it under the id it goes on with.
+                        if let Some(effort) = effort {
+                            tab.efforts.insert(end.clone(), effort.to_owned());
+                        }
+                        let line = Self::resume_command(&wait.binding, &end, effort);
                         let (seq, tx) = (wait.input_seq, self.resume_tx.clone());
                         let told = Told::default();
                         let telling = Telling {

@@ -3319,6 +3319,10 @@ fn merge_tab(mine: &mut SavedTab, theirs: &SavedTab, newer: bool) -> Vec<String>
     if mine.features.is_default() {
         mine.features = theirs.features;
     }
+    for (id, level) in &theirs.claude_efforts {
+        let kept = mine.claude_efforts.entry(id.clone());
+        kept.or_insert_with(|| level.clone());
+    }
     if mine.auth_source.native() && !theirs.auth_source.native() {
         mine.auth_source = theirs.auth_source;
     }

@@ -896,6 +896,31 @@ enum Ask {
     Prune(HashSet<String>, Duration),
 }
 
+/// The last answer of a tab that is not inspected and whose status says
+/// nothing: it has the effort that a resume needs. No totals are read.
+#[derive(Default)]
+struct Glance {
+    version: Option<(PathBuf, u64, Option<SystemTime>)>,
+    answer: Option<Answer>,
+}
+
+impl Glance {
+    fn look(&mut self, path: Option<PathBuf>) -> Option<Answer> {
+        let version = path.and_then(version_of);
+        if version != self.version {
+            self.answer = version.as_ref().and_then(|(path, ..)| last_answer(path));
+            self.version = version;
+        }
+        self.answer.clone()
+    }
+}
+
+/// What changes when the file does.
+fn version_of(path: PathBuf) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = fs::symlink_metadata(&path).ok()?;
+    Some((path, meta.len(), meta.modified().ok()))
+}
+
 /// A conversation file as it was read last.
 #[derive(Default)]
 struct Talk {
@@ -908,10 +933,7 @@ struct Talk {
 impl Talk {
     /// Reads what changed, at most one step of the totals.
     fn look(&mut self, path: Option<PathBuf>) {
-        let version = path.and_then(|path| {
-            let meta = fs::symlink_metadata(&path).ok()?;
-            Some((path, meta.len(), meta.modified().ok()))
-        });
+        let version = path.and_then(version_of);
         if version == self.version && !self.more {
             return;
         }
@@ -974,6 +996,7 @@ fn work(
     let mut wants: Vec<Want> = Vec::new();
     let mut places = Transcripts::default();
     let mut talks: HashMap<(PathBuf, String), Talk> = HashMap::new();
+    let mut glances: HashMap<(PathBuf, String), Glance> = HashMap::new();
     let mut last = Found::new();
     let mut due = Instant::now();
     loop {
@@ -985,6 +1008,11 @@ fn work(
         match ask {
             Ok(Ask::Want(tabs)) => {
                 wants = tabs;
+                glances.retain(|(projects, id), _| {
+                    wants
+                        .iter()
+                        .any(|w| w.session_id == *id && w.projects == *projects)
+                });
                 // Another workspace may be shown for a moment only.
                 if talks.len() > KEPT_TALKS {
                     talks.retain(|(projects, id), _| {
@@ -1025,6 +1053,14 @@ fn work(
                     more |= talk.more;
                     usage.answer = talk.answer.clone();
                     usage.totals = talk.totals.totals();
+                } else if !usage
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.session_id == want.session_id && r.model.is_some())
+                {
+                    let key = (want.projects.clone(), want.session_id.clone());
+                    let path = places.place(&want.projects, &want.session_id);
+                    usage.answer = glances.entry(key).or_default().look(path);
                 }
                 (want.tab_id.clone(), usage)
             })

@@ -432,6 +432,7 @@ impl Rusterm {
             binding,
             places: Places::current(),
             typed: self.typed.clone(),
+            efforts: self.tab(tab_id)?.1.efforts.clone(),
         })
     }
 

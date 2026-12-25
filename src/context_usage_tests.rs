@@ -1347,7 +1347,7 @@ fn a_tab_that_is_not_inspected_and_has_no_status_has_its_last_answer() {
     let data = scratch("effort");
     let projects = data.join("projects");
     write(
-        &projects.join(format!("-work/{SESSION}.jsonl")),
+        projects.join(format!("-work/{SESSION}.jsonl")),
         &answer("a", (1, 10, 100, 5), false).replace(NO_MODEL, MODEL),
     );
     let (tx, rx) = std::sync::mpsc::channel();
