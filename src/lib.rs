@@ -3046,7 +3046,7 @@ pub fn live_app_with_daemon_and_control(
 /// A `rustermd`, and what it said of its tabs.
 type Found = (Arc<DaemonClient>, daemon::DaemonStatus);
 
-/// Asks for the tabs before there is a window. No answer does not mean that
+/// Asks for the tabs before the window makes any. No answer does not mean that
 /// there are none: the window would start them all beside those that run.
 /// The closed tabs of the window before are ended first; `file` has its tabs.
 fn with_status(client: DaemonClient, file: Option<&Path>) -> std::io::Result<Found> {
@@ -3417,7 +3417,7 @@ fn window(
             .with_record(record.as_ref())
             .with_undo_grace(undo_grace),
         );
-        // Read before the window is there, so it holds up no use of it.
+        // Read once, before the tabs are there. It is a small file.
         let has_file = file.is_some();
         let (kept, saver) = match file {
             Some(file) => keeper(file),

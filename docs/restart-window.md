@@ -169,6 +169,8 @@ The old window calls `request_restart` with injected dependencies: `confirm` (th
 
 The new window calls `new_window_starts` (only a `requested` marker with its own token), then `wait_for_old_window` (the old pid is gone, or its start time differs; after the timeout the marker is `failed`), then `attach_and_check` with the saved tab ids. A different id set, or an attach error, is `failed`; the window shows the reason. Success is `attached` with the tab count, and the CLI exits 0.
 
+A new window that is closed before it had its tabs, on [the page of the wait](window-and-rustermd.md#a-picture-before-the-answers-352) or on one that says why there are none, is `failed` too, with the reason *the window was closed before the tabs were there*. Without this the marker would stay `started` and refuse the next restart for 5 minutes. Only a window that is killed leaves it so.
+
 The old window's `Saver` stays alive until `started` (see section 1). A `failed` or `not_started` marker never blocks the next restart.
 
 Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.restart`), the ⌘Q third row and the App settings button in `dialog.rs`. They wait for the security fixes to merge.

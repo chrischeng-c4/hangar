@@ -18,7 +18,7 @@ use weave_desktop::{action, Action, WeaveApp};
 
 use crate::daemon_client::{self, DaemonClient};
 use crate::names::{CLI, DAEMON};
-use crate::{daemon_upgrade, peer, with_status, Found};
+use crate::{daemon_upgrade, peer, restart_window, with_status, Found};
 
 /// A start that takes no longer shows no text, only the empty window.
 pub(crate) const QUIET: Duration = Duration::from_millis(300);
@@ -196,6 +196,13 @@ impl StartWindow {
             }
         }
         self.before = Some(std::mem::replace(&mut self.app, app));
+    }
+}
+
+impl Drop for StartWindow {
+    /// Closed on the page of the wait, or on one that says why there are no tabs.
+    fn drop(&mut self) {
+        restart_window::window_is_gone();
     }
 }
 
