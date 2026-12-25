@@ -570,7 +570,14 @@ impl Drop for AutoNudgeHandle {
 /// Attaches the auto-nudge worker to a running `rustermd` [`DaemonState`].
 /// Transcript reads and classification run entirely off the UI thread.
 pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> AutoNudgeHandle {
-    let mut engine = AutoNudgeEngine::default();
+    attach(state, config, AutoNudgeEngine::default())
+}
+
+fn attach(
+    state: Arc<DaemonState>,
+    config: AutoNudgeConfig,
+    mut engine: AutoNudgeEngine,
+) -> AutoNudgeHandle {
     engine.set_enabled(config.enabled);
     engine.set_debounce(config.debounce);
     engine.set_prompt(config.prompt);
@@ -974,3 +981,7 @@ mod tests {
         drop(handle);
     }
 }
+
+#[cfg(test)]
+#[path = "auto_nudge_fail_tests.rs"]
+mod fail_tests;
