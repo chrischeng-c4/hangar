@@ -115,13 +115,17 @@ impl Daemon {
 
     /// Waits until `rustermd` has ended and its socket is gone.
     fn wait_for_end(&mut self) {
+        self.wait_for_the_process();
+        assert!(!self.socket.exists(), "the socket is left");
+    }
+
+    fn wait_for_the_process(&mut self) {
         let deadline = Instant::now() + PATIENCE;
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "rustermd did not end");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(self.child.wait().unwrap().success());
-        assert!(!self.socket.exists(), "the socket is left");
     }
 }
 
@@ -224,7 +228,7 @@ fn sigterm_ends_rustermd_without_its_socket_file() {
     other.set_nonblocking(true).unwrap();
     // SAFETY: the child of this test.
     unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
-    daemon.wait_for_end();
+    daemon.wait_for_the_process();
     assert!(other.accept().is_err(), "the other one was called");
     let reached = UnixStream::connect(&daemon.socket).and_then(|_| other.accept());
     assert!(reached.is_ok(), "its socket file is gone");
