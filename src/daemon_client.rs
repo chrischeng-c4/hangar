@@ -291,6 +291,9 @@ fn closed(error: &io::Error) -> bool {
 struct RpcConn {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    /// The process at the other end, once it has said so. It stays the same
+    /// for as long as the connection lasts.
+    pid: Option<u32>,
 }
 
 impl RpcConn {
@@ -302,6 +305,7 @@ impl RpcConn {
         Ok(Self {
             reader: BufReader::new(stream),
             writer,
+            pid: None,
         })
     }
 
@@ -388,6 +392,15 @@ impl RpcConn {
             Err(_) => serde_json::from_slice(&line),
         }
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
+/// Asks again when the connection has ended. It has ended at the other side
+/// too, so what `rustermd` got of it is carried out by now.
+fn twice(ask: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    match ask() {
+        Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
+        told => told,
     }
 }
 
@@ -673,13 +686,34 @@ impl DaemonClient {
     /// Sends a value that replaces the one before, and waits however long it
     /// takes: with an end, an old value could still arrive after a newer one.
     pub(crate) fn tell(&self, value: &DaemonRequest) -> io::Result<()> {
-        let ask = || self.ask_patiently(value, &mut |_| false).map(|_| ());
-        match ask() {
-            // The connection has ended at the other side too, so what
-            // rustermd got of it is carried out by now.
-            Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
-            told => told,
-        }
+        twice(|| self.ask_patiently(value, &mut |_| false).map(|_| ()))
+    }
+
+    /// [`Self::tell`], but only the `rustermd` that is the process `pid`.
+    /// Another one at the same socket gets nothing.
+    pub(crate) fn tell_only(&self, pid: u32, value: &DaemonRequest) -> io::Result<()> {
+        twice(|| {
+            let _turn = self.turn(&mut |_| false)?;
+            let mut conn = self.patient_conn()?;
+            if conn.pid.is_none() {
+                let hello = DaemonRequest::Hello {
+                    client_protocol: DAEMON_PROTOCOL_VERSION,
+                };
+                note_request(&hello);
+                // One that refuses the greeting is not the one that took it
+                // when the window began.
+                if let DaemonResponse::Hello(info) = conn.call_patiently(&hello, &mut |_| false)? {
+                    conn.pid = Some(info.daemon_pid);
+                }
+            }
+            if conn.pid != Some(pid) {
+                return Ok(());
+            }
+            note_request(value);
+            let resp = conn.call_patiently(value, &mut |_| false)?;
+            self.keep_patient(conn);
+            expect_ok(resp)
+        })
     }
 
     /// [`Self::spawn_until`] with the time limit of other requests.
@@ -769,13 +803,17 @@ impl DaemonClient {
         let _turn = self.turn(stop)?;
         let mut conn = self.patient_conn()?;
         let resp = conn.call_patiently(req, stop)?;
-        // The answer counts, whatever becomes of its connection.
-        if conn.set_limit(CLIENT_IO_TIMEOUT).is_ok() {
-            self.keep(conn);
-        }
+        self.keep_patient(conn);
         match resp {
             DaemonResponse::Error { message } => Err(io::Error::other(message)),
             resp => Ok(resp),
+        }
+    }
+
+    /// The answer counts, whatever becomes of its connection.
+    fn keep_patient(&self, conn: RpcConn) {
+        if conn.set_limit(CLIENT_IO_TIMEOUT).is_ok() {
+            self.keep(conn);
         }
     }
 

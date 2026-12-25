@@ -33,36 +33,35 @@ impl LastWords {
 
 /// The layout for the next window. One that `rustermd` has is not sent again.
 pub(crate) struct Layouts {
-    /// The one that was sent last, unless that failed, and whether `rustermd`
-    /// was gone then: what it had before counts no more.
-    last: Arc<Mutex<Option<(bool, DaemonLayout)>>>,
+    /// The one that was sent last, unless that failed.
+    last: Arc<Mutex<Option<DaemonLayout>>>,
     worker: Newest<DaemonLayout>,
 }
 
 impl Layouts {
-    pub(crate) fn new(client: Arc<DaemonClient>) -> Self {
-        let last = Arc::<Mutex<Option<(bool, DaemonLayout)>>>::default();
+    /// `pid` is the `rustermd` that has the tabs of the window.
+    pub(crate) fn new(client: Arc<DaemonClient>, pid: u32) -> Self {
+        let last = Arc::<Mutex<Option<DaemonLayout>>>::default();
         let sent = Arc::clone(&last);
         let worker = Newest::new(move |layout: DaemonLayout| {
             let request = DaemonRequest::SaveLayout {
                 layout: layout.clone(),
             };
-            if let Err(error) = client.tell(&request) {
+            if let Err(error) = client.tell_only(pid, &request) {
                 if !daemon_gone(&error) {
                     eprintln!("{CLI}: the state of the tabs is not in {DAEMON}: {error}");
                 }
-                lock(&sent).take_if(|(_, last)| *last == layout);
+                lock(&sent).take_if(|last| *last == layout);
             }
         });
         Self { last, worker }
     }
 
-    pub(crate) fn ask(&self, layout: DaemonLayout, gone: bool) {
-        let next = (gone, layout);
+    pub(crate) fn ask(&self, layout: DaemonLayout) {
         let mut last = lock(&self.last);
-        if last.as_ref() != Some(&next) {
-            self.worker.ask(next.1.clone());
-            *last = Some(next);
+        if last.as_ref() != Some(&layout) {
+            self.worker.ask(layout.clone());
+            *last = Some(layout);
         }
     }
 

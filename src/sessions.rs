@@ -578,7 +578,7 @@ impl Sessions {
                 readers,
                 _subscription: sub,
                 daemon_pid,
-                layouts: Layouts::new(layout_client),
+                layouts: Layouts::new(layout_client, daemon_pid),
                 nudges: Newest::new(move |(global, sessions)| {
                     let global = Some(global);
                     tell(
@@ -726,10 +726,11 @@ impl Sessions {
     }
 
     /// Keeps the layout in `rustermd` for the next window, if it does not have
-    /// it yet. Returns at once.
+    /// it yet. Another `rustermd` does not have these tabs, and keeps its own.
+    /// Returns at once.
     pub fn save_daemon_layout(&self, layout: DaemonLayout) {
-        if let Some(daemon) = &self.daemon {
-            daemon.layouts.ask(layout, daemon.readers.lost());
+        if let Some(daemon) = self.daemon.as_ref().filter(|d| !d.readers.ended()) {
+            daemon.layouts.ask(layout);
         }
     }
 
