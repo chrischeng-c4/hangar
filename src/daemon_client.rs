@@ -49,6 +49,9 @@ const LIST: Duration = Duration::from_secs(2);
 const PATIENT: usize = 24;
 /// The most connections that are kept while no request uses them.
 const IDLE_CONNECTIONS: usize = 4;
+/// The most that one read of an answer takes. A screen is about 1 MB. Each
+/// connection keeps this memory.
+const READ_SIZE: usize = 256 * 1024;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
@@ -303,7 +306,7 @@ impl RpcConn {
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let writer = stream.try_clone()?;
         Ok(Self {
-            reader: BufReader::new(stream),
+            reader: BufReader::with_capacity(READ_SIZE, stream),
             writer,
             pid: None,
         })

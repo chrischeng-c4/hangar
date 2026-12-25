@@ -879,3 +879,6 @@ fn measure_the_answer_with_a_screen() {
     server.shutdown();
     server.join();
 }
+
+#[path = "daemon_socket_tests.rs"]
+mod socket;
