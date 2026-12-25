@@ -398,15 +398,6 @@ impl RpcConn {
     }
 }
 
-/// Asks again when the connection has ended. It has ended at the other side
-/// too, so what `rustermd` got of it is carried out by now.
-fn twice(ask: impl Fn() -> io::Result<()>) -> io::Result<()> {
-    match ask() {
-        Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
-        told => told,
-    }
-}
-
 /// Handle to a background subscription reader thread. Dropping it closes the
 /// subscription UDS stream cleanly without affecting any daemon sessions.
 pub struct SubscriptionHandle {
@@ -688,14 +679,10 @@ impl DaemonClient {
 
     /// Sends a value that replaces the one before, and waits however long it
     /// takes: with an end, an old value could still arrive after a newer one.
-    pub(crate) fn tell(&self, value: &DaemonRequest) -> io::Result<()> {
-        twice(|| self.ask_patiently(value, &mut |_| false).map(|_| ()))
-    }
-
-    /// [`Self::tell`], but only the `rustermd` that is the process `pid`.
-    /// Another one at the same socket gets nothing.
+    /// Only the `rustermd` that is the process `pid` gets it. Another one at the
+    /// same socket gets nothing, and that is no error.
     pub(crate) fn tell_only(&self, pid: u32, value: &DaemonRequest) -> io::Result<()> {
-        twice(|| {
+        let ask = || {
             let _turn = self.turn(&mut |_| false)?;
             let mut conn = self.patient_conn()?;
             if conn.pid.is_none() {
@@ -716,7 +703,13 @@ impl DaemonClient {
             let resp = conn.call_patiently(value, &mut |_| false)?;
             self.keep_patient(conn);
             expect_ok(resp)
-        })
+        };
+        match ask() {
+            // The connection has ended at the other side too, so what
+            // rustermd got of it is carried out by now.
+            Err(error) if crate::window_transport::daemon_gone(&error) => ask(),
+            told => told,
+        }
     }
 
     /// [`Self::spawn_until`] with the time limit of other requests.

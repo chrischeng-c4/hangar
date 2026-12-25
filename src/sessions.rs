@@ -141,10 +141,11 @@ impl Drop for Sessions {
 
 const TABS: &str = "the state of the tabs is not in";
 
-/// A `rustermd` that is gone needs neither the layout nor the switches. `lost`
-/// begins the line that says why another one did not get it.
-fn tell(client: &DaemonClient, value: &DaemonRequest, lost: &str) {
-    if let Err(error) = client.tell(value) {
+/// Tells the `rustermd` that is the process `pid`. Another one has other tabs
+/// with the same numbers and is told nothing, and one that is gone needs no
+/// switches. `lost` begins the line that says why the right one did not get it.
+fn tell(client: &DaemonClient, pid: u32, value: &DaemonRequest, lost: &str) {
+    if let Err(error) = client.tell_only(pid, value) {
         if !crate::window_transport::daemon_gone(&error) {
             eprintln!("{CLI}: {lost} {DAEMON}: {error}");
         }
@@ -160,7 +161,7 @@ struct Switches {
 
 impl Switches {
     /// Each one is answered with [`Answer::Switched`].
-    fn new(client: Arc<DaemonClient>, answered: Sender<Answer>) -> Self {
+    fn new(client: Arc<DaemonClient>, pid: u32, answered: Sender<Answer>) -> Self {
         let waiting: Arc<Mutex<Vec<(u64, DaemonRequest)>>> = Arc::default();
         let all = Arc::clone(&waiting);
         let worker = Newest::new(move |()| loop {
@@ -170,7 +171,7 @@ impl Switches {
             }
             let (number, next) = waiting.remove(0);
             drop(waiting);
-            tell(&client, &next, "a telemetry switch did not reach");
+            tell(&client, pid, &next, "a telemetry switch did not reach");
             answered.send(Answer::Switched(number));
         });
         Self { waiting, worker }
@@ -573,7 +574,7 @@ impl Sessions {
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
-                switches: Switches::new(Arc::clone(&client), answered.clone()),
+                switches: Switches::new(Arc::clone(&client), daemon_pid, answered.clone()),
                 client,
                 readers,
                 _subscription: sub,
@@ -583,6 +584,7 @@ impl Sessions {
                     let global = Some(global);
                     tell(
                         &nudge_client,
+                        daemon_pid,
                         &DaemonRequest::SetAutoNudge { global, sessions },
                         TABS,
                     );
@@ -735,9 +737,10 @@ impl Sessions {
     }
 
     /// Syncs the resolved per-session Auto-Ask enabled state to `rustermd`.
+    /// Another one has other tabs with these numbers, and Auto-Ask types.
     /// Returns at once.
     pub fn sync_auto_nudge(&self, global: bool, sessions: Vec<(SessionId, bool)>) {
-        if let Some(daemon) = &self.daemon {
+        if let Some(daemon) = self.daemon.as_ref().filter(|d| !d.readers.ended()) {
             daemon.nudges.ask((global, sessions));
         }
     }
