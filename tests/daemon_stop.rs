@@ -3,6 +3,9 @@
 //! Each test starts the real program as a child process with its own `HOME`
 //! and socket, so no other `rustermd` of this Mac is touched.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -11,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
@@ -54,7 +58,7 @@ impl Daemon {
         let child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
-            .env_clear()
+            .alone()
             .env("HOME", &dir)
             .env("TMPDIR", &dir)
             .env("PATH", "/usr/bin:/bin")
@@ -95,7 +99,7 @@ impl Daemon {
         let mut options = SpawnOptions::new("/bin/sh", "/")
             .args(["-c", script, "sh", file.to_str().unwrap()])
             .env("PATH", "/usr/bin:/bin");
-        options.inherit_env = false;
+        options.alone();
         let request = SpawnSessionRequest::from_options("stop".into(), options, false);
         let id = self.client().spawn_session(request).unwrap().id;
         let deadline = Instant::now() + PATIENCE;
@@ -324,7 +328,7 @@ fn daemon_stop_of_the_command_line_returns_after_the_programs() {
     let stopped = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "stop", "--socket"])
         .arg(&daemon.socket)
-        .env_clear()
+        .alone()
         .env("HOME", &daemon.dir)
         .env("PATH", "/usr/bin:/bin")
         .output()
@@ -358,7 +362,7 @@ fn a_second_rustermd_cannot_start_while_the_first_stops() {
     let mut second = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "serve", "--socket"])
         .arg(&daemon.socket)
-        .env_clear()
+        .alone()
         .env("HOME", &daemon.dir)
         .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::null())

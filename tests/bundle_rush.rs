@@ -2,6 +2,9 @@
 //! `scripts/bundle-app.sh` and `scripts/package-dmg.sh` put into the app and
 //! check before they do. Stand-ins only: no network, no real home folder.
 
+#[path = "support/home.rs"]
+mod home;
+
 mod bundle_support;
 
 use bundle_support::{script, text, Stand};

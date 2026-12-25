@@ -723,6 +723,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::home::Alone;
     use std::cell::RefCell;
     #[derive(Default)]
     struct TestChain(RefCell<Option<(String, Vec<u8>)>>);
@@ -889,7 +890,7 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
                 std::env::temp_dir().join(format!("rusterm-clean-env-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.env_clear()
+            cmd.alone()
                 .env("HOME", &dir)
                 .env("RUSTERM_CLEAN_ENV_CHILD", "yes")
                 .env("PATH", "/usr/bin:/bin")
@@ -1011,7 +1012,7 @@ if [ "$key" = "x-api-key: fixture" ]; then printf 200; else printf 401; fi
             let dir = std::env::temp_dir().join(format!("rusterm-auth-env-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.env_clear()
+            cmd.alone()
                 .env("HOME", &dir)
                 .env("RUSTERM_AUTH_TEST_CHILD", "yes")
                 .env("PATH", "/usr/bin:/bin");

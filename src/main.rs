@@ -321,6 +321,10 @@ fn kept_file(window: &WindowArgs, home: Option<OsString>) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/home.rs"]
+mod home;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

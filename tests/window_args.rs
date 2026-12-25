@@ -1,5 +1,8 @@
 //! The real program with an unknown argument. It runs with its own `HOME` and
 //! its own sockets, so it can reach neither the user's data nor a running app.
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::thread;

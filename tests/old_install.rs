@@ -2,6 +2,9 @@
 //! stop are listed (docs/rename.md, 4.2). Every test has its own folders,
 //! sockets and process table: nothing of the Mac's installation is looked at.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;

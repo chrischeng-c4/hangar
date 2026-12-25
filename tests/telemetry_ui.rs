@@ -1,6 +1,9 @@
 //! Harness tests for the Rush Telemetry & Gate Control UI, Context Row, and
 //! fixed-slot topology virtualization.
 
+#[path = "support/home.rs"]
+mod home;
+
 use rusterm::rush_bridge::{FallbackTelemetry, FormTelemetry, SessionTelemetry, TelemetrySnapshot};
 use rusterm::sys_metrics::{MemoryPressure, SessionMetrics, SystemMetrics};
 use rusterm::Rusterm;

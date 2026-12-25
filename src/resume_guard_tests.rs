@@ -17,6 +17,7 @@ use super::test::{set_places, Fake};
 use super::*;
 use crate::claude_session::ClaudeSessionInfo;
 use crate::daemon::{DaemonStatus, SessionInfo};
+use crate::home::Alone;
 use crate::resume_notice::Kind;
 use crate::sessions::Sessions;
 use crate::start_claude::Click;
@@ -496,7 +497,7 @@ pub(crate) fn open(
                     };
                     let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
-                    options.inherit_env = false;
+                    options.alone();
                     if bin.join("prompt.sh").exists() {
                         options = options.args([bin.join("prompt.sh")]);
                     }

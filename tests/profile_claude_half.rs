@@ -2,6 +2,9 @@
 //! file that cannot be read keeps every conversation of its home from being
 //! resumed.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::time::{Duration, Instant};
 
 use rusterm::daemon::DaemonServer;

@@ -1,6 +1,9 @@
 //! The safety parts of `scripts/try-rename.sh`: what it cleans up, and which
 //! folders it uses. Only processes and files of the test are touched.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
@@ -171,9 +174,10 @@ fn the_script_also_ends_what_left_its_parent_in_the_trial_folder() {
 
 #[test]
 fn a_sweep_refuses_a_folder_that_is_no_temporary_folder() {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
-    for folder in [Path::new("/"), home.as_path(), Path::new("/private/tmp")] {
-        assert!(!sweep(folder).status.success(), "{}", folder.display());
+    // A home of nobody: with a mistake in the check, the sweep would end what
+    // works in the real one.
+    for folder in ["/", "/Users/nobody-has-this-name", "/private/tmp"] {
+        assert!(!sweep(Path::new(folder)).status.success(), "{folder}");
     }
 }
 
