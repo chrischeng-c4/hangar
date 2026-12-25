@@ -23,7 +23,7 @@ use crate::daemon::{DaemonLayout, DaemonPush, DaemonRequest, SessionInfo, SpawnS
 use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
-use crate::layouts::{LastWords, Layouts, LAST_WORDS};
+use crate::layouts::{LastWords, Layouts};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
@@ -867,34 +867,6 @@ impl Sessions {
             .into_iter()
             .filter(|live| live.exit().is_none())
             .count()
-    }
-
-    /// Ends the terminals of tabs that the window before this one had closed,
-    /// one after the other up to the first error, and returns those that ended
-    /// within [`LAST_WORDS`]. The first frame waits for this.
-    pub(crate) fn end_closed(&self, ids: Vec<SessionId>) -> Vec<SessionId> {
-        let Some(daemon) = &self.daemon else {
-            return Vec::new();
-        };
-        let client = Arc::clone(&daemon.client);
-        let end = Instant::now() + LAST_WORDS;
-        let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for id in ids {
-                // One that is not ended in time is shown, so it must run on.
-                if Instant::now() >= end
-                    || client.close_session(id).is_err()
-                    || tell.send(id).is_err()
-                {
-                    return;
-                }
-            }
-        });
-        let mut ended = Vec::new();
-        while let Ok(id) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            ended.push(id);
-        }
-        ended
     }
 
     /// Records which tab has the terminal `id`. `rustermd` knows only the tab

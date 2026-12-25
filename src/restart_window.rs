@@ -316,6 +316,24 @@ pub(crate) fn attach_on_arrival(
     check_attach(&dir, &token, saved, running)
 }
 
+/// The window of this process is gone. When a restart started it and it never
+/// had its tabs, that restart has failed: it must not hold up the next one.
+pub(crate) fn window_is_gone() {
+    let Some((dir, token)) = arrival() else {
+        return;
+    };
+    let waits =
+        |marker: &restart::Marker| marker.token == token && marker.state == restart::State::Started;
+    if restart::read_marker(&dir).as_ref().is_some_and(waits) {
+        let reason = "the window was closed before the tabs were there";
+        eprintln!("{CLI}: restart did not attach: {reason}");
+        let failed = restart::State::Failed;
+        if let Err(error) = restart::mark(&dir, &token, failed, Some(reason), 0) {
+            eprintln!("{CLI}: {error}");
+        }
+    }
+}
+
 fn check_attach(
     dir: &Path,
     token: &str,

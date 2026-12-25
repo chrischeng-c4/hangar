@@ -5,6 +5,8 @@
 
 #[path = "support/home.rs"]
 mod home;
+#[path = "support/start_host.rs"]
+mod start_host;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -4531,6 +4533,37 @@ fn the_report_keeps_the_keys_from_the_tabs_and_the_window_can_be_closed() {
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
     assert!(!has(&window, "settings-dialog"));
     drop(window);
+    server.shutdown();
+    server.join();
+}
+
+/// The same report after the page of the wait (#352): the lock of the move goes
+/// along, and what was pressed in the wait does not open the settings over it.
+#[test]
+fn the_report_comes_after_the_page_of_the_wait() {
+    let sim = Sim::new();
+    moved(&drive(&mut sim.mover()));
+    sim.mover().set_after(Some(After::Tabs)).unwrap();
+    let (log, down) = (Log::default(), Arc::default());
+    let Begin::Usual(Some(arrival)) = start(&sim, &log, &down) else {
+        panic!("no report");
+    };
+    let socket = sim.root.join("s/pty.sock");
+    let server = rusterm::daemon::DaemonServer::start(&socket).expect("a background program");
+    let mut shell = rusterm::terminal::SpawnOptions::new("/bin/sh", "/")
+        .args(["-c", "echo ready; exec cat"])
+        .env("PATH", "/usr/bin:/bin");
+    shell.alone();
+    let mut host = start_host::Host::open(socket, shell, Some(arrival));
+    assert_eq!(host.texts(), "", "the report did not wait");
+    host.command(",");
+    host.wait("report", |h| h.has("move-show"));
+    assert!(!host.has("app-settings-close"));
+    host.press("move-show");
+    host.wait("tab", |h| h.grid(0).contains("ready"));
+    host.serve_for(Duration::from_millis(300));
+    assert!(!host.has("app-settings-close"));
+    drop(host);
     server.shutdown();
     server.join();
 }

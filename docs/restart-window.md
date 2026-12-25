@@ -169,6 +169,8 @@ The old window calls `request_restart` with injected dependencies: `confirm` (th
 
 The new window calls `new_window_starts` (only a `requested` marker with its own token), then `wait_for_old_window` (the old pid is gone, or its start time differs; after the timeout the marker is `failed`), then `attach_and_check` with the saved tab ids. A different id set, or an attach error, is `failed`; the window shows the reason. Success is `attached` with the tab count, and the CLI exits 0.
 
+A new window that is closed before it had its tabs, on [the page of the wait](window-and-rustermd.md#a-picture-before-the-answers-352) or on one that says why there are none, is `failed` too, with the reason *the window was closed before the tabs were there*. Without this the marker would stay `started` and refuse the next restart for 5 minutes. Only a window that is killed leaves it so.
+
 The old window's `Saver` stays alive until `started` (see section 1). A `failed` or `not_started` marker never blocks the next restart.
 
 Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.restart`), the ⌘Q third row and the App settings button in `dialog.rs`. They wait for the security fixes to merge.
@@ -240,7 +242,7 @@ A tab closed with `⌘W` or `tab close` keeps its terminal for 60 s, so that `�
 - **A window that ends in order** ends the terminals of its closed tabs first. It waits for `rustermd` for 1 s at the most, together with the last layout and what was typed. When that `rustermd` has ended, it ends none: another one at the same socket has other tabs with the same numbers.
 - **A window that crashes, or a close that did not get out in time.** The snapshot in the layout names the closed tabs (`closed_tabs`), each with its tab id and the number of its terminal. The next window ends those terminals before it attaches the others. The names are in the snapshot, because a `rustermd` that already runs keeps the snapshot whole and drops a field of the layout that it does not know. An older window ignores them.
 - **Only what is known to be closed is ended.** Number and tab id of the terminal are both those of a closed tab, no tab of the layout has that terminal, and neither the layout nor the saved file has the tab open. The tab id alone is not enough: two terminals can have the same one, and only one of them was closed. Every other terminal that no list has is shown as before: one without a tab id, one that the CLI opened, all of them when there is no layout.
-- **Ending them has 1 s together** before the first frame, and stops at the first error. A closed tab whose terminal was not ended by then is shown, so nothing runs unseen.
+- **Ending them has 1 s together**, on [the thread that asks for the tabs](window-and-rustermd.md#a-picture-before-the-answers-352) and before they are shown, and stops at the first error. A closed tab whose terminal was not ended by then is shown, so nothing runs unseen.
 - **The list of closed tabs does not outlive the window.** After a restart `tab reopen` does not bring back a tab that was closed before it, also within the 60 s.
 - **The check of the restart** stays exact: the same tab ids as before. A closed tab is in neither set.
 

@@ -10,6 +10,7 @@ pub mod held;
 pub mod home;
 pub mod slow_app;
 pub mod slow_daemon;
+pub mod start_host;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
