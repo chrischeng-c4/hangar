@@ -138,7 +138,10 @@ fn a_new_tab_starts_while_the_first_layout_is_held() {
     let daemon = SlowDaemon::start("new");
     let direct = DaemonClient::connect(&daemon.direct).unwrap();
     daemon.hold(&["save_layout"], HELD);
-    let mut harness = opens_at_once(&daemon.socket);
+    // One window only: the held layout of a slow first one could arrive last.
+    // A window that waits for the layout takes 20 s.
+    let (mut harness, time) = open(&daemon.socket);
+    assert!(time < Duration::from_secs(10), "{time:?}");
     wait(&mut harness, "the first tab", |h| {
         grid(h, 0).contains("ready")
     });
