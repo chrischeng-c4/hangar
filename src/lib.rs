@@ -106,6 +106,7 @@ mod start_claude_tests;
 mod start_claude_view;
 #[doc(hidden)]
 pub mod start_on_show;
+mod start_window;
 pub mod statusline_tap;
 mod stop_check;
 mod store;
@@ -217,6 +218,7 @@ use rush_bridge::TelemetrySnapshot;
 use sessions::{Sessions, Tab};
 pub use sessions::{DEFAULT_UNDO_GRACE, MAX_CLOSED_TABS};
 pub use sort::SortOrder;
+pub use start_window::StartWindow;
 pub use store::{FeatureFlag, FeatureOverrides, GlobalFeatureFlags};
 use store::{Loaded, Saved, SavedDesk, SavedTab, SavedWorkspace, Saver};
 
@@ -3120,6 +3122,32 @@ pub fn live_app_after_move(
         DEFAULT_UNDO_GRACE,
         found,
     )
+}
+
+/// The window of a start as `main` opens it, with a control socket given by the
+/// caller.
+#[allow(clippy::too_many_arguments)]
+pub fn open_window_with_control(
+    wake: impl Fn() + Send + Sync + 'static,
+    launch: impl Fn() -> Result<Launch, String> + Send + Sync + 'static,
+    clipboard: Clipboard,
+    file: Option<PathBuf>,
+    notifier: Arc<dyn notify::Notifier>,
+    socket_path: PathBuf,
+    arrival: Option<Box<move_view::Arrival>>,
+    _control_socket: Option<PathBuf>,
+) -> StartWindow {
+    assert!(file.is_none(), "the control socket is not used yet");
+    live_app_after_move(
+        wake,
+        launch,
+        clipboard,
+        file,
+        notifier,
+        socket_path,
+        arrival,
+    )
+    .into()
 }
 
 /// The window that [`live_app_auto_daemon`] shows for a rustermd of another
