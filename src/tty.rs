@@ -212,14 +212,11 @@ pub(crate) fn finish(
         let binding = h.profile.binding();
         let ws = &mut h.workspaces[wi];
         let tab = ws.sessions.remove(ti);
-        if ti == ws.selected {
-            ws.selected = ws
-                .sessions
-                .iter()
-                .position(|s| s.live == tab.tty_parent)
-                .unwrap_or_else(|| ti.min(ws.sessions.len().saturating_sub(1)));
-        } else if ti < ws.selected {
-            ws.selected -= 1;
+        let mut others = ws.sessions.iter();
+        let parent = others.position(|s| s.live == tab.tty_parent);
+        match parent.filter(|_| ti == ws.selected) {
+            Some(parent) => ws.selected = parent,
+            None => ws.select_after_close(ti),
         }
         if ws.sessions.is_empty() {
             // It starts when it is shown.

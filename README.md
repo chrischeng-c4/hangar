@@ -183,6 +183,7 @@ rusterm tab open --worktree wt-probe --branch feat/probe --base main
   - Workspace 與分頁皆採嚴格分區不變量 `[Pinned: 0..pinned_count] | [Unpinned: pinned_count..len]`：Pinned 區永遠維持手動順序且防止誤關；Unpinned 區可選 `Manual`、`Status`（`Failed > Waiting > Running > Done > Idle`）、`Name`（自然數排序，如 `qa-5` < `qa-9` < `qa-10` < `qa-111`）或 `Recent`（依最近活動排序）。
   - 側欄頂部排序按鈕（`#workspace-sort`）切換 Workspace 排序，右鍵點選 Workspace 列可 Pin／Unpin、開啟設定、區內上移／下移或關閉；頂部列上下箭頭或 `⌘⇧↑` / `⌘⇧↓` 可在所屬分區內調整 Workspace 順序（移動 Unpinned 項目時自動切回 `Manual`）。
   - 分頁右鍵選單提供 Pin／Unpin、區內左移／右移與關閉；`⌘⇧←` / `⌘⇧→` 可在所屬分區內左右移動目前分頁；分頁清單下拉選單（`#tab-list`）頂部可為每個 Workspace 獨立切換 Tab 排序模式。
+  - **安靜的分頁會收起來**（[docs/quiet-tabs.md](docs/quiet-tabs.md)）：30 分鐘沒用、沒在工作、也不需要你處理的分頁，滿 5 個就從分頁列收進 `44 quiet` 按鈕。需要你處理或開始工作時會自己回到原位；失敗的、釘選的和目前的分頁不會收。分頁清單會分組，並可用 `Fold quiet tabs` 為每個 Workspace 關掉。
 - **關閉 workspace（`×` 按鈕）**：若該 workspace 沒有 `Running` 或 `Waiting` 的 session 會直接關閉；若有作用中 session，會跳出「Close workspace」確認對話框以免誤關。
 - **背景 macOS 通知**：當 `Rusterm.app` 位於背景（非作用中視窗），任何 session 轉為 `Waiting`（例如等待使用者回覆）或以非 0 結束代碼／signal 結束時，會發送 macOS Notification Center 通知與 Dock 提醒（每個 session 有 15 秒冷卻時間；`--sample` / `--smoke` 不啟用）。
 
@@ -255,8 +256,8 @@ shell 送的，它的紀錄要等下一個 OSC 133 A 或程式結束才移除。
 | `⌘⇧T` | 復原最近關閉的分頁（跨 workspace LIFO：60 秒內無損秒回原活體 PTY；超過 60 秒冷重開並自動 `claude --resume`） |
 | `⌘⌥T` | 開啟 Quick Tab Picker（自動探索 repo worktree／group 子 repo／資料夾，並可建立 sibling worktree） |
 | `⌘W` | 軟關閉目前分頁（關掉最後一個時自動開新 shell；可按 `⌘⇧T` 復原） |
-| `⌘←` `⌘→`、`⌘⇧[` `⌘⇧]` | 目前 workspace 的上一個、下一個分頁（頭尾相接） |
-| `⌘⇧←` `⌘⇧→` | 將目前分頁在所屬分區（Pinned 或 Unpinned）內左移／右移 |
+| `⌘←` `⌘→`、`⌘⇧[` `⌘⇧]` | 分頁列上的上一個、下一個分頁（頭尾相接，跳過收起來的） |
+| `⌘⇧←` `⌘⇧→` | 將目前分頁在所屬分區（Pinned 或 Unpinned）內左移／右移，越過分頁列上的下一個分頁 |
 | `⌘P` | 開啟／關閉跨 workspace 分頁搜尋面板（Go to tab；以 `↑` `↓` 選取、`Enter` 切換、`Esc` 或 `⌘P` 關閉） |
 | `⌘1`–`⌘9` | 側欄順序的第 1 到第 9 個 workspace；篩選中也按全部 workspace 計算，沒有那個編號就不動作 |
 | `⌘↑` `⌘↓` | 上一個、下一個 workspace |

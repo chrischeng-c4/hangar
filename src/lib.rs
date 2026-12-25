@@ -75,6 +75,12 @@ mod picker;
 mod profile_view;
 pub mod profiles;
 pub(crate) mod quick_tabs;
+pub mod quiet;
+mod quiet_list;
+#[cfg(test)]
+mod quiet_list_tests;
+#[cfg(test)]
+mod quiet_tests;
 pub mod redraws;
 mod restart;
 mod restart_claude;
@@ -432,8 +438,8 @@ fn order_as_listed(workspaces: &mut [Workspace], sort: bool) -> u64 {
     clock
 }
 
-/// The settings of a tab that the file keeps: its pin, its name and its
-/// Auto-Ask override. Both start paths apply them, so a setting added to
+/// The settings of a tab that the file keeps: its pin, its name, its Auto-Ask
+/// override and when the user last used it. Both start paths apply them, so a setting added to
 /// `SavedTab` is added here once.
 fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
     session.pinned = saved.pinned;
@@ -448,16 +454,19 @@ fn apply_saved_tab_settings(session: &mut Session, saved: &SavedTab) {
         .clone()
         .or_else(|| session.session_name.clone());
     session.features = saved.features;
+    session.last_used = saved.last_used;
 }
 
 /// The settings of a workspace that the file keeps: its folder for new tabs,
-/// its pin, its tab sort and its Auto-Ask override.
+/// its pin, its tab sort, its Auto-Ask override and how quiet tabs are shown.
 fn apply_saved_workspace_settings(workspace: &mut Workspace, saved: &SavedWorkspace) {
     workspace.folder.clone_from(&saved.folder);
     workspace.pinned = saved.pinned;
     workspace.tab_sort = saved.tab_sort;
     workspace.worktree_layout = saved.worktree_layout;
     workspace.features = saved.features;
+    workspace.keep_quiet_tabs = saved.keep_quiet_tabs;
+    workspace.quiet_open = saved.quiet_open;
 }
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
@@ -516,6 +525,7 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
 
 fn apply_started_session(slot: &mut Session, started: Session) {
     slot.live = started.live;
+    slot.start_failed = started.start_failed;
     slot.folder = started.folder;
     slot.path = started.path;
     slot.branch = started.branch;
@@ -714,6 +724,15 @@ pub struct Session {
     pub pinned: bool,
     /// Monotonic sequence number of this tab's most recent activity (select, open, status change).
     pub last_active_seq: u64,
+    /// When the user last used this tab, in seconds since 1970. A program never
+    /// changes it. `None` when that is not known.
+    pub(crate) last_used: Option<u64>,
+    /// The tab is quiet and folded away.
+    pub(crate) folded: bool,
+    /// The shell `live` could not start. `status` does not say it.
+    pub(crate) start_failed: bool,
+    /// It has finished since the user last showed it. Not saved.
+    pub(crate) new_result: bool,
     /// Active or restored Claude Code session ID for this tab, if any.
     pub claude_session_id: Option<String>,
     /// A conversation that was not resumed because it may still run. It is
@@ -771,6 +790,10 @@ impl Session {
             exit: None,
             pinned: false,
             last_active_seq: 0,
+            last_used: Some(quiet::now()),
+            folded: false,
+            start_failed: false,
+            new_result: false,
             claude_session_id: None,
             waiting_claude_session_id: None,
             session_name: None,
@@ -853,6 +876,10 @@ pub struct Workspace {
     pub tab_sort: SortOrder,
     /// Per-workspace feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
+    /// The user left the fold open in the list of all tabs.
+    pub(crate) quiet_open: bool,
+    /// The user wants no quiet tabs folded in this workspace.
+    pub(crate) keep_quiet_tabs: bool,
     /// Monotonic sequence number of this workspace's most recent activity.
     pub last_active_seq: u64,
 }
@@ -869,6 +896,8 @@ impl Workspace {
             pinned: false,
             tab_sort: SortOrder::Manual,
             features: FeatureOverrides::default(),
+            quiet_open: false,
+            keep_quiet_tabs: false,
             last_active_seq: 0,
         }
     }
@@ -1228,6 +1257,13 @@ pub struct Rusterm {
     pub(crate) workspace_sort_menu: bool,
     /// Monotonic counter bumped on workspace/tab selection, creation, and status changes.
     activity_clock: u64,
+    /// The tab that the user used last, by its id.
+    used_tab: Option<String>,
+    strip_hold: quiet::Hold,
+    /// The groups of the open list of all tabs, when tabs are folded.
+    tab_groups: Option<quiet_list::Groups>,
+    /// The open list has the switch `Fold quiet tabs`.
+    fold_switch: bool,
     /// The "Go to tab" (`⌘P`) modal, while it is open.
     picker: Option<picker::Picker>,
     /// Latest snapshot from `rush --daemon` (or sample data in `--sample`).
@@ -1336,6 +1372,10 @@ impl Rusterm {
             workspace_menu: None,
             workspace_sort_menu: false,
             activity_clock: 0,
+            used_tab: None,
+            strip_hold: quiet::Hold::default(),
+            tab_groups: None,
+            fold_switch: false,
             picker: None,
             telemetry: None,
             wanted: Default::default(),
@@ -1679,19 +1719,14 @@ impl Rusterm {
 
     /// Removes a tab of the current workspace. Pinned tabs cannot be closed
     /// directly and return `None`. The selected tab stays selected; when it is
-    /// the removed one, the tab that takes its place is.
+    /// the removed one, the next tab of the strip is.
     pub fn close_session(&mut self, index: usize) -> Option<Session> {
         let workspace = self.current_mut()?;
         if index >= workspace.sessions.len() || workspace.sessions[index].pinned {
             return None;
         }
         let session = workspace.sessions.remove(index);
-        if index < workspace.selected {
-            workspace.selected -= 1;
-        }
-        workspace.selected = workspace
-            .selected
-            .min(workspace.sessions.len().saturating_sub(1));
+        workspace.select_after_close(index);
         Some(session)
     }
 
@@ -1726,7 +1761,9 @@ impl Rusterm {
     /// Pushes a closed tab onto the LIFO reopen stack (capped at
     /// [`MAX_CLOSED_TABS`]). Returns the evicted oldest entry's live
     /// `SessionId`, if any, so the caller can hard-close its parked PTY.
-    fn push_closed_tab(&mut self, entry: ClosedTab) -> Option<SessionId> {
+    fn push_closed_tab(&mut self, mut entry: ClosedTab) -> Option<SessionId> {
+        // It comes back into the strip, where it is seen.
+        entry.session.folded = false;
         let evicted = if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.remove(0).session.live
         } else {
@@ -2008,6 +2045,7 @@ impl Rusterm {
                 attached.tab_id.clone_from(&tab.tab_id);
                 attached.last_active_seq = tab.last_active_seq;
                 attached.pinned = tab.pinned;
+                attached.keep_use_of(tab);
                 attached.features = tab.features;
                 attached.claude_session_id = tab.claude_session_id.take();
                 attached.waiting_claude_session_id = tab.waiting_claude_session_id.take();
@@ -2059,6 +2097,7 @@ impl Rusterm {
                         let mut attached = attached;
                         attached.features = tab.features;
                         attached.pinned = tab.pinned;
+                        attached.keep_use_of(tab);
                         *tab = attached;
                         continue;
                     }
@@ -2252,6 +2291,7 @@ impl Rusterm {
                 .map(|status| status_str(status).to_owned()),
             task_summary: session.task_summary.clone(),
             features: session.features,
+            last_used: session.last_used,
         };
         let workspace = |workspace: &Workspace| {
             let mut tabs: Vec<_> = workspace.persistent_tabs().map(tab).collect();
@@ -2274,6 +2314,8 @@ impl Rusterm {
                 tab_sort: workspace.tab_sort,
                 features: workspace.features,
                 tabs,
+                keep_quiet_tabs: workspace.keep_quiet_tabs,
+                quiet_open: workspace.quiet_open,
             }
         };
         SavedDesk {
@@ -2331,6 +2373,7 @@ impl Rusterm {
                     last_status: None,
                     task_summary: None,
                     features: FeatureOverrides::default(),
+                    last_used: None,
                 };
                 sessions.push(tab(&default_tab));
             }
@@ -2612,8 +2655,11 @@ impl Rusterm {
                     self.notices.remove(&tab_id);
                 }
             }
+            let tab_id = &self.workspaces[ws_idx].sessions[tab_idx].tab_id;
+            let new_result = self.is_new_result(tab_id, prev_status, next.status);
             let ws = &mut self.workspaces[ws_idx];
             let session = &mut ws.sessions[tab_idx];
+            session.new_result |= new_result;
             if taken_up {
                 session.waiting_claude_session_id = None;
             }
@@ -2702,8 +2748,8 @@ impl Rusterm {
         let Some(ws) = self.workspaces.get(self.selected) else {
             return;
         };
-        let next = step(ws.selected, ws.sessions.len(), forward);
-        self.select_session(next);
+        self.select_session(ws.next_in_strip(forward));
+        self.note_step();
     }
 
     fn step_workspace(&mut self, forward: bool) {
@@ -3391,7 +3437,7 @@ fn window(
         let report_sessions = Rc::clone(&sessions);
         effect(move || {
             if let Some(report) = state.with(|h| h.newer_report(&report_sessions)) {
-                set_state.update(|h| h.arrived = Some(report));
+                set_state.update(|h| h.show_report(Some(report)));
             }
         });
         cx.receive(noticed, move |told| set_state.update(|h| h.told(told)));
@@ -3784,6 +3830,7 @@ fn view_of(
     } else {
         crate::names::APP
     });
+    quiet::watch((state, set_state));
     let focus_queue: FocusQueue = Rc::new(RefCell::new(None));
     let strip = state.with(|rusterm| rusterm.strip_ctl.clone());
     let reveal_queue = Rc::clone(&focus_queue);
@@ -3819,9 +3866,16 @@ fn view_of(
     });
     let geo_strip = strip.clone();
     cx.node_geometry_changed(["tabs", "selected-tab-bounds"], move |id, geo| {
-        let (workspace, moves, current_fade) =
-            state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
-        let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
+        let (at, current_fade) = state.with(|rusterm| {
+            let folded = rusterm.current().is_some_and(|w| w.folded_count() > 0);
+            let at = strip::At {
+                workspace: rusterm.selected,
+                moves: rusterm.moves,
+                folded,
+            };
+            (at, rusterm.strip_fade)
+        });
+        let Some(fade) = geo_strip.geometry_changed(id, geo, at) else {
             return false;
         };
         if fade != current_fade {
@@ -3920,7 +3974,7 @@ fn show_tabs(set_state: WriteSignal<Rusterm>, ui: &Ui) -> Action {
     action(move || {
         let mut shown = None;
         set_state.update(|rusterm| {
-            rusterm.arrived = None;
+            rusterm.show_report(None);
             shown = rusterm.shown_live();
         });
         move_view::report_was_seen();
@@ -5175,26 +5229,31 @@ fn toggle_pin_tab((_, set_state): Shared, ui: &Ui, index: usize) -> Action {
 }
 
 /// Moves the tab at `index` in the current workspace by `delta` within its pin zone.
-fn move_tab_at((_, set_state): Shared, ui: &Ui, index: usize, delta: isize) -> Action {
+/// Moves the tab at `index` past the next tab of the strip on that side.
+fn move_tab_at((_, set_state): Shared, ui: &Ui, index: usize, right: bool) -> Action {
     let ui = ui.clone();
     action(move || {
         show(set_state, &ui, |rusterm| {
             rusterm.tab_menu = None;
-            let ws_idx = rusterm.selected;
-            rusterm.move_session(ws_idx, index, delta);
+            if let Some(ws) = rusterm.current_mut() {
+                if let Some(delta) = ws.move_in_strip(index, right) {
+                    ws.move_session(index, delta);
+                }
+            }
         });
     })
 }
 
-/// Moves the currently selected tab left (`-1`) or right (`+1`) within its pin zone.
-pub(crate) fn move_selected_tab((_, set_state): Shared, ui: &Ui, delta: isize) -> Action {
+/// Moves the shown tab past the next tab of the strip on that side, within its
+/// pin zone.
+pub(crate) fn move_selected_tab((_, set_state): Shared, ui: &Ui, right: bool) -> Action {
     let ui = ui.clone();
     action(move || {
         show(set_state, &ui, |rusterm| {
-            let ws_idx = rusterm.selected;
-            if let Some(ws) = rusterm.workspaces.get(ws_idx) {
-                let tab_idx = ws.selected;
-                rusterm.move_session(ws_idx, tab_idx, delta);
+            if let Some(ws) = rusterm.current_mut() {
+                if let Some(delta) = ws.move_in_strip(ws.selected, right) {
+                    ws.move_session(ws.selected, delta);
+                }
             }
         });
     })
@@ -5206,6 +5265,7 @@ fn set_current_tab_sort((_, set_state): Shared, order: SortOrder) -> Action {
         set_state.update(|rusterm| {
             let ws_idx = rusterm.selected;
             rusterm.set_tab_sort(ws_idx, order);
+            rusterm.sort_tab_groups();
         });
     })
 }
@@ -5893,12 +5953,12 @@ fn shortcuts(
         Shortcut::new(
             Key::ArrowLeft,
             command_shift,
-            move_selected_tab(shared, ui, -1),
+            move_selected_tab(shared, ui, false),
         ),
         Shortcut::new(
             Key::ArrowRight,
             command_shift,
-            move_selected_tab(shared, ui, 1),
+            move_selected_tab(shared, ui, true),
         ),
         Shortcut::new(
             Key::ArrowUp,
@@ -7214,10 +7274,7 @@ fn rpc_tab_close(
         if let Some(ws) = rusterm.workspaces.get_mut(ws_idx) {
             if tab_idx < ws.sessions.len() {
                 closed = Some(ws.sessions.remove(tab_idx));
-                if tab_idx < ws.selected {
-                    ws.selected -= 1;
-                }
-                ws.selected = ws.selected.min(ws.sessions.len().saturating_sub(1));
+                ws.select_after_close(tab_idx);
                 empty = ws.sessions.is_empty();
             }
         }
@@ -8161,6 +8218,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -8175,8 +8233,11 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                     ],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },
@@ -8973,6 +9034,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -8987,6 +9049,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -9001,8 +9064,11 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                     ],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },
@@ -9050,6 +9116,7 @@ mod tests {
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                         SavedTab {
                             auth_source: Default::default(),
@@ -9064,8 +9131,11 @@ mod tests {
                             last_status: Some("done".to_owned()),
                             task_summary: None,
                             features: FeatureOverrides::default(),
+                            last_used: None,
                         },
                     ],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },

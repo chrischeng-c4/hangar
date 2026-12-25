@@ -1035,12 +1035,14 @@ impl Sessions {
         let shown = path
             .as_deref()
             .map_or_else(|| "~".to_owned(), |path| self.shown_folder(path));
+        let start_failed = matches!(tab, Tab::Failed(_));
         self.tabs.borrow_mut().insert(id, tab);
         self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
         self.sync_sys_roots();
         let mut session = Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
         session.tab_id = tab_id.to_owned();
         session.live = Some(id);
+        session.start_failed = start_failed;
         session.path = path;
         session.auth_source = binding.auth_source;
         session
@@ -1236,6 +1238,7 @@ impl Sessions {
                     Session::new(&shown, branch.as_deref(), Program::Shell, Status::Idle);
                 session.tab_id = tab_id.to_owned();
                 session.live = Some(id);
+                session.start_failed = true;
                 session.path = path;
                 session
             }

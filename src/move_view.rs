@@ -441,7 +441,13 @@ impl crate::Rusterm {
             ..Arrived::default()
         };
         self.count_arrived(&mut arrived, sessions);
-        self.arrived = Some(arrived);
+        self.show_report(Some(arrived));
+    }
+
+    /// Shows the report instead of the tabs, or the tabs again.
+    pub(crate) fn show_report(&mut self, report: Option<Arrived>) {
+        self.arrived = report;
+        self.strip_is_gone();
     }
 
     /// The report, when the tabs have done something since: they start while

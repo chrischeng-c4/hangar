@@ -196,6 +196,12 @@ pub(crate) struct SavedWorkspace {
     pub tab_sort: SortOrder,
     #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
     pub features: FeatureOverrides,
+    /// Quiet tabs are not folded. A file without it folds them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_quiet_tabs: bool,
+    /// The fold is open in the list of all tabs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_open: bool,
     pub tabs: Vec<SavedTab>,
 }
 
@@ -237,6 +243,10 @@ pub(crate) struct SavedTab {
     pub task_summary: Option<String>,
     #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
     pub features: FeatureOverrides,
+    /// When the user last used the tab, in seconds since 1970. A file of an
+    /// older version has none, and then the tab counts as not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<u64>,
 }
 
 /// A folder as the file writes it: its text, or its bytes when it is not
@@ -557,7 +567,10 @@ mod tests {
                         last_status: None,
                         task_summary: None,
                         features: FeatureOverrides::default(),
+                        last_used: None,
                     }],
+                    keep_quiet_tabs: false,
+                    quiet_open: false,
                 }],
                 workspace_sort: SortOrder::Manual,
             },

@@ -821,7 +821,10 @@ fn a_tab_that_was_never_started_is_saved_as_it_was_read() {
 
 #[test]
 fn a_tab_whose_folder_is_gone_keeps_its_conversation() {
-    let mut desk = Desk::open(&kinds());
+    let mut state = kinds();
+    // Its quiet tabs stay in the strip, where the test presses one.
+    state["workspaces"][0]["keep_quiet_tabs"] = json!(true);
+    let mut desk = Desk::open(&state);
     desk.only([5]);
     desk.press("session-3");
     desk.draw_for(A_WHILE);

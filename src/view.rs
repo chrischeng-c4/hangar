@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use surface::{Align, Color, EdgeFade, Insets, Length, Node, Rect, Role, Style};
-use surface_app::{CursorStyle, Key, Modifiers, View};
+use surface_app::{CursorStyle, Key, Modifiers, PointerPhase, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -27,6 +27,7 @@ use crate::look::{
     PRIMARY, RUNNING, SECONDARY_CONTAINER, SURFACE, SURFACE_HIGH, SURFACE_LOWEST, UI_FONT_FAMILY,
     WAITING, WARNING_CONTAINER,
 };
+use crate::quiet_list::{dot, fold_switch, quiet_button, SWITCH_ROW};
 use crate::sessions::Tab;
 use crate::sort::SortOrder;
 use crate::strip::{FADE, GAP};
@@ -56,12 +57,14 @@ const NEW_TAB_SIZE: f32 = 32.;
 const QUICK_TAB_SIZE: f32 = 28.;
 const TAB_LIST_WIDTH: f32 = 280.;
 const TAB_LIST_REOPEN_FOOTER_HEIGHT: f32 = 37.;
+/// What `place_menu` keeps free above a list below its button, and below it.
+const LIST_EDGES: f32 = 4. + 8.;
 const TAB_MENU_WIDTH: f32 = 176.;
 /// "Unpin workspace" with its symbol and its checkmark needs 225. Surface counts
 /// each entry as one line, so an entry of two lines cuts off the last one.
 const WORKSPACE_MENU_WIDTH: f32 = 228.;
 const WORKSPACE_SORT_MENU_WIDTH: f32 = 188.;
-const TAB_ROW_HEIGHT: f32 = 36.;
+pub(crate) const TAB_ROW_HEIGHT: f32 = 36.;
 
 fn menu_compact_padding() -> f32 {
     use weave_surface::desktop::tokens::components::menu as tok;
@@ -1359,12 +1362,17 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
     let mut children = vec![pad(2.)];
     if pinned_count > 0 {
         children.push(pinned_tab_strip(app, workspace, pinned_count, state, ui));
-        if unpinned_count > 0 {
+        if workspace.folded_count() < unpinned_count {
             children.push(pinned_divider());
         }
     }
     if unpinned_count > 0 || pinned_count == 0 {
         children.push(tab_strip(app, workspace, pinned_count, state, ui));
+    }
+    if let Some(quiet) = quiet_button(workspace, NEW_TAB_SIZE, state) {
+        // The buttons are at the right end, so that a longer text moves none.
+        children.push(spacer());
+        children.push(quiet);
     }
     if count > 0 {
         children.push(count_button(count, workspace.tab_sort, state));
@@ -1386,14 +1394,22 @@ fn tab_bar(app: &Rusterm, workspace: &Workspace, state: Shared, ui: &Ui) -> V {
         )
         .on_press(open_quick_tab_picker(state, ui)),
     );
-    group(
-        "",
-        Style::row()
-            .height(Length::Px(TAB_BAR_HEIGHT))
-            .gap(GAP)
-            .align(Align::Center),
-        children,
-    )
+    let style = Style::row()
+        .height(Length::Px(TAB_BAR_HEIGHT))
+        .gap(GAP)
+        .align(Align::Center);
+    let held = app.pointer_on_strip();
+    View::new(Node::new(Role::Group, "").id("tab-bar").styled(style))
+        .children(children)
+        // Only the first move: the pointer stays free for what is under it.
+        .on_pointer_input(move |input| {
+            let enters = input.phase == PointerPhase::Move && !held;
+            enters.then(|| crate::quiet::hold(state, true))
+        })
+        .on_modifiers_change(move |input| {
+            let leaves = input.position.is_none();
+            leaves.then(|| crate::quiet::hold(state, false))
+        })
 }
 
 /// Pinned tabs fixed to the left of `#tabs`, outside the horizontal scroll container.
@@ -1449,6 +1465,7 @@ fn tab_strip(
         .iter()
         .enumerate()
         .skip(pinned_count)
+        .filter(|(index, session)| !session.folded || *index == workspace.selected)
         .map(|(index, session)| {
             let selected = index == workspace.selected;
             tab(app, index, session, selected, state, ui)
@@ -1483,7 +1500,7 @@ fn tab_strip(
 }
 
 /// Stays at the end of the strip, and opens the list of all tabs.
-fn count_button(count: usize, tab_sort: SortOrder, (_, set_state): Shared) -> V {
+fn count_button(count: usize, tab_sort: SortOrder, state: Shared) -> V {
     let sorted = tab_sort != SortOrder::Manual;
     let width = if sorted {
         COUNT_SORTED_WIDTH
@@ -1509,14 +1526,12 @@ fn count_button(count: usize, tab_sort: SortOrder, (_, set_state): Shared) -> V 
         MaterialSymbol::ExpandMore,
         ON_SURFACE_VARIANT,
     ));
-    control("tab-count", &format!("All tabs, {count}"), style, parts).on_press(action(move || {
-        set_state.update(|rusterm| {
-            rusterm.tab_menu = None;
-            rusterm.workspace_menu = None;
-            rusterm.workspace_sort_menu = false;
-            rusterm.tab_list = true;
-        })
-    }))
+    control("tab-count", &format!("All tabs, {count}"), style, parts)
+        .on_press(open_tab_list(state, false))
+}
+
+pub(crate) fn open_tab_list((_, set_state): Shared, at_fold: bool) -> Action {
+    action(move || set_state.update(|rusterm| rusterm.show_tab_list(at_fold)))
 }
 
 /// Compact MD3 segmented sort order switcher rendered at the top of `#tab-list`.
@@ -1552,16 +1567,22 @@ fn tab_list_sort_header(active: SortOrder, width: f32, state: Shared) -> V {
     group("", Style::column().gap(4.), [bar, divider])
 }
 
+/// With or without the line above it.
+fn reopen_footer_height(line: bool) -> f32 {
+    TAB_LIST_REOPEN_FOOTER_HEIGHT - if line { 0. } else { 5. }
+}
+
+/// The line above the last rows of `#tab-list`.
+pub(crate) fn menu_line() -> V {
+    let line = Style::default()
+        .height(Length::Px(1.))
+        .background(Color(255, 255, 255, 24));
+    group("", line, [])
+}
+
 /// Compact footer action row rendered at the bottom of `#tab-list` when at
 /// least one recently closed tab is available to reopen.
-fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
-    let divider = group(
-        "",
-        Style::default()
-            .height(Length::Px(1.))
-            .background(Color(255, 255, 255, 24)),
-        [],
-    );
+fn tab_list_reopen_footer(line: bool, state: Shared, ui: &Ui) -> V {
     let row_style = Style::row()
         .height(Length::Px(32.))
         .radius(8.)
@@ -1589,9 +1610,9 @@ fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
     group(
         "",
         Style::column()
-            .height(Length::Px(TAB_LIST_REOPEN_FOOTER_HEIGHT))
+            .height(Length::Px(reopen_footer_height(line)))
             .gap(4.),
-        [divider, row],
+        line.then(menu_line).into_iter().chain([row]),
     )
 }
 
@@ -1610,16 +1631,44 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let trigger_y = TOP_BAR_HEIGHT + (TAB_BAR_HEIGHT - NEW_TAB_SIZE) / 2.;
     let trigger = Rect::new(trigger_x, trigger_y, trigger_w, NEW_TAB_SIZE);
     let viewport = Rect::new(0., 0., app.window.0, app.window.1);
-    let all = TAB_ROW_HEIGHT * workspace.sessions.len().max(1) as f32;
-    let has_closed = !app.closed_tabs.is_empty();
-    let footer_height = if has_closed {
-        TAB_LIST_REOPEN_FOOTER_HEIGHT
-    } else {
-        0.
+    let groups = app.tab_groups();
+    let (rows, all) = match groups {
+        Some(groups) => groups.view(workspace, state, ui),
+        None => {
+            let tabs = workspace.sessions.iter().enumerate();
+            let rows = tabs.map(|(index, session)| {
+                tab_row(
+                    index,
+                    session,
+                    index == workspace.selected,
+                    false,
+                    state,
+                    ui,
+                )
+            });
+            let height = TAB_ROW_HEIGHT * workspace.sessions.len().max(1) as f32;
+            (rows.collect(), height)
+        }
     };
+    let has_closed = !app.closed_tabs.is_empty();
+    let mut footer_height = 0.;
+    if app.fold_switch {
+        footer_height += SWITCH_ROW;
+    }
+    if has_closed {
+        footer_height += reopen_footer_height(!app.fold_switch);
+    }
     let menu_padding = menu_compact_padding();
     let sort_header_height = tab_list_sort_header_height();
-    let desired_height = 2. * menu_padding + sort_header_height + all + footer_height;
+    let around_rows = 2. * menu_padding + sort_header_height + footer_height;
+    let mut desired_height = around_rows + all;
+    if app.fold_switch {
+        // A list that is too long for the room below goes to the side of its
+        // button. This one gets longer while it is open, and must not jump
+        // away from the pointer: its rows scroll.
+        let below = app.window.1 - (trigger_y + NEW_TAB_SIZE) - LIST_EDGES;
+        desired_height = desired_height.min(below.max(around_rows + 3. * TAB_ROW_HEIGHT));
+    }
     let bounds = MenuAnchor::from_rect(trigger, viewport)
         .and_then(|anchor| {
             place_menu(
@@ -1646,11 +1695,6 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     let max_rows = (bounds.height - 2. * menu_padding - sort_header_height - footer_height)
         .max(TAB_ROW_HEIGHT);
     let height = all.min(max_rows).max(TAB_ROW_HEIGHT);
-    let rows = workspace
-        .sessions
-        .iter()
-        .enumerate()
-        .map(|(index, session)| tab_row(index, session, index == workspace.selected, state, ui));
     let list = Node::new(Role::Group, "Tabs")
         .id("tab-list-rows")
         .styled(Style::column().height(Length::Px(height)).clip(true));
@@ -1662,8 +1706,11 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         tab_list_sort_header(workspace.tab_sort, inner_width, state),
         list,
     ];
+    if app.fold_switch {
+        sections.push(fold_switch(!workspace.keep_quiet_tabs, state));
+    }
     if has_closed {
-        sections.push(tab_list_reopen_footer(state, ui));
+        sections.push(tab_list_reopen_footer(!app.fold_switch, state, ui));
     }
     let content_height = sort_header_height + height + footer_height;
     let content = group(
@@ -1681,10 +1728,23 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         [content],
         close_tab_list(state, ui),
     );
-    Some(menu.modal_initial_focus(format!("tab-row-{}", workspace.selected)))
+    let first = if groups.is_some_and(|groups| groups.starts_at_fold) {
+        "tab-fold".to_owned()
+    } else {
+        format!("tab-row-{}", workspace.selected)
+    };
+    Some(menu.modal_initial_focus(first))
 }
 
-fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &Ui) -> V {
+/// A row of the list of all tabs. `new` marks a new result.
+pub(crate) fn tab_row(
+    index: usize,
+    session: &Session,
+    selected: bool,
+    new: bool,
+    state: Shared,
+    ui: &Ui,
+) -> V {
     let (art, color, _) = state_of(session, tab_of(session, ui).as_ref());
     let (agent_sym, agent_color) = agent_look(session.program);
     let mut style = Style::row()
@@ -1743,9 +1803,16 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
             .shrink_to_fit_width();
         View::new(name).children([medium(&title(session.name()), 13., ink)])
     };
-    parts.extend([body, text(session.program.label(), 11., OUTLINE), pad(2.)]);
+    parts.push(body);
+    if new {
+        parts.push(dot(&format!("tab-row-{index}-new")));
+    }
+    parts.extend([text(session.program.label(), 11., OUTLINE), pad(2.)]);
     let label = format!("{}, {}", session.display_name(), session.program.label());
-    let label = spoken(session, label);
+    let mut label = spoken(session, label);
+    if new {
+        label.push_str(", new result");
+    }
     let id = format!("tab-row-{index}");
     // The row does not clip: a clip with an ID would take the wheel from the
     // list around it.
@@ -1772,8 +1839,8 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     } else {
         "Pin tab"
     };
-    let can_move_left = workspace.can_move_session(index, -1);
-    let can_move_right = workspace.can_move_session(index, 1);
+    let can_move_left = workspace.move_in_strip(index, false).is_some();
+    let can_move_right = workspace.move_in_strip(index, true).is_some();
 
     let mut entries = vec![
         DesktopMenuItem::new("tab-menu-pin", pin_label, toggle_pin_tab(state, ui, index))
@@ -1783,7 +1850,7 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         DesktopMenuItem::new(
             "tab-menu-move-left",
             "Move left",
-            move_tab_at(state, ui, index, -1),
+            move_tab_at(state, ui, index, false),
         )
         .leading_symbol(MaterialSymbol::ChevronLeft)
         .disabled(!can_move_left)
@@ -1791,7 +1858,7 @@ fn tab_context_menu(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         DesktopMenuItem::new(
             "tab-menu-move-right",
             "Move right",
-            move_tab_at(state, ui, index, 1),
+            move_tab_at(state, ui, index, true),
         )
         .leading_symbol(MaterialSymbol::ChevronRight)
         .disabled(!can_move_right)

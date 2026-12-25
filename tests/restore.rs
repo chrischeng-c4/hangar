@@ -58,14 +58,18 @@ fn read(file: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
-/// `value` without the tab ids, which a file of an older version gets when it
-/// is loaded. Every tab must have one.
+/// `value` without what a file of an older version gets when it is loaded: the
+/// tab ids, which every tab must have, and when a tab was last used, which only
+/// a tab has that was shown.
 #[track_caller]
 fn without_ids(mut value: Value) -> Value {
     for workspace in value["workspaces"].as_array_mut().unwrap() {
         for tab in workspace["tabs"].as_array_mut().unwrap() {
             let id = tab.as_object_mut().unwrap().remove("tab_id");
             assert!(id.is_some(), "a tab without an id: {tab}");
+            if let Some(used) = tab.as_object_mut().unwrap().remove("last_used") {
+                assert!(used.is_u64(), "not a time: {used}");
+            }
         }
     }
     value
@@ -220,7 +224,13 @@ fn a_shell_starts_when_its_tab_is_first_shown_and_only_then() {
     let (_scratch, root) = scratch("first-shown");
     let file = root.join("workspaces.json");
     let tab = json!({ "folder": text(&root) });
-    let workspace = |name: &str| json!({ "name": name, "folder": null, "selected": 0, "tabs": vec![tab.clone(); 6] });
+    // All tabs are in the strip: here a click on each of them counts.
+    let workspace = |name: &str| {
+        json!({
+            "name": name, "folder": null, "selected": 0, "tabs": vec![tab.clone(); 6],
+            "keep_quiet_tabs": true,
+        })
+    };
     put(
         &file,
         &json!({

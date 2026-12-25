@@ -37,7 +37,7 @@ fn app_with(
     (app, kept)
 }
 
-fn show_window(
+pub(super) fn show_window(
     width: f32,
     make: impl FnOnce(&mut Setup) -> (Rusterm, Ui) + 'static,
 ) -> (Harness, Shared, Ui) {
@@ -106,7 +106,7 @@ fn running(width: f32) -> (Harness, Shared, Rc<Sessions>) {
     (window, state, ui.expect("sessions"))
 }
 
-fn shells(cx: &mut Setup) -> (Rusterm, Ui) {
+pub(super) fn shells(cx: &mut Setup) -> (Rusterm, Ui) {
     let (woken, _) = cx.channel();
     let (answered, _) = cx.channel();
     let (telemetry, _) = cx.channel();
