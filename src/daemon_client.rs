@@ -421,7 +421,7 @@ thread_local! {
 }
 
 fn note_request(request: &DaemonRequest) {
-    if cfg!(debug_assertions) {
+    if true {
         let op = serde_json::to_value(request)
             .ok()
             .and_then(|value| Some(value.get("op")?.as_str()?.to_owned()));

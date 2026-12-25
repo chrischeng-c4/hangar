@@ -38,6 +38,10 @@ weave-desktop = { git = "https://github.com/chrischeng-c4/weave", rev = "40f8723
 weave-reactive = { git = "https://github.com/chrischeng-c4/weave", rev = "40f872301375c4326a0b4413d9de8e606f2c03e4" }
 weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "40f872301375c4326a0b4413d9de8e606f2c03e4", default-features = false, features = ["desktop"] }
 
+[dev-dependencies]
+wgpu = { version = "24.0.5", default-features = false, features = ["metal"] }
+pollster = "0.4.0"
+
 [build-dependencies]
 # Parse the lockfile at build time with the same parser already in Cargo.lock.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }

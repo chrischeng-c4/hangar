@@ -834,6 +834,7 @@ impl ScanLoop {
                         break;
                     };
                     let again = due.is_some_and(|due| Instant::now() >= due);
+                    crate::marks::mark("| scan begins");
                     let changed = if wake.is_ok() || again {
                         let (changed, later) = scanner.wake_scan();
                         due = later;
@@ -841,6 +842,7 @@ impl ScanLoop {
                     } else {
                         scanner.periodic()
                     };
+                    crate::marks::mark("| scan ends");
                     for session in changed {
                         on_change(session);
                     }

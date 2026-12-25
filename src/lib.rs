@@ -75,6 +75,7 @@ mod picker;
 mod profile_view;
 pub mod profiles;
 pub(crate) mod quick_tabs;
+pub mod marks;
 pub mod redraws;
 mod restart;
 mod restart_claude;
@@ -2961,7 +2962,11 @@ pub fn live_app_with_daemon_and_control(
     socket_path: PathBuf,
     control_socket: Option<PathBuf>,
 ) -> WeaveApp {
-    let found = match DaemonClient::connect(&socket_path).map(with_status) {
+    let client = DaemonClient::connect(&socket_path);
+    marks::mark("greeting");
+    let asked = client.map(with_status);
+    marks::mark("status");
+    let found = match asked {
         Ok(Ok(found)) => Some(found),
         Ok(Err(err)) if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() => {
             return silent(wake, &err);
@@ -3052,7 +3057,9 @@ pub fn live_app_after_move(
     if daemon_client::still_ending_after(&socket_path, Duration::from_secs(1)) {
         return waiting(wake, socket_path);
     }
+    marks::mark("stop looked for");
     let mut connected = DaemonClient::connect_or_spawn(&socket_path);
+    marks::mark("greeting");
     // A busy rustermd may answer the second time.
     if connected
         .as_ref()
@@ -3098,6 +3105,7 @@ pub fn live_app_after_move(
             None
         }
     };
+    marks::mark("status");
     let control_socket = file.as_ref().map(|_| {
         if preview {
             control::client_socket_path()
@@ -3279,6 +3287,7 @@ fn window(
             .with_control_server(control_server)
             .with_undo_grace(undo_grace),
         );
+        marks::mark("control socket, threads");
         // Read before the window is there, so it holds up no use of it.
         let has_file = file.is_some();
         let (kept, saver) = match file {
@@ -3296,6 +3305,7 @@ fn window(
             .map(restart_window::tab_ids)
             .unwrap_or_default();
         let kept_for_dedupe = kept.clone();
+        marks::mark("file");
         let status = found
             .map(|(_, status)| status)
             .filter(|status| sessions.is_daemon_connected() && !status.sessions.is_empty());
@@ -3310,6 +3320,7 @@ fn window(
             h.daemon_pid = sessions.daemon_pid();
             h
         };
+        marks::mark("tabs attached");
         rusterm.panel.tx = Some(profile_tx);
         let (resume_tx, watched) = cx.channel();
         rusterm.resume_tx = Some(resume_tx);
@@ -3332,9 +3343,11 @@ fn window(
         rusterm.start_next_group(&sessions);
         move_view::arrive(&mut rusterm, &sessions);
         let first = rusterm.shown_live();
+        marks::mark("saved tabs sorted, shown tab begun");
         if sessions.is_daemon_connected() {
             sessions.save_first_layout(rusterm.daemon_layout());
         }
+        marks::mark("save_layout");
         let (rush_results, versions) = cx.channel();
         rusterm.rush_results = Some(rush_results);
         rusterm.restart_error = restart_window::attach_on_arrival(
@@ -3707,6 +3720,7 @@ fn window(
         });
         let fitted = Rc::clone(&sessions);
         cx.cell_grid_fit_changed(move |node, fit| fitted.fit(node, fit));
+        marks::mark("effects");
         view_of(cx, (state, set_state), Some(sessions), first)
     })
 }
