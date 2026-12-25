@@ -573,7 +573,8 @@ fn share(tag: &str, size: (f32, f32)) {
         let load_before = load();
         std::thread::scope(|scope| {
             let spins = in_view.then_some(shown);
-            scope.spawn(|| agents(&daemon, &client, &working, spins, end));
+            let (daemon, client, working) = (&daemon, &client, &working);
+            scope.spawn(move || agents(daemon, client, working, spins, end));
             while Instant::now() < end {
                 if let Some(last) = last {
                     std::thread::sleep((last + APART).saturating_duration_since(Instant::now()));
