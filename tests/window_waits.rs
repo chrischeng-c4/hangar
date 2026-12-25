@@ -406,20 +406,19 @@ fn a_layout_that_did_not_arrive_is_sent_again_at_the_quit() {
     assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
 }
 
-/// Another window has stopped `rustermd`, and a new one has started another. The
-/// tabs of this window are not there, and their numbers are used again.
-#[test]
-fn another_rustermd_keeps_its_own_layout() {
-    let mut app = App::open("quit-another");
-    app.second_tab();
+fn wait_for_the_subscription(app: &mut App) {
     let end = Instant::now() + PATIENCE;
     while app.daemon.last("subscribe").is_none() {
         assert!(Instant::now() < end, "no subscription");
         app.serve(Duration::from_millis(5));
     }
     app.settle();
-    let layout = app.direct.status().expect("status").layout;
+}
+
+/// Stops `rustermd`, which the window hears of, and starts another one.
+fn start_another(app: &mut App) -> DaemonServer {
     app.daemon.server.shutdown();
+    let end = Instant::now() + PATIENCE;
     while app.daemon.direct.exists() || !app.daemon.said_end() {
         assert!(Instant::now() < end, "the old rustermd is still there");
         std::thread::sleep(Duration::from_millis(5));
@@ -428,6 +427,18 @@ fn another_rustermd_keeps_its_own_layout() {
     let another = DaemonServer::start(&app.daemon.direct).expect("another");
     // The threads of the old one are in this process and would still answer.
     app.daemon.end_connections();
+    another
+}
+
+/// Another window has stopped `rustermd`, and a new one has started another. The
+/// tabs of this window are not there, and their numbers are used again.
+#[test]
+fn another_rustermd_keeps_its_own_layout() {
+    let mut app = App::open("quit-another");
+    app.second_tab();
+    wait_for_the_subscription(&mut app);
+    let layout = app.direct.status().expect("status").layout;
+    let another = start_another(&mut app);
     let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
     let mut newer = layout.expect("a layout");
     newer.workspaces[0].name = "of the new window".to_owned();
@@ -451,12 +462,7 @@ fn another_rustermd_keeps_its_own_layout() {
 fn another_rustermd_gets_no_layout_before_the_window_has_noticed_it() {
     let mut app = App::open("quit-unnoticed");
     app.second_tab();
-    let end = Instant::now() + PATIENCE;
-    while app.daemon.last("subscribe").is_none() {
-        assert!(Instant::now() < end, "no subscription");
-        app.serve(Duration::from_millis(5));
-    }
-    app.settle();
+    wait_for_the_subscription(&mut app);
     let before = app.direct.status().expect("status").layout;
     app.daemon.replace();
     let asked = app.daemon.asked("save_layout", None);
@@ -465,6 +471,40 @@ fn another_rustermd_gets_no_layout_before_the_window_has_noticed_it() {
     drop(app.harness);
     assert_eq!(app.direct.status().expect("status").layout, before);
     assert_eq!(app.daemon.asked("save_layout", None), asked);
+}
+
+/// Turns Auto-Ask on in the window and ends the window. Returns how often a
+/// `rustermd` was told of the switches.
+fn turn_auto_ask_on(mut app: App) -> usize {
+    let before = app.daemon.asked("set_auto_nudge", None);
+    app.call("config.auto_nudge", serde_json::json!({"enabled": true}));
+    app.settle();
+    quit(&mut app);
+    drop(app.harness);
+    app.daemon.asked("set_auto_nudge", None) - before
+}
+
+/// Its tabs have the same numbers, and Auto-Ask types into them.
+#[test]
+fn another_rustermd_keeps_its_own_auto_ask_switches() {
+    // This is how it is with the right one.
+    let mut app = App::open("ask-same");
+    wait_for_the_subscription(&mut app);
+    assert_eq!(turn_auto_ask_on(app), 1);
+
+    let mut app = App::open("ask-another");
+    wait_for_the_subscription(&mut app);
+    let another = start_another(&mut app);
+    assert_eq!(turn_auto_ask_on(app), 0);
+    another.shutdown();
+}
+
+#[test]
+fn another_rustermd_gets_no_auto_ask_switch_before_the_window_has_noticed_it() {
+    let mut app = App::open("ask-unnoticed");
+    wait_for_the_subscription(&mut app);
+    app.daemon.replace();
+    assert_eq!(turn_auto_ask_on(app), 0);
 }
 
 #[test]
