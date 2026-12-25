@@ -169,12 +169,22 @@ fn a_second_greeting_that_fails_changes_nothing() {
     wait(&mut harness, "the tab", |h| grid(h, 0).contains("ready"));
     direct.write_user(0, b"later\r").unwrap();
     printed(&direct, "got-later");
-    // The answer to a new size has the screen, without a subscription.
+    // The answer to a new size has the screen, without a subscription. So this
+    // text says nothing about the greetings.
     harness.resize(1100., 700.);
-    wait(&mut harness, "its news", |h| {
+    wait(&mut harness, "the screen", |h| {
         grid(h, 0).contains("got-later")
     });
-    assert!(daemon.asked("hello", None) > 2, "no greeting failed");
+    // Nobody tells the window about this one before it has subscribed.
+    direct.write_user(0, b"news\r").unwrap();
+    printed(&direct, "got-news");
+    daemon.release();
+    wait(&mut harness, "a third greeting", |_| {
+        daemon.asked("hello", None) > 2
+    });
+    wait(&mut harness, "its news", |h| {
+        grid(h, 0).contains("got-news")
+    });
     assert_eq!(launched.load(Ordering::SeqCst), 0);
     assert_eq!(daemon.asked("spawn_session", None), 0);
 }
