@@ -278,6 +278,13 @@ impl Handover {
                 if ENDS_IN_THE_LOOK.get() && seen.as_ref().is_some_and(|s| mine(s) && !s.state_ok) {
                     let _ = daemon.child.wait();
                 }
+                // What it answered counts before its end: both can be in this look.
+                let answer = seen.as_ref().filter(|s| mine(s));
+                let fits =
+                    |s: &TelemetrySnapshot| s.state_ok && s.build["build_id"] == self.new.as_str();
+                if let Some(s) = answer.filter(|s| s.candidate) {
+                    *no = (!fits(s)).then_some("its state or its commit is wrong");
+                }
                 if let Some(status) = daemon.ended() {
                     // It ends with 0 when nobody wants it in time, and when
                     // another daemon has the folder.
@@ -288,12 +295,11 @@ impl Handover {
                     return self.go_back(dir, failed);
                 }
                 if let Some(s) = seen.filter(mine) {
-                    let fits = s.state_ok && s.build["build_id"] == self.new.as_str();
+                    let fits = fits(&s);
                     if !s.candidate {
                         daemon.idle = false;
                         return Some(if fits { End::Synced } else { End::NotNow });
                     }
-                    *no = (!fits).then_some("its state or its commit is wrong");
                     if fits {
                         // From here on it can have work, unless it says no.
                         let idle = std::mem::replace(&mut daemon.idle, false);
