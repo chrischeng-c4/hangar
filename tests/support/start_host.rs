@@ -19,7 +19,7 @@ use super::PATIENCE;
 
 pub const SIZE: (f32, f32) = (1000., 600.);
 
-struct Cells;
+pub struct Cells;
 
 impl TextMeasurer for Cells {
     fn measure(&mut self, text: &str, _: f32, _: Option<f32>) -> (f32, f32) {
@@ -27,7 +27,10 @@ impl TextMeasurer for Cells {
     }
 }
 
-pub struct Host {
+/// `T` measures the text from the first frame on: a layout is kept, so another
+/// measure later would come too late.
+pub struct Host<T = Cells> {
+    pub text: T,
     pub runtime: Runtime<StartWindow>,
     wakes: mpsc::Receiver<()>,
     /// How many shells the window wanted to start.
@@ -39,6 +42,17 @@ pub struct Host {
 
 impl Host {
     pub fn open(socket: PathBuf, shell: SpawnOptions, arrival: Option<Box<Arrival>>) -> Self {
+        Self::measured(Cells, socket, shell, arrival)
+    }
+}
+
+impl<T: TextMeasurer> Host<T> {
+    pub fn measured(
+        text: T,
+        socket: PathBuf,
+        shell: SpawnOptions,
+        arrival: Option<Box<Arrival>>,
+    ) -> Self {
         let control = socket.with_extension("ctl");
         let launched = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&launched);
@@ -63,6 +77,7 @@ impl Host {
             Some(control),
         );
         let mut host = Self {
+            text,
             runtime: Runtime::new(app).expect("the first view"),
             wakes,
             launched,
@@ -75,14 +90,14 @@ impl Host {
     }
 
     pub fn draw(&mut self) {
-        let _ = self.frame(&mut Cells);
+        let _ = self.frame();
     }
 
     /// Draws until nothing asks for a frame, as the host of the app does.
-    pub fn frame(&mut self, text: &mut impl TextMeasurer) -> ExtendedDisplayList {
+    pub fn frame(&mut self) -> ExtendedDisplayList {
         let mut left = 8;
         loop {
-            let frame = self.runtime.render_extended(SIZE.0, SIZE.1, text);
+            let frame = self.runtime.render_extended(SIZE.0, SIZE.1, &mut self.text);
             let frame = frame.expect("a frame");
             left -= 1;
             if left == 0 || !self.runtime.needs_frame() {

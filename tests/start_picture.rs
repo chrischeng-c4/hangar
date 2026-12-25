@@ -78,7 +78,7 @@ fn waiting(daemon: &SlowDaemon) -> Host {
 
 /// Nothing was started, and no layout was stored.
 #[track_caller]
-fn nothing_was_done(host: &Host, daemon: &SlowDaemon) {
+fn nothing_was_done<T>(host: &Host<T>, daemon: &SlowDaemon) {
     assert_eq!(host.launched.load(Ordering::SeqCst), 0);
     for op in ["spawn_session", "save_layout"] {
         assert_eq!(daemon.asked(op, None), 0, "{op}");
@@ -305,14 +305,18 @@ fn the_whole_way_in_pictures() {
     let adapter = pollster::block_on(surface_wgpu::Renderer::request(&instance, None)).unwrap();
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let mut gpu = pollster::block_on(surface_wgpu::Renderer::new(&adapter, format)).unwrap();
+    let mut text = std::mem::take(&mut gpu.text);
     for font in rusterm::fonts() {
-        gpu.text.add_font(font);
+        text.add_font(font);
     }
-    let mut picture = |host: &mut Host, name: &str| {
-        let frame = host.frame(&mut gpu.text);
+    let mut picture = |host: &mut Host<surface_wgpu::TextSystem>, name: &str| {
+        let frame = host.frame();
         let (width, height) = support::start_host::SIZE;
         let size = (width as u32, height as u32);
+        // The fonts that measured the text draw it.
+        std::mem::swap(&mut gpu.text, &mut host.text);
         let shot = gpu.capture_extended(&frame, size.0 * 2, size.1 * 2, 2.);
+        std::mem::swap(&mut gpu.text, &mut host.text);
         let shot = shot.unwrap();
         // A bitmap needs no library: the size, then the rows from the bottom.
         let mut file = b"BM".to_vec();
@@ -332,7 +336,7 @@ fn the_whole_way_in_pictures() {
 
     let (daemon, _direct) = with_a_tab("pictures");
     daemon.hold(&["hello"], HELD);
-    let mut host = open(&daemon);
+    let mut host = Host::measured(text, daemon.socket.clone(), shell(), None);
     assert_eq!(host.texts(), "");
     picture(&mut host, "1-empty.bmp");
     host.wait("page of the wait", |h| h.texts().contains(WAITING));
