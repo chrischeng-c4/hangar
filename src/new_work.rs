@@ -53,7 +53,8 @@ macro_rules! usage {
             " ",
             $crate::new_work::verb!(),
             " <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n",
-            "              [--agent claude] [--model <model>] [--session-name <name>]\n",
+            "              [--agent claude] [--model <model>] [--effort <level>]\n",
+            "              [--session-name <name>]\n",
             "              [--prompt <text> | --prompt-file <file>] [--bg] [--json]"
         )
     };
@@ -188,6 +189,14 @@ fn check(request: &Request) -> Result<Checked, String> {
     if let Some(model) = &request.model {
         if model.is_empty() || model.starts_with('-') || model.contains(char::is_control) {
             return Err(format!("{model:?} is not a valid model."));
+        }
+    }
+    if let Some(effort) = &request.effort {
+        if crate::effort::level(effort).is_none() {
+            let levels = crate::effort::LEVELS.join(", ");
+            return Err(format!(
+                "{effort:?} is not an effort. Give one of: {levels}."
+            ));
         }
     }
     if let Some(name) = &request.session_name {
@@ -556,6 +565,9 @@ pub(crate) fn start(
     if let Some(model) = &request.model {
         args.push(format!("--model={model}"));
     }
+    if let Some(effort) = &request.effort {
+        args.push(format!("--effort={effort}"));
+    }
     if let Some(prompt) = checked.prompt {
         args.extend(["--".to_owned(), prompt]);
     }
@@ -693,6 +705,7 @@ pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
             "base" => request.base = Some(text),
             "agent" => request.agent = Some(text),
             "model" => request.model = Some(text),
+            "effort" => request.effort = Some(text),
             "session_name" => request.session_name = Some(text),
             "prompt" => request.prompt = Some(text),
             "prompt_file" => request.prompt_file = Some(text.into()),

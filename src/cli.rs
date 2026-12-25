@@ -331,6 +331,7 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             "--base" => &mut request.base,
             "--agent" => &mut request.agent,
             "--model" => &mut request.model,
+            "--effort" => &mut request.effort,
             "--session-name" => &mut request.session_name,
             "--prompt" => &mut request.prompt,
             "--prompt-file" => {

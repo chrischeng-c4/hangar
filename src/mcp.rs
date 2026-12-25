@@ -539,6 +539,7 @@ pub fn tool_definitions() -> Value {
                     "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
                     "agent": {"type": "string", "enum": ["claude"]},
                     "model": {"type": "string"},
+                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much Claude Code thinks."},
                     "session_name": {"type": "string"},
                     "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
                     "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},

@@ -988,7 +988,11 @@ fn the_command_and_its_help() {
     rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
     let help = String::from_utf8(out).unwrap();
     assert!(help.contains("rusterm wt new <name>"), "{help}");
-    assert!(help.contains("[--effort <level>]"), "{help}");
+    let mut out = Vec::new();
+    let line = words(&["rusterm", "help", "wt"]);
+    rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
+    let usage = String::from_utf8(out).unwrap();
+    assert!(usage.contains("[--effort <level>]"), "{usage}");
     let mut out = Vec::new();
     let line = words(&["rusterm", "help", "agent"]);
     rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
