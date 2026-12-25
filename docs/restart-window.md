@@ -223,7 +223,7 @@ The tab waits for X, and Y is seen in it:
 
 The last row is the one case that is worse. The file has room for two conversations, and nothing says without the disk which one can go. A is still in the list of conversations of its folder. The same choice is made for a change that has waited 60 s, for the first of more than 32 changes, and for a closed tab that comes back with a new shell before the answer. It is one function for all of them, and for the decision with the answer (`decide` in `src/resume_look.rs`): a transcript that is not known counts as "it went on nowhere".
 
-A quit or a restart that leaves the tabs running is different: the file keeps the ids that the tab had (A, and X), because the next window sees Y again and asks then. A limit: when the disk is late by more than that one second, and Y or `rustermd` ends or the Mac restarts before the next window, that window cannot see Y. Then Y is in no tab, and when the shell still runs, A goes as after any Claude that ended.
+A quit or a restart that leaves the tabs running is different: the file keeps the ids that the tab had (A, and X), because the next window sees Y again and asks then. A limit: when the disk is late by more than the 0.9 s that it has then, and Y or `rustermd` ends or the Mac restarts before the next window, that window cannot see Y. Then Y is in no tab, and when the shell still runs, A goes as after any Claude that ended.
 
 New sentences, approved by the user on 2026-12-20, as was stopping on the second press when the write still fails:
 
