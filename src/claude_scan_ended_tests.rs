@@ -143,6 +143,30 @@ fn an_ended_tab_keeps_its_conversation_while_the_file_of_its_claude_is_there() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// As before: an old file with the id counts too, also when a process that did
+/// not write it has the id. Here that is the process of the test.
+#[test]
+fn an_ended_tab_keeps_its_conversation_while_an_earlier_file_has_its_process_id() {
+    let dir = scratch("ended-earlier");
+    let pid = std::process::id();
+    let file = dir.join(format!("{pid}.json"));
+    let body = r#"{"sessionId":"own","procStart":"Mon Jan  1 00:00:00 2001"}"#;
+    fs::write(&file, body).unwrap();
+    let folder = Folder::load(&dir);
+    let alive = std::iter::once(pid).collect();
+    assert!(folder.living(&alive).unwrap().is_empty(), "it is of nobody");
+    let scanner = scanner_for(&dir, listed(&[(1, pid, ENDED)]));
+    let own = info("own", Some("mine"));
+    let a = slot(Some(own.clone()));
+    scanner.register(1, Arc::clone(&a));
+    assert!(scanner.scan().is_empty());
+    assert_eq!(value(&a), Some(own));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(scanner.scan(), vec![1]);
+    assert_eq!(value(&a), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A window that starts again finds the tab ended. Nothing is said of it, so
 /// the window keeps the id that it saved.
 #[test]

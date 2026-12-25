@@ -1620,6 +1620,38 @@ fn a_write_after_the_tabs_ended_is_unknown() {
     assert_eq!(answer_of(&mover, 1), Resume::Unknown);
 }
 
+#[test]
+fn a_file_counts_for_the_guard_of_the_move_only_when_its_process_wrote_it() {
+    let sim = Sim::new();
+    let mut mover = sim.mover();
+    moved(&drive(&mut mover));
+    let (first, started) = (conversation(1), 1_700_000_000_000_000);
+    let args = ["/usr/local/bin/claude", "--resume", &first];
+    sim.world().add(made(902), 1, &args);
+    write(
+        &sim.session_file(made(902)),
+        json!({
+            "pid": made(902),
+            "sessionId": conversation(3),
+            "procStart": rusterm::old_install::ps_time(started),
+        })
+        .to_string(),
+    );
+    // It wrote the file; another one did; it does not say when it started.
+    for (now, one, three) in [
+        (started, false, true),
+        (1_800_000_000_000_000, true, false),
+        (0, true, true),
+    ] {
+        sim.world().of(made(902)).started_us = now;
+        for (n, held) in [(1, one), (3, three)] {
+            let answer = answer_of(&mover, n);
+            assert_eq!(answer == Resume::Held, held, "{now} {n}: {answer:?}");
+            assert_eq!(matches!(answer, Resume::Free { .. }), !held, "{now} {n}");
+        }
+    }
+}
+
 /// A session file of a living process that is read while it is written.
 fn broken_session_file(sim: &Sim) -> PathBuf {
     sim.world().add(made(903), 1, &["/usr/local/bin/claude"]);
