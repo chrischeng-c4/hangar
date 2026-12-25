@@ -187,7 +187,7 @@ The questions of the start (is a stop under way, the greeting, the status, the e
 
 **Not quicker.** A normal start is not promised to be shorter. The aim is only that a silent `rustermd` does not hold the picture back.
 
-The design is the artboard "Start: no answer from rustermd yet" on the page "Next: The first picture without an answer (#352)" of the canvas "Rusterm Design".
+The design is the artboard "Start: no answer from rustermd yet" on the page "Current: App lifecycle" of the [canvas "Rusterm Design"](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy). It is built and still waits for the approval of the owner.
 
 ### What a screen that is late does
 
