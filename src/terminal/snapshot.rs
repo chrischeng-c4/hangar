@@ -314,6 +314,35 @@ fn no_cells(cells: &Arc<[Cell]>) -> bool {
 }
 
 impl Snapshot {
+    /// A screen that another program sent, so that the rest of the app can rely
+    /// on its size.
+    ///
+    /// One whose cells are not `columns * rows` is an error: nobody can say
+    /// what it shows. Of any other, only what does not fit is left out: a link,
+    /// or the place of the cursor. A view that is further up than the history
+    /// is taken for one at its top.
+    pub(crate) fn checked(mut self) -> Result<Self, String> {
+        let Size { columns, rows } = self.size;
+        let count = usize::from(columns) * usize::from(rows);
+        if count == 0 || self.cells.len() != count {
+            let cells = self.cells.len();
+            return Err(format!(
+                "a screen of {columns}x{rows} cannot have {cells} cells"
+            ));
+        }
+        let inside = |column, row| column < columns && row < rows;
+        self.links
+            .retain(|run| run.start <= run.end && inside(run.end, run.row));
+        self.cursor_cell = self
+            .cursor_cell
+            .filter(|&(column, row)| inside(column, row));
+        self.cursor = self
+            .cursor
+            .filter(|cursor| inside(cursor.column, cursor.row));
+        self.scroll_offset = self.scroll_offset.min(self.history);
+        Ok(self)
+    }
+
     /// The cells of one row. Panics if `row` is out of range.
     pub fn row(&self, row: u16) -> &[Cell] {
         let columns = usize::from(self.size.columns);

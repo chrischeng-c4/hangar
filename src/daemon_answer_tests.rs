@@ -176,9 +176,10 @@ fn told(answer: io::Result<DaemonResponse>) -> Result<String, String> {
     }
 }
 
-/// The line read as [`DaemonResponse`] and nothing else.
+/// The line read as [`DaemonResponse`] and nothing else, with the check of the
+/// size that every answer gets.
 fn as_the_enum(line: &str) -> Result<String, String> {
-    let read = serde_json::from_str(line);
+    let read = serde_json::from_str::<DaemonResponse>(line).and_then(DaemonResponse::checked);
     told(read.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)))
 }
 
@@ -397,6 +398,11 @@ fn a_broken_answer_is_understood_as_before() {
         rows: 1,
     };
     small.cells = small.cells[..2].into();
+    // They stay inside, so that they are compared too.
+    let cursor = small.cursor.as_mut().unwrap();
+    (cursor.column, cursor.row) = (1, 0);
+    small.cursor_cell = Some((1, 0));
+    small.links[0].end = 1;
     small.above = small.above[..1].into();
     small.below = Arc::new([]);
     let line = screen_line(small);
@@ -441,6 +447,270 @@ fn an_answer_that_ends_early_or_is_no_text_is_an_error() {
     let patiently = ask_patiently(&mut conn);
     assert_eq!(kind(patiently), io::ErrorKind::InvalidData);
     assert_eq!(kind(conn.call(&ASK)), io::ErrorKind::InvalidData);
+}
+
+/// The screen of 0.8.1 with another first character, written as `character`,
+/// and with this title.
+fn written(character: &str, title: &str) -> String {
+    let line =
+        SCREEN_OF_0_8_1
+            .replacen("終", character, 1)
+            .replacen("null", &format!("\"{title}\""), 1);
+    assert!(line.contains(&format!("\"title\":\"{title}\"")));
+    line
+}
+
+#[test]
+fn a_character_is_read_in_each_way_to_write_it() {
+    let bell = written("終", r"a\u0007b\ud83d\ude00");
+    for line in [
+        written("😀", "a\u{7f}😀"),
+        written(r"\ud83d\ude00", "😀"),
+        written(r"\uD83D\uDE00", r"\u7d42"),
+        bell.clone(),
+    ] {
+        same_as_the_enum([line.as_str()]);
+        let first = straight(&line).cells[0].character;
+        assert_eq!(first, if line == bell { '終' } else { '😀' }, "{line}");
+    }
+    assert_eq!(straight(&bell).title.as_deref(), Some("a\u{7}b😀"));
+
+    // Half of a pair, two characters in a cell, or a control character as it is.
+    for line in [
+        written(r"\ud83d", "x"),
+        written(r"\ude00", "x"),
+        written("終", r"\ud83d"),
+        written("終", r"\ude00\ud83d"),
+        written("終", r"\ud83dx"),
+        written("ab", "x"),
+        written("", "x"),
+        written("\u{1}", "x"),
+        written("終", "a\tb"),
+        written("終", "a\u{1b}b"),
+    ] {
+        same_as_the_enum([line.as_str()]);
+        assert!(ASK.read_answer(&line).is_err(), "{line}");
+    }
+}
+
+/// What a field holds that this version does not know is only skipped.
+#[test]
+fn what_is_in_an_unknown_field_is_not_checked() {
+    let with = |value: &str| {
+        let new = format!(r#"{{"new":{value},"size":"#);
+        SCREEN_OF_0_8_1.replacen(r#"{"size":"#, &new, 1)
+    };
+    for value in [r#""\ud83d""#, r#"{"a":["\ude00"]}"#, "1e999"] {
+        let line = with(value);
+        assert!(straight(&line) == straight(SCREEN_OF_0_8_1), "{value}");
+        assert!(as_the_enum(&line).is_err(), "{value}");
+    }
+    // It must be JSON all the same.
+    for value in ["\"\u{1}\"", r#""\x""#, "tru", "[1,]"] {
+        let line = with(value);
+        same_as_the_enum([line.as_str()]);
+        assert!(ASK.read_answer(&line).is_err(), "{value}");
+    }
+}
+
+/// [`full`] with one change.
+fn changed(change: impl FnOnce(&mut Snapshot)) -> Snapshot {
+    let mut screen = full();
+    change(&mut screen);
+    screen
+}
+
+fn with_size(columns: u16, rows: u16) -> Snapshot {
+    changed(|screen| screen.size = Size { columns, rows })
+}
+
+/// Screens whose cells are not `columns * rows`.
+fn of_a_wrong_size() -> Vec<Snapshot> {
+    let empty = |mut screen: Snapshot| {
+        screen.cells = Arc::new([]);
+        screen
+    };
+    vec![
+        with_size(0, 2),
+        with_size(4, 0),
+        with_size(0, 0),
+        empty(with_size(0, 2)),
+        empty(with_size(4, 0)),
+        empty(with_size(0, 0)),
+        empty(full()),
+        with_size(4, 1),
+        with_size(4, 3),
+        with_size(3, 2),
+        with_size(u16::MAX, u16::MAX),
+        changed(|screen| screen.cells = screen.cells[1..].into()),
+        changed(|screen| screen.cells = [&screen.cells[..], &screen.cells[..1]].concat().into()),
+    ]
+}
+
+#[test]
+fn a_screen_of_a_wrong_size_is_refused_and_the_next_answer_is_read() {
+    let good = screen_line(full()) + "\n";
+    for wrong in of_a_wrong_size() {
+        let (size, count) = (wrong.size, wrong.cells.len());
+        let json = serde_json::to_string(&wrong).unwrap();
+        // Read straight, and as the enum.
+        for line in [
+            format!("{}\n", screen_line(wrong)),
+            format!("[\"snapshot\",{json}]\n"),
+        ] {
+            let (mut conn, answers) = answering();
+            for _ in 0..2 {
+                answers.send(line.clone().into_bytes()).unwrap();
+                answers.send(good.clone().into_bytes()).unwrap();
+            }
+            let mut ask = |patiently| match patiently {
+                true => ask_patiently(&mut conn),
+                false => conn.call(&ASK),
+            };
+            for patiently in [false, true] {
+                let what = format!("{size:?}, {count} cells, patiently: {patiently}");
+                match ask(patiently) {
+                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}"),
+                    Ok(_) => panic!("{what}: taken for a screen"),
+                }
+                let next = ask(patiently);
+                let Ok(DaemonResponse::Snapshot { snapshot }) = next else {
+                    panic!("{what}: then {next:?}");
+                };
+                assert!(snapshot == full(), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_does_not_fit_the_screen_is_left_out_and_the_rest_is_kept() {
+    let link = |row, start, end| LinkRun {
+        row,
+        start,
+        end,
+        uri: "https://example.com/".into(),
+    };
+    let at = |column, row| {
+        let shape = CursorShape::Bar;
+        let cursor = Cursor {
+            column,
+            row,
+            shape,
+            blinking: true,
+        };
+        (Some(cursor), Some((column, row)))
+    };
+    let cursor = |(cursor, cell)| {
+        changed(|screen| {
+            screen.cursor = cursor;
+            screen.cursor_cell = cell;
+        })
+    };
+    let links = |links| changed(|screen| screen.links = links);
+    let offset = |offset| changed(|screen| screen.scroll_offset = offset);
+    // 4 columns, 2 rows and 120 lines of history.
+    let fits = [
+        cursor(at(3, 1)),
+        cursor((None, Some((0, 0)))),
+        cursor((at(0, 0).0, None)),
+        links(vec![link(0, 3, 3), link(1, 0, 3)]),
+        offset(120),
+    ];
+    for screen in fits {
+        assert!(straight(&screen_line(screen.clone())) == screen);
+    }
+    let last = u16::MAX;
+    let corrected = [
+        (cursor(at(4, 1)), cursor((None, None))),
+        (cursor(at(3, 2)), cursor((None, None))),
+        (cursor(at(last, last)), cursor((None, None))),
+        (cursor((None, Some((0, 2)))), cursor((None, None))),
+        // One of the two is right.
+        (
+            cursor((at(0, 9).0, Some((1, 1)))),
+            cursor((None, Some((1, 1)))),
+        ),
+        (
+            cursor((at(1, 1).0, Some((9, 0)))),
+            cursor((at(1, 1).0, None)),
+        ),
+        (
+            links(vec![
+                link(0, 0, 4),
+                link(0, 1, 2),
+                link(1, 3, 2),
+                link(1, last, last),
+                link(1, 0, 0),
+                link(2, 0, 1),
+                link(last, 0, 1),
+            ]),
+            links(vec![link(0, 1, 2), link(1, 0, 0)]),
+        ),
+        (offset(121), offset(120)),
+        (offset(usize::MAX), offset(120)),
+    ];
+    for (sent, expected) in corrected {
+        let line = screen_line(sent);
+        assert!(straight(&line) == expected, "{line}");
+        let json = line.split_once(r#""snapshot":"#).unwrap().1;
+        let other = format!("[\"snapshot\",{}]", &json[..json.len() - 1]);
+        assert!(straight(&other) == expected, "{other}");
+    }
+}
+
+/// A `rustermd` at a socket whose answer for a screen is the line in the lock.
+fn serving(socket: &Path, line: &Arc<Mutex<String>>) {
+    let _ = fs::remove_file(socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let line = Arc::clone(line);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let line = Arc::clone(&line);
+            thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                for request in BufReader::new(stream.try_clone().unwrap()).lines() {
+                    let Ok(request) = request else { return };
+                    let answer = match serde_json::from_str(&request).unwrap() {
+                        DaemonRequest::Snapshot { .. } => line.lock().unwrap().clone(),
+                        DaemonRequest::Hello { .. } => line_of(&DaemonResponse::Hello(HelloInfo {
+                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            uptime_secs: 1,
+                            session_count: 1,
+                        })),
+                        _ => line_of(&DaemonResponse::TailLines {
+                            lines: vec!["a line".into()],
+                        }),
+                    };
+                    if stream.write_all(format!("{answer}\n").as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_tab_shows_its_last_screen_until_a_good_one_comes() {
+    let socket = std::env::temp_dir().join(format!("hg-size-{}.sock", std::process::id()));
+    let line = Arc::new(Mutex::new(screen_line(full())));
+    serving(&socket, &line);
+    let client = Arc::new(DaemonClient::connect(&socket).unwrap());
+    let tab = DaemonSessionTransport::unread(Arc::clone(&client), 7, None);
+    assert!(*tab.snapshot() == full());
+    for (index, wrong) in of_a_wrong_size().into_iter().enumerate() {
+        let shown = tab.snapshot();
+        *line.lock().unwrap() = screen_line(wrong);
+        assert!(*tab.snapshot() == *shown, "{index}");
+        // Another question still gets its own answer.
+        assert_eq!(client.tail_lines(7, 1).unwrap(), ["a line"], "{index}");
+        let next = changed(|screen| screen.bells = index as u64 + 2);
+        *line.lock().unwrap() = screen_line(next.clone());
+        assert!(*tab.snapshot() == next, "{index}");
+    }
+    let _ = fs::remove_file(&socket);
 }
 
 /// The screen as the window reads it.
