@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use crate::build_info::Late;
+
+/// Asks a program for the commit it was built from.
+type Revision<'a> = dyn Fn(&Path) -> Result<Option<String>, Late> + 'a;
+
 /// The program of the rush in the app, below `Contents`.
 const HELPER: &str = "Contents/Helpers/rush";
 /// The commit of that program, written by `scripts/bundle-app.sh`.
@@ -129,7 +134,7 @@ pub(crate) fn install_bytes(
     bin: &Path,
     commit: &str,
     legacy: Option<&Path>,
-    revision: &dyn Fn(&Path) -> Option<String>,
+    revision: &Revision<'_>,
 ) -> io::Result<PathBuf> {
     if commit.len() != COMMIT_DIGITS
         || !commit
@@ -197,7 +202,7 @@ fn keep_previous(
     former: Option<&Path>,
     commit: &str,
     legacy: Option<&Path>,
-    revision: &dyn Fn(&Path) -> Option<String>,
+    revision: &Revision<'_>,
 ) {
     if let Some(former) = former.filter(|former| is_plain_file(&former.join("rush"))) {
         let name = former.file_name().and_then(|name| name.to_str());
@@ -221,7 +226,15 @@ fn keep_previous(
     let Some(legacy) = legacy else { return };
     for name in ["rush", "rush.previous"] {
         let candidate = legacy.join(name);
-        if !candidate.is_file() || revision(&candidate).is_none_or(|found| found == commit) {
+        if !candidate.is_file() {
+            continue;
+        }
+        // It can be the version that the daemon has. What is written here stays,
+        // so the next start asks again.
+        let Ok(found) = revision(&candidate) else {
+            return;
+        };
+        if found.is_none_or(|found| found == commit) {
             continue;
         }
         if let Ok(bytes) = fs::read(&candidate) {
@@ -270,8 +283,8 @@ impl Resolver {
         check_commit(&bundle, commit)?;
         let bytes = fs::read(&source)?;
         check_commit(&bundle, commit)?;
-        let revision = crate::build_info::revision;
-        let copy = install_bytes(&bytes, bin, commit, legacy, &revision)?;
+        let revision = &crate::build_info::ask_revision;
+        let copy = install_bytes(&bytes, bin, commit, legacy, revision)?;
         *kept = Some(Kept {
             copy: copy.clone(),
             hash: hex(&Sha256::digest(&bytes)),
@@ -344,7 +357,9 @@ mod tests {
         commit: &str,
         legacy: Option<&Path>,
     ) -> io::Result<PathBuf> {
-        install_bytes(&fs::read(source)?, bin, commit, legacy, &says)
+        install_bytes(&fs::read(source)?, bin, commit, legacy, &|path| {
+            Ok(says(path))
+        })
     }
 
     /// A folder of its own for one test, removed at the end.
@@ -457,6 +472,33 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(fs::read(&first).unwrap(), b"unsigned");
         assert_eq!(fs::read(&second).unwrap(), b"signed");
+    }
+
+    /// A rush that is only slow must not lose its place for good to an older
+    /// one: `rush.previous` is written once.
+    #[test]
+    fn an_installed_rush_that_is_late_is_asked_again_at_the_next_start() {
+        let scratch = Scratch::new("late-legacy");
+        let bin = scratch.bin();
+        let installed = scratch.file("local/rush", &program(OTHER, "installed"));
+        scratch.file("local/rush.previous", &program(THIRD, "older"));
+        let start = |late: &[&str]| {
+            let answer = |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
+                Some(name) if late.contains(&name) => Err(Late),
+                _ => Ok(says(path)),
+            };
+            let new = program(COMMIT, "new");
+            install_bytes(&new, &bin, COMMIT, installed.parent(), &answer).unwrap()
+        };
+        let previous = start(&["rush"]).with_extension("previous");
+        assert!(!previous.exists(), "the older one took its place");
+        start(&["rush", "rush.previous"]);
+        assert!(!previous.exists());
+        start(&[]);
+        assert_eq!(fs::read(&previous).unwrap(), program(OTHER, "installed"));
+        // What is there stays, whoever is late.
+        start(&["rush", "rush.previous"]);
+        assert_eq!(fs::read(&previous).unwrap(), program(OTHER, "installed"));
     }
 
     #[test]
