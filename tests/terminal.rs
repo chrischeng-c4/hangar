@@ -4,6 +4,7 @@
 #[path = "support/home.rs"]
 mod home;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -173,13 +174,32 @@ fn the_program_starts_in_the_folder_with_a_terminal_of_its_own() {
 fn the_environment_is_what_the_caller_gave() {
     let script = "echo \"$TERM $COLORTERM $TERM_PROGRAM $LC_CTYPE [$HOME] [$MINE]\"; \
                   tput colors";
-    let run = start(options(script).env("MINE", "a b"));
+    let run = start(options(script).env("MINE", "a b").env("HOME", "/mine"));
     let screen = run.end();
     assert_eq!(
         screen.row_text(0),
-        "xterm-256color truecolor rusterm UTF-8 [] [a b]"
+        "xterm-256color truecolor rusterm UTF-8 [/mine] [a b]"
     );
     assert_eq!(screen.row_text(1), "256");
+
+    // Nothing of the environment of the test is in it.
+    let run = start(options("env | cut -d= -f1 | xargs").size(200, 24));
+    let names = run.end().row_text(0);
+    let names: BTreeSet<&str> = names.split_whitespace().collect();
+    let given = ["PATH", "HOME", "HISTFILE", "__CF_USER_TEXT_ENCODING"];
+    let of_a_tab = [
+        "TERM",
+        "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "LC_CTYPE",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "PWD",
+    ];
+    let of_the_shell = ["SHLVL", "_"];
+    let all = given.iter().chain(&of_a_tab).chain(&of_the_shell);
+    assert_eq!(names, all.copied().collect());
 
     let run = start(options("echo \"$TERM\"").env("TERM", "vt100"));
     assert_eq!(run.end().row_text(0), "vt100");
