@@ -291,6 +291,8 @@ fn closed_tabs_that_end_late_do_not_hold_the_window() {
     let mut host = waiting(&daemon);
     assert_eq!(daemon.asked("close_session", Some(closed)), 1);
     host.wait("tab", |h| h.grid(0).contains("ready"));
+    // It has not ended, so it does not run unseen.
+    assert!(host.has("session-1"), "{}", host.texts());
     assert!(
         host.start.elapsed() < HELD / 9,
         "{:?}",
