@@ -1175,7 +1175,10 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
         assert!(ok && !said.contains("pipeline"), "{said}");
         let mut on = f.command();
         on.args(topic);
-        assert!(text(on).1.contains("rusterm pipeline"));
+        let (_, said) = text(on);
+        assert!(said.contains("rusterm pipeline"));
+        let codes = said.contains("'pipeline' ends with 1 for each error");
+        assert_eq!(codes, topic.len() == 1, "{said}");
     }
     let mcp = |mut c: Command| {
         let mut child = c

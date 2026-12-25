@@ -513,9 +513,11 @@ fn the_help_names_the_exit_codes() {
     assert!(main.contains("  3  Not known"), "{main}");
     let codes = main.split("EXIT CODES").nth(1).unwrap();
     let codes = codes.split("ENVIRONMENT").next().unwrap();
-    for other in ["'tty'", "'restart'", "'pipeline'"] {
+    for other in ["'tty'", "'restart'"] {
         assert!(codes.contains(other), "no {other}: {codes}");
     }
+    // The codes of `pipeline` are named only where it is on (tests/hive.rs).
+    assert!(!main.contains("pipeline"), "{main}");
     assert!(help_text(HelpTopic::Agent).contains("`3`: **not known.**"));
 }
 
