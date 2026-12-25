@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rusterm::daemon::{SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
 use rusterm::daemon_client::DaemonClient;
+use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use support::slow_app::{empty_home, grid, wait, ECHO};
 use support::slow_daemon::SlowDaemon;
@@ -23,6 +24,13 @@ use weave_desktop::testing::Harness;
 /// end, so that the test has one too.
 const LATE: Duration = Duration::from_secs(8);
 
+/// The shell of each tab here, with nothing of the user's home.
+fn shell() -> SpawnOptions {
+    sh(ECHO)
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env("HISTFILE", "/dev/null")
+}
+
 fn open(socket: &Path) -> Harness {
     let (path, control) = (socket.to_owned(), socket.with_extension("ctl"));
     Harness::open(1000., 600., move |wake| {
@@ -30,7 +38,7 @@ fn open(socket: &Path) -> Harness {
             move || wake.wake(),
             || {
                 Ok(Launch {
-                    options: sh(ECHO),
+                    options: shell(),
                     fallback: false,
                 })
             },
@@ -56,7 +64,7 @@ fn the_window_shows_its_tab_before_the_subscription_is_answered() {
     empty_home();
     let daemon = SlowDaemon::start("subscribe");
     let direct = DaemonClient::connect(&daemon.direct).unwrap();
-    let tab = SpawnSessionRequest::from_options("w".into(), sh(ECHO), false);
+    let tab = SpawnSessionRequest::from_options("w".into(), shell(), false);
     direct.spawn_session(tab).unwrap();
     until(&direct, "ready");
     daemon.hold(&["subscribe"], LATE);

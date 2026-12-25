@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon::{SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
 use rusterm::daemon_client::DaemonClient;
 use rusterm::old_install::MacProcesses;
+use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use support::slow_app::{empty_home, grid, wait, ECHO};
 use support::slow_daemon::{Cut, SlowDaemon};
@@ -25,6 +26,13 @@ use weave_desktop::testing::Harness;
 /// Longer than the window asks, and with an end.
 const FROZEN: Duration = Duration::from_secs(45);
 
+/// The shell of each tab here, with nothing of the user's home.
+fn shell() -> SpawnOptions {
+    sh(ECHO)
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env("HISTFILE", "/dev/null")
+}
+
 /// The window as `main` opens it, and how many shells it wanted to start.
 fn open(socket: &Path) -> (Harness, Arc<AtomicUsize>) {
     let launched = Arc::new(AtomicUsize::new(0));
@@ -35,7 +43,7 @@ fn open(socket: &Path) -> (Harness, Arc<AtomicUsize>) {
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 Ok(Launch {
-                    options: sh(ECHO),
+                    options: shell(),
                     fallback: false,
                 })
             },
@@ -66,7 +74,7 @@ fn with_a_tab(tag: &str) -> (SlowDaemon, DaemonClient) {
     empty_home();
     let daemon = SlowDaemon::start(tag);
     let direct = DaemonClient::connect(&daemon.direct).unwrap();
-    let tab = SpawnSessionRequest::from_options("w".into(), sh(ECHO), false);
+    let tab = SpawnSessionRequest::from_options("w".into(), shell(), false);
     direct.spawn_session(tab).unwrap();
     let end = Instant::now() + PATIENCE;
     while !direct.tail_lines(0, 20).unwrap().concat().contains("ready") {
