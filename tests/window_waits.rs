@@ -404,9 +404,13 @@ fn a_layout_that_did_not_arrive_is_sent_again_at_the_quit() {
 fn another_rustermd_gets_the_layout_at_the_quit() {
     let mut app = App::open("quit-another");
     app.second_tab();
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.last("subscribe").is_none() {
+        assert!(Instant::now() < end, "no subscription");
+        app.serve(Duration::from_millis(5));
+    }
     app.settle();
     app.daemon.server.shutdown();
-    let end = Instant::now() + PATIENCE;
     while app.daemon.direct.exists() || !app.daemon.said_end() {
         assert!(Instant::now() < end, "the old rustermd is still there");
         std::thread::sleep(Duration::from_millis(5));
