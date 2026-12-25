@@ -17,8 +17,9 @@ use std::sync::OnceLock;
 
 use rusterm::terminal::SpawnOptions;
 
-/// Set for a test program that has its home. A test program that another one
-/// starts keeps what it is given, also when that is no home at all.
+/// Set for a test program that has its home. A test program that inherits this
+/// from another one keeps what it is given, also when that is no home at all.
+/// One that is started with `alone()` keeps a temporary home.
 const KEPT: &str = "RUSTERM_TEST_HOME";
 /// A made-up folder that stands for the home of the user.
 pub const USER: &str = "RUSTERM_TEST_USER_HOME";
@@ -46,10 +47,19 @@ static MADE: OnceLock<PathBuf> = OnceLock::new();
 static BEFORE_MAIN: extern "C" fn() = make;
 
 extern "C" fn make() {
-    if std::env::var_os(KEPT).is_some() || std::env::var_os("HOME").is_some_and(is_temporary) {
+    if std::env::var_os(KEPT).is_some() {
         return;
     }
     let user = of_the_user();
+    if std::env::var_os("HOME").is_some_and(is_temporary) {
+        // A test, or the person, chose it. Only what is in the real one goes.
+        for name in NAMES_FILES_OF_THE_USER {
+            if std::env::var_os(name).is_some_and(|file| Path::new(&file).starts_with(&user)) {
+                std::env::remove_var(name);
+            }
+        }
+        return;
+    }
     let home = temporary().join(format!("rusterm-home-{}", std::process::id()));
     // Of an earlier program with the same number, which was killed.
     let _ = std::fs::remove_dir_all(&home);

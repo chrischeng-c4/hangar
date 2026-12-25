@@ -8,7 +8,8 @@ On GitHub the home is empty and thrown away, so a mistake is not visible there.
 
 `tests/support/home.rs` is the one place for this.
 
-- **Each test program has a home of its own.** The file sets `HOME` to a new folder below the temporary folder, before `main` starts, and removes it at the end. It also sets `HISTFILE=/dev/null` and removes the variables that name files of the user, for example `CLAUDE_CONFIG_DIR` and `ZDOTDIR`. Whatever inherits the environment of the test is covered: a window, a `rustermd`, a tab, git.
+- **Each test program has a home of its own.** The file sets `HOME` to a new folder below the temporary folder, before `main` starts, and removes it at the end. It also sets `HISTFILE=/dev/null` and removes the variables that name files of the user, for example `CLAUDE_CONFIG_DIR` and `ZDOTDIR`. A home that is temporary already is kept, without the variables that still name the real one. Whatever inherits the environment of the test is covered: a window, a `rustermd`, a tab, git.
+- **The one exception is the Rust toolchain.** Some scripts call `cargo` or `rustc`, so `CARGO_HOME` and `RUSTUP_HOME` keep naming the folders of the user. In a new home they would download a toolchain.
 - **A program with an environment of its own is started with `alone()`**, not with `env_clear()` or `inherit_env = false`. It exists for the options of a tab and for `Command`. It clears the environment and gives the program the home of the test, no history file, and `__CF_USER_TEXT_ENCODING`: without that one, the system libraries of macOS read `.CFUserTextEncoding` in the real home when a program starts. A `HOME` that the test sets itself wins.
 
 The app does not change: a tab of the user keeps its history.

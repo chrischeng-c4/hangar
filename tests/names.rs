@@ -333,6 +333,10 @@ fn tracked_files(root: &Path) -> Vec<String> {
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z"])
+        // Not the settings of the person who runs this (docs/test-homes.md).
+        .env("HOME", "/var/empty")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("XDG_CONFIG_HOME")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

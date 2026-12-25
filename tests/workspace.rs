@@ -60,11 +60,14 @@ fn open_dialog() -> Window {
     window
 }
 
-/// Makes a folder that comes first by name in the home of these tests.
-fn first_folder_in_home() -> &'static str {
-    let name = "a-folder";
-    std::fs::create_dir_all(home::home().join(name)).unwrap();
-    name
+/// Makes the folders that come first by name in the home of these tests, the
+/// first one last.
+fn first_folders_in_home() -> [&'static str; 2] {
+    let names = ["a-folder", "B-folder"];
+    for name in names.iter().rev() {
+        std::fs::create_dir_all(home::home().join(name)).unwrap();
+    }
+    names
 }
 
 fn value(window: &Window, id: &str) -> String {
@@ -171,7 +174,7 @@ fn error(window: &Window) -> Option<String> {
 
 #[test]
 fn the_button_opens_the_dialog_with_the_keyboard_in_folder() {
-    first_folder_in_home();
+    first_folders_in_home();
     let mut window = open_dialog();
     assert_eq!(focused(&window), Some(FOLDER));
     assert_eq!(value(&window, FOLDER), "");
@@ -278,12 +281,15 @@ fn hidden_folders_are_listed_only_for_a_typed_dot() {
 
 #[test]
 fn a_tilde_is_the_home_folder() {
-    let first = first_folder_in_home();
+    let folders = first_folders_in_home();
 
     let mut window = open_dialog();
     window.type_text("~/");
     window.wait("the folders", |w| w.has("folder-row-0"));
-    assert_eq!(window.name("folder-row-0"), format!("~/{first}"));
+    for (row, folder) in folders.iter().enumerate() {
+        let shown = window.name(&format!("folder-row-{row}"));
+        assert_eq!(shown, format!("~/{folder}"));
+    }
 }
 
 #[test]

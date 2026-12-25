@@ -174,9 +174,10 @@ fn the_script_also_ends_what_left_its_parent_in_the_trial_folder() {
 
 #[test]
 fn a_sweep_refuses_a_folder_that_is_no_temporary_folder() {
-    let home = home::of_the_user();
-    for folder in [Path::new("/"), home.as_path(), Path::new("/private/tmp")] {
-        assert!(!sweep(folder).status.success(), "{}", folder.display());
+    // A home of nobody: with a mistake in the check, the sweep would end what
+    // works in the real one.
+    for folder in ["/", "/Users/nobody-has-this-name", "/private/tmp"] {
+        assert!(!sweep(Path::new(folder)).status.success(), "{folder}");
     }
 }
 
