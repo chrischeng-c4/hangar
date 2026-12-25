@@ -229,7 +229,11 @@ fn keep_previous(
         if !candidate.is_file() {
             continue;
         }
-        let found = revision(&candidate).ok().flatten();
+        // It can be the version that the daemon has. What is written here stays,
+        // so the next start asks again.
+        let Ok(found) = revision(&candidate) else {
+            return;
+        };
         if found.is_none_or(|found| found == commit) {
             continue;
         }

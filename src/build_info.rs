@@ -61,33 +61,34 @@ pub(crate) fn components(rush: Option<&str>) -> [(&'static str, Version<'_>); 3]
 }
 
 /// What Settings knows of the Rush that new tabs run.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum Rush {
+    /// It was not asked, or did not answer in time. This says nothing about it.
+    #[default]
+    NoAnswer,
     /// It is being asked.
     Asking,
     /// Its version, or `None` when there is no Rush that says one.
     Says(Option<String>),
 }
 
-impl Default for Rush {
-    fn default() -> Self {
-        Self::Says(None)
-    }
-}
-
 impl Rush {
     /// What stands in the place of its version.
     pub(crate) fn version(&self) -> Option<&str> {
         match self {
+            Self::NoAnswer => None,
             Self::Asking => Some("Checking…"),
             Self::Says(version) => version.as_deref(),
         }
     }
 
+    /// Only an answer can say this.
     fn is_other_than(&self, commit: &str) -> bool {
-        self.version()
-            .and_then(|version| version.split_once('@'))
-            .is_none_or(|(_, found)| found != commit)
+        let Self::Says(version) = self else {
+            return false;
+        };
+        let found = version.as_deref().and_then(|v| v.split_once('@'));
+        found.is_none_or(|(_, found)| found != commit)
     }
 }
 
@@ -114,7 +115,7 @@ pub(crate) fn rush() -> Rush {
 }
 
 fn ask_rush(program: &std::path::Path) -> Rush {
-    Rush::Says(probe(program))
+    ask(program).map_or_else(|Late| Rush::NoAnswer, Rush::Says)
 }
 
 /// Use the same shell resolution as new tabs. Never run a login fallback,
