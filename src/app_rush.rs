@@ -470,6 +470,36 @@ mod tests {
         assert_eq!(fs::read(&second).unwrap(), b"signed");
     }
 
+    /// A rush that is only slow must not lose its place for good to an older
+    /// one: `rush.previous` is written once.
+    #[test]
+    fn an_installed_rush_that_is_late_is_asked_again_at_the_next_start() {
+        let scratch = Scratch::new("late-legacy");
+        let bin = scratch.bin();
+        let answer = |commit: &str| {
+            format!("#!/bin/sh\necho '{{\"version\":\"0.7.0\",\"git_sha\":\"{commit}\",\"dirty\":false}}'\n")
+        };
+        let installed = scratch.file("local/rush", b"#!/bin/sh\nexec sleep 5\n");
+        let older = scratch.file("local/rush.previous", answer(THIRD).as_bytes());
+        let legacy = installed.parent();
+        let start = || {
+            let revision = &crate::build_info::ask_revision;
+            let copy = install_bytes(b"the program", &bin, COMMIT, legacy, revision).unwrap();
+            copy.with_extension("previous")
+        };
+        let asked = |limit| crate::build_info::TEST_LIMIT.set(Some(limit));
+
+        // Long enough for the older one, whose answer must not count.
+        asked(std::time::Duration::from_secs(1));
+        assert!(!start().exists(), "{}", older.display());
+
+        fs::remove_file(&installed).unwrap();
+        let installed = scratch.file("local/rush", answer(OTHER).as_bytes());
+        asked(std::time::Duration::from_secs(60));
+        let previous = start();
+        assert_eq!(fs::read(previous).unwrap(), fs::read(installed).unwrap());
+    }
+
     #[test]
     fn a_damaged_copy_is_refused_and_not_replaced() {
         let scratch = Scratch::new("damaged");

@@ -6,9 +6,11 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rusterm::daemon::DaemonServer;
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use support::slow_app::{command, grid, prompt, wait, App};
-use support::slow_daemon::SlowDaemon;
+use support::slow_daemon::{Cut, SlowDaemon};
+use support::PATIENCE;
 use surface::Rect;
 use surface_app::{Modifiers, PointerButton, PointerInput, PointerPhase};
 use weave_desktop::testing::Harness;
@@ -308,6 +310,115 @@ fn a_quit_sends_the_last_layout() {
     quit(&mut app);
     let layout = app.direct.status().expect("status").layout;
     assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+/// A restart of the window ends it in the middle of a wake. What else came with
+/// this wake is applied after the end has waited.
+#[test]
+fn what_changes_after_the_wait_of_a_quit_arrives_in_the_same_second() {
+    let mut app = App::open("quit-after");
+    app.second_tab();
+    app.settle();
+    app.daemon
+        .hold(&["save_layout"], Duration::from_millis(300));
+    quit(&mut app);
+    command(&mut app.harness, "[", true);
+    // The window goes, and `rustermd` stays.
+    drop(app.harness);
+    let layout = app.direct.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+/// Both waits of a window that ends, the one of the quit and the one when the
+/// window goes, share one second.
+#[test]
+fn a_quit_waits_one_second_in_all_for_a_late_rustermd() {
+    let took = [0, 1, 2].map(|round| {
+        let mut app = App::open(&format!("quit-late-{round}"));
+        app.second_tab();
+        app.settle();
+        app.daemon.hold(&["save_layout"], Duration::from_secs(60));
+        command(&mut app.harness, "[", true);
+        let start = Instant::now();
+        quit(&mut app);
+        command(&mut app.harness, "]", true);
+        drop(app.harness);
+        start.elapsed()
+    });
+    // A busy machine is not late three times. Two waits would take 2 s.
+    assert!(
+        took.iter().min() < Some(&Duration::from_millis(1800)),
+        "{took:?}"
+    );
+}
+
+#[test]
+fn a_quit_that_was_called_off_takes_nothing_from_the_next_one() {
+    let mut app = App::open("quit-cancel");
+    app.second_tab();
+    app.settle();
+    let runtime = app.harness.runtime_mut();
+    assert!(!runtime.request_close().expect("a question"));
+    app.harness.draw();
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("quit-cancel").expect("a press");
+    // Longer than a quit waits.
+    app.serve(Duration::from_millis(1200));
+    app.daemon
+        .hold(&["save_layout"], Duration::from_millis(300));
+    command(&mut app.harness, "[", true);
+    quit(&mut app);
+    let layout = app.direct.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+/// Changes the shown tab while the layout cannot arrive.
+fn lose_a_layout(app: &mut App) {
+    // The window tries twice.
+    app.daemon.cut("save_layout", Cut::Before);
+    app.daemon.cut("save_layout", Cut::Before);
+    let before = app.daemon.asked("save_layout", None);
+    command(&mut app.harness, "[", true);
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.asked("save_layout", None) < before + 2 {
+        assert!(Instant::now() < end, "the layout was not sent twice");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_layout_that_did_not_arrive_is_sent_again_at_the_quit() {
+    let mut app = App::open("quit-again");
+    app.second_tab();
+    app.settle();
+    lose_a_layout(&mut app);
+    quit(&mut app);
+    drop(app.harness);
+    let layout = app.direct.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+/// The new `rustermd` has never seen the layout, also when it is the same as
+/// the one that the old one took.
+#[test]
+fn another_rustermd_gets_the_layout_at_the_quit() {
+    let mut app = App::open("quit-another");
+    app.second_tab();
+    app.settle();
+    app.daemon.server.shutdown();
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.direct.exists() {
+        assert!(Instant::now() < end, "the old rustermd is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let another = DaemonServer::start(&app.daemon.direct).expect("another");
+    app.settle();
+    quit(&mut app);
+    drop(app.harness);
+    let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
+    let layout = client.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 1);
+    another.shutdown();
 }
 
 #[test]

@@ -454,6 +454,57 @@ mod revision_tests {
         assert_eq!(ask_revision(&path.with_extension("gone")), Ok(None));
     }
 
+    /// The state in Settings for an app that was built for the commit `c` * 40,
+    /// and whose daemon was found to be of that commit.
+    fn shown(rush: &Rush) -> String {
+        let daemon = TelemetrySnapshot {
+            sync_state: "Synced".into(),
+            ..Default::default()
+        };
+        rush_state(Some(&daemon), rush, Some(&"c".repeat(40))).to_owned()
+    }
+
+    #[test]
+    fn settings_shows_the_known_state_for_a_rush_that_is_late_twice() {
+        // It never answers, so the second question is late too.
+        let late = ask_rush(&rush("late-twice", "exec sleep 5", ""));
+        assert_eq!(shown(&late), "Synced");
+        assert_eq!(late.version(), None, "the line of Rush says unavailable");
+    }
+
+    #[test]
+    fn settings_shows_the_known_state_while_rush_is_asked_and_when_nobody_asked() {
+        assert_eq!(shown(&Rush::Asking), "Synced");
+        assert_eq!(shown(&Rush::default()), "Synced");
+        assert_eq!(Rush::Asking.version(), Some("Checking…"));
+    }
+
+    #[test]
+    fn settings_shows_a_mismatch_for_a_rush_that_is_not_the_expected_one() {
+        TEST_LIMIT.set(Some(Duration::from_secs(60)));
+        let path = rush("in-time", "", "");
+        assert_eq!(shown(&ask_rush(&path)), "Synced");
+        let gone = ask_rush(&path.with_extension("gone"));
+        assert_eq!(shown(&gone), "Mismatch", "there is no rush");
+        for version in ["0.9.0".to_owned(), format!("0.9.0@{}", "d".repeat(40))] {
+            assert_eq!(shown(&Rush::Says(Some(version))), "Mismatch");
+        }
+    }
+
+    #[test]
+    fn settings_shows_a_daemon_that_is_not_there_or_too_old_before_the_rush() {
+        let commit = "c".repeat(40);
+        let state = |daemon| rush_state(daemon, &Rush::Says(None), Some(&commit)).to_owned();
+        assert_eq!(state(None), "Unavailable");
+        let old = TelemetrySnapshot::default();
+        assert_eq!(state(Some(&old)), "Restart required · rustermd");
+        // An app that was built for no commit compares nothing.
+        let mut daemon = old;
+        daemon.sync_state = "Update pending".into();
+        let shown = rush_state(Some(&daemon), &Rush::Says(None), None);
+        assert_eq!(shown, "Update pending");
+    }
+
     /// Any program that the app starts at the same moment on another thread can
     /// get a copy of the open output, and keeps it for as long as it runs.
     #[test]
