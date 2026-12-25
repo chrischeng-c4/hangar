@@ -98,7 +98,7 @@ A `rustermd` that does not answer at all gives the message after about 21 s, and
 
 ### The first layout (#352)
 
-The window used to send its layout once before its first frame, and to wait for the answer, up to 20 s. Then the thread for the layout sent the same layout again. Now only the thread sends it, with the first build of the view.
+The window used to send its layout once before its first frame, and to wait for the answer, up to 20 s. Then the thread for the layout sent the same layout again. Now only the thread sends it, as soon as the window is set up.
 
 - Nothing in the window reads this answer. What the window shows comes from the status that it already has.
 - **A `rustermd` that has no layout yet** (it has just started, or its tabs were opened by the CLI) goes on without one until the request arrives. That is the state that it had before the window was opened. A second window that asks in this time takes the workspaces from `workspaces.json`, as every first window does, and a `hive` command that comes neither from a tab nor with a profile counts for the Default profile.
