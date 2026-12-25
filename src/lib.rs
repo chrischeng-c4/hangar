@@ -3489,14 +3489,8 @@ fn window(
                 }
             });
             let layout_sessions = Rc::clone(&sessions);
-            let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
             effect(move || {
-                let next = state.with(Rusterm::daemon_layout);
-                let mut last = last_layout.borrow_mut();
-                if last.as_ref() != Some(&next) {
-                    *last = Some(next.clone());
-                    layout_sessions.save_daemon_layout(next);
-                }
+                layout_sessions.save_daemon_layout(state.with(Rusterm::daemon_layout));
             });
         }
         if let Some(saver) = saver {
@@ -3921,6 +3915,8 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
         rusterm.quit_dialog = None;
         rusterm.quit_confirmed = true;
     });
+    // The effect that sends the layout runs only after this.
+    sessions.save_daemon_layout(state.0.with(Rusterm::daemon_layout));
     // The tabs run on in rustermd, and get what was typed last.
     sessions.flush();
     end_window(state, sessions);

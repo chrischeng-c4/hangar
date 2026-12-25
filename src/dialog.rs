@@ -1012,7 +1012,11 @@ fn build_versions(app: &Rusterm) -> V {
     .children(rows.chain(std::iter::once({
         let snap = app.telemetry.as_ref();
         let build = snap.map(|s| &s.build);
-        let state = rush_state(snap, &app.rush_version, option_env!(crate::names::var!("RUSH_SHA")));
+        let state = rush_state(
+            snap,
+            &app.rush_version,
+            option_env!(crate::names::var!("RUSH_SHA")),
+        );
         let version = build
             .and_then(|b| b["version"].as_str())
             .unwrap_or("unknown");
