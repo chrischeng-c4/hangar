@@ -1,7 +1,9 @@
 //! A tab that cannot be looked at does not stop the nudges of the others (#347).
 
 use std::fs;
-use std::path::Path;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver};
 
@@ -214,7 +216,78 @@ fn a_failure_that_holds_the_lock_stops_neither_the_nudges_nor_the_reports() {
     assert_eq!(desk.text(before).matches("Please present").count(), 1);
     assert_eq!(desk.handle.nudge_count(before), 1);
 
-    // The switch works, and so does the end.
+    // The switch works, and `rustermd` still ends the thread.
     desk.handle.set_enabled(false);
     assert!(!desk.handle.is_enabled());
+    desk.daemon.shutdown();
+    let worker = desk.handle.worker.as_ref().unwrap();
+    wait("the end of the thread", || worker.is_finished());
+}
+
+#[test]
+fn a_failure_forgets_only_the_nudge_that_was_due() {
+    let mut engine = AutoNudgeEngine::default();
+    let start = Instant::now();
+    let turn = |engine: &mut AutoNudgeEngine, now| {
+        for state in [State::Working, State::Done] {
+            engine.observe(7, Program::Claude, state, None, 0, now);
+        }
+        engine.next_due().unwrap().1
+    };
+    let first = turn(&mut engine, start);
+    // The next turn ends while the look at the first one still goes on.
+    let second = turn(&mut engine, start + Duration::from_secs(9));
+    engine.give_up(7, first);
+    assert_eq!(engine.next_due(), Some((7, second)));
+    engine.give_up(7, second);
+    assert_eq!(engine.next_due(), None);
+    engine.give_up(8, second);
+}
+
+/// Set in a copy of this test program that only fails and says so.
+const FAILS: &str = "HG_NUDGE_FAILS";
+
+/// What the copy writes to its error output, and whether it went on to its end.
+/// Everything that Rust writes by itself is in there too.
+#[test]
+fn a_failure_is_one_line_without_text_of_the_tab_and_is_never_a_second_failure() {
+    if std::env::var_os(FAILS).is_some() {
+        let place = guarded(|| panic!("inside of {}", String::from("my secret"))).unwrap_err();
+        report(7, &place);
+        return;
+    }
+    let name = "auto_nudge::fail_tests::\
+                a_failure_is_one_line_without_text_of_the_tab_and_is_never_a_second_failure";
+    let copy = || {
+        let mut copy = Command::new(std::env::current_exe().unwrap());
+        copy.args(["--exact", name, "--nocapture"]).env(FAILS, "1");
+        copy
+    };
+    let output = copy().output().unwrap();
+    let written = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{written}");
+    let lines: Vec<&str> = written.lines().collect();
+    assert_eq!(lines.len(), 1, "{written}");
+    assert!(lines[0].contains("tab 7: failed at "), "{written}");
+    assert!(lines[0].contains("auto_nudge_fail_tests.rs:"), "{written}");
+    assert!(!written.contains("secret"), "{written}");
+
+    // Nobody reads the error output any more.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    let status = copy()
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer)))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn a_failure_outside_of_a_look_is_not_kept_back() {
+    assert_eq!(guarded(|| {}), Ok(()));
+    assert!(!LOOKING.get());
+    assert!(guarded(|| panic!("a made-up failure")).is_err());
+    assert!(!LOOKING.get());
+    assert!(FAILED_AT.take().is_none());
 }
