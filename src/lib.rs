@@ -97,6 +97,7 @@ pub mod pull_request;
 mod restart_ui_tests;
 pub mod rush_bridge;
 mod sample;
+pub mod seen;
 mod sessions;
 mod shell_commands;
 pub mod sort;

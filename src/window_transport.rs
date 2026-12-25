@@ -19,6 +19,7 @@ use crate::daemon_client::{line_in, DaemonClient, DaemonSessionTransport, Subscr
 use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
+use crate::seen::{self, Seen};
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
@@ -219,6 +220,8 @@ struct Work {
     last: SessionId,
     /// When the window hears of the details that wait, at the latest.
     details_due: Option<Instant>,
+    /// macOS said that nobody can see the window, and no key came since.
+    unseen: bool,
     stop: bool,
 }
 
@@ -1111,6 +1114,71 @@ mod tests {
             Arc::new(tab),
             surface_platform::Clipboard::memory(),
         )
+    }
+
+    /// The next window of this thread hears of `Seen`.
+    fn covered(name: &str) -> (DaemonServer, Arc<DaemonClient>, WindowTransport, Seen) {
+        let seen = Seen::default();
+        seen::tell_next_window(&seen);
+        let (server, client, readers, tab) = attached(name);
+        tab.set_shown(true);
+        until("the first screen", || {
+            tab.is_current() && is_quiet(&readers, tab.id)
+        });
+        seen.set(false);
+        (server, client, tab, seen)
+    }
+
+    /// As in a tab that was just shown: the wheel and the pointer must not act
+    /// on a screen that is a second old.
+    #[test]
+    fn a_window_that_is_seen_again_has_no_current_screen_until_it_is_read() {
+        let (server, client, tab, seen) = covered("seen-again");
+        let prints = |text: &str| {
+            client.write_user(tab.id, text.as_bytes()).unwrap();
+            until(text, || {
+                client
+                    .tail_lines(tab.id, 3)
+                    .unwrap()
+                    .concat()
+                    .contains(text)
+            });
+            tab.readers.mark(tab.id);
+        };
+        let waits = || lock(&tab.readers.shared.work).tabs[&tab.id].screen_due;
+        // One of these comes right after a screen, so it has to wait.
+        let waited = (0..20).any(|n| {
+            prints(&format!("a{n}-"));
+            thread::sleep(Duration::from_millis(100));
+            waits()
+        });
+        assert!(waited, "each screen was read at once");
+        assert!(tab.is_current(), "nobody looks, so nothing changes");
+        prints("last");
+        seen.set(true);
+        until("a current screen", || tab.is_current() && !waits());
+        assert!(tab.snapshot().text().contains("last"));
+        server.shutdown();
+    }
+
+    /// macOS can be wrong, or its message can be lost.
+    #[test]
+    fn a_key_shows_that_the_window_is_in_use() {
+        let (server, _client, tab, seen) = covered("in-use");
+        let unseen = || lock(&tab.readers.shared.work).unseen;
+        assert!(unseen());
+        tab.write_user(b"a").unwrap();
+        assert!(!unseen(), "a key");
+        // Until macOS says it again.
+        seen.set(false);
+        assert!(unseen());
+        tab.scroll(1);
+        assert!(!unseen(), "the wheel");
+        seen.set(false);
+        // A command types too, and nobody looks.
+        tab.send_control_input("b", false).unwrap();
+        assert!(unseen(), "a command");
+        server.shutdown();
     }
 
     /// No reader has or gets a question for the tab.
