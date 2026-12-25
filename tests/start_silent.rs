@@ -5,7 +5,7 @@
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -186,30 +186,40 @@ fn a_rustermd_that_is_stopped_right_after_the_greeting_is_waited_for() {
     let written = format!("daemon {} {started}\n", ending.id());
     let (path, noted) = (socket.clone(), record.clone());
     let pid = ending.id();
+    // It answers greetings. The first other question ends it: the record of a
+    // stop is there, and nothing listens at the path any more. The window keeps
+    // the connection of its greeting, so each one has a thread.
+    let serve = Arc::new(move |mut stream: UnixStream| {
+        let requests = BufReader::new(stream.try_clone().unwrap());
+        for line in requests.lines().map_while(Result::ok) {
+            if !line.contains("\"hello\"") {
+                std::fs::write(&noted, &written).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                return;
+            }
+            let hello = serde_json::json!({"kind": "hello", "daemon_pid": pid,
+                "protocol_version": DAEMON_PROTOCOL_VERSION,
+                "uptime_secs": 1, "session_count": 1});
+            if writeln!(stream, "{hello}").is_err() {
+                return;
+            }
+        }
+    });
     // It ends with the test program at the latest.
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            stream.set_read_timeout(Some(PATIENCE)).unwrap();
-            let requests = BufReader::new(stream.try_clone().unwrap());
-            for line in requests.lines().map_while(Result::ok) {
-                if !line.contains("\"hello\"") {
-                    std::fs::write(&noted, &written).unwrap();
-                    std::fs::remove_file(&path).unwrap();
-                    return;
-                }
-                let hello = serde_json::json!({"kind": "hello", "daemon_pid": pid,
-                    "protocol_version": DAEMON_PROTOCOL_VERSION,
-                    "uptime_secs": 1, "session_count": 1});
-                writeln!(stream, "{hello}").unwrap();
-            }
+        for stream in listener.incoming().flatten() {
+            let serve = Arc::clone(&serve);
+            std::thread::spawn(move || serve(stream));
         }
     });
     let (harness, launched) = open(&socket);
     let shown = texts(&harness);
+    let stopped = record.exists();
     drop(harness);
     ending.kill().unwrap();
     ending.wait().unwrap();
     let _ = std::fs::remove_file(record);
+    assert!(stopped, "nothing but greetings was asked");
     assert!(shown.contains("Your tabs are still ending"), "{shown}");
     assert_eq!(launched.load(Ordering::SeqCst), 0);
 }
