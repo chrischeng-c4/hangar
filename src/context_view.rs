@@ -181,15 +181,22 @@ pub(crate) fn chip(app: &Rusterm, index: usize, session: &Session) -> Option<V> 
     ))
 }
 
-/// The Claude tabs of the shown workspace. `home` is the user's folder.
-fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
+/// The Claude tabs of all workspaces: the effort of each is kept, also of one
+/// that nobody looks at. `home` is the user's folder.
+pub(crate) fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
     let inspected = app.inspected().map(|session| &session.tab_id);
-    let sessions = app.current().map(|ws| &ws.sessions).into_iter().flatten();
-    sessions
-        .filter(|session| runs_claude(session))
-        .filter_map(|session| {
+    let shown: HashSet<&str> = app
+        .current()
+        .map(|ws| ws.sessions.iter().map(|s| s.tab_id.as_str()).collect())
+        .unwrap_or_default();
+    let tabs = app.profiles.iter().flat_map(|desk| {
+        let sessions = desk.workspaces.iter().flat_map(|w| &w.sessions);
+        sessions.map(move |session| (desk, session))
+    });
+    tabs.filter(|(_, session)| runs_claude(session))
+        .filter_map(|(desk, session)| {
             let binding = Binding {
-                profile_id: app.profile.id.clone(),
+                profile_id: desk.profile.id.clone(),
                 auth_source: session.auth_source,
             };
             Some(Want {
@@ -197,6 +204,7 @@ fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
                 session_id: session.claude_session_id.clone()?,
                 projects: binding.config(home).join("projects"),
                 inspected: inspected == Some(&session.tab_id),
+                shown: shown.contains(session.tab_id.as_str()),
             })
         })
         .collect()
@@ -207,6 +215,45 @@ fn all(app: &Rusterm) -> impl Iterator<Item = &Session> {
         .iter()
         .flat_map(|profile| &profile.workspaces)
         .flat_map(|workspace: &Workspace| &workspace.sessions)
+}
+
+impl Rusterm {
+    /// Keeps the effort that is known of the conversation of each tab (#384):
+    /// what the Inspector shows, so the status of Claude Code before the last
+    /// answer. Without either, what was known stays.
+    pub(crate) fn note_efforts(&mut self) {
+        let found = &self.context;
+        let tabs = self
+            .profiles
+            .iter_mut()
+            .flat_map(|profile| &mut profile.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions);
+        for tab in tabs.filter(|tab| runs_claude(tab)) {
+            let Some(id) = tab.claude_session_id.as_deref() else {
+                continue;
+            };
+            let Some(usage) = found.get(&tab.tab_id).filter(|u| u.session_id == id) else {
+                continue;
+            };
+            let record = usage.record.as_ref().filter(|r| r.session_id == id);
+            // An answer that was in the file before fills an empty place only:
+            // it can be from before `/effort`.
+            let may_change = usage.fresh || !tab.efforts.contains_key(id);
+            let known = match (record.filter(|r| r.model.is_some()), &usage.answer) {
+                (Some(record), _) => &record.effort,
+                (None, Some(answer)) if answer.model.is_some() && may_change => &answer.effort,
+                _ => continue,
+            };
+            match known.as_deref().and_then(crate::effort::level) {
+                Some(level) => {
+                    tab.efforts.insert(id.to_owned(), level.to_owned());
+                }
+                None => {
+                    tab.efforts.remove(id);
+                }
+            }
+        }
+    }
 }
 
 /// Keeps the reader on the tabs that are shown.
@@ -247,6 +294,9 @@ pub(crate) fn watch(cx: &mut Setup, state: ReadSignal<Rusterm>, set_state: Write
         }
     });
     cx.receive(founds, move |found| {
-        set_state.update(|app| app.context = found);
+        set_state.update(|app| {
+            app.context = found;
+            app.note_efforts();
+        });
     });
 }

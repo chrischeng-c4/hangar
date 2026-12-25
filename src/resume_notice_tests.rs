@@ -389,6 +389,94 @@ fn resume_asks_the_guard_again() {
     assert!(tab.program == Program::Claude && tab.resume_pending);
 }
 
+/// The level of another conversation of the tab is not used (#384).
+#[test]
+fn the_start_resumes_with_the_effort_of_the_conversation() {
+    for (efforts, line) in [
+        (&[("x", "medium")][..], "claude --resume x --effort medium"),
+        (&[("z", "max")][..], "claude --resume x"),
+        (&[][..], "claude --resume x"),
+    ] {
+        let home = Home::new();
+        home.said("x");
+        let mut tab = tab(Some("x"), None);
+        for (id, word) in efforts {
+            tab.efforts.insert((*id).to_owned(), (*word).to_owned());
+        }
+        let (_window, _state, _sessions, log) = window(&home, vec![tab]);
+        // The whole line, up to its end: a shell that is not yet raw makes a
+        // newline of the Enter.
+        let until = Instant::now() + Duration::from_secs(60);
+        while !typed(&log).ends_with(['\r', '\n']) {
+            assert!(Instant::now() < until, "{:?}", typed(&log));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(typed(&log).trim_end(), line);
+    }
+}
+
+#[test]
+fn the_button_resumes_with_the_effort_of_the_conversation() {
+    let home = Home::new();
+    home.held("x");
+    let mut tab = tab(Some("x"), None);
+    tab.efforts.insert("x".to_owned(), "low".to_owned());
+    let (mut window, state, sessions, log) = window(&home, vec![tab]);
+    at_prompt(state, &sessions, 0);
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    press(&mut window, "resume-now");
+    wait_typed(&log, "claude --resume x --effort low\r");
+}
+
+/// A conversation that moved goes on under another id and keeps its level.
+#[test]
+fn a_moved_conversation_keeps_its_effort_at_the_start() {
+    let home = Home::new();
+    home.moved("x", "y");
+    home.said("y");
+    let mut tab = tab(Some("x"), None);
+    tab.efforts.insert("x".to_owned(), "low".to_owned());
+    let (_window, state, _sessions, log) = window(&home, vec![tab]);
+    wait_typed(&log, "claude --resume y --effort low");
+    let saved = state
+        .0
+        .with(|h| h.saved().active.workspaces[0].tabs[0].clone());
+    assert_eq!(
+        saved.claude_efforts.get("y").map(String::as_str),
+        Some("low")
+    );
+}
+
+#[test]
+fn a_moved_conversation_keeps_its_effort_after_a_press() {
+    for kind in [Kind::Resume, Kind::Listed] {
+        let home = Home::new();
+        home.moved("x", "y");
+        home.said("y");
+        let mut tab = tab(None, None);
+        tab.waiting_claude_session_id = Some("x".to_owned());
+        tab.efforts.insert("x".to_owned(), "low".to_owned());
+        let mut shown = rusterm(vec![tab]);
+        let id = shown.workspaces[0].sessions[0].tab_id.clone();
+        let (end, line) = shown.click(&id, "x").unwrap().line().unwrap();
+        assert_eq!(
+            (end.as_str(), line.as_str()),
+            ("y", "claude --resume y --effort low")
+        );
+        shown.note(&id, "x", State::Free, &binding(DEFAULT));
+        shown.told(Told {
+            kind,
+            tab_id: id,
+            id: "x".to_owned(),
+            live: None,
+            outcome: Outcome::Typed(end),
+        });
+        let efforts = &shown.workspaces[0].sessions[0].efforts;
+        assert_eq!(efforts.get("y").map(String::as_str), Some("low"));
+    }
+}
+
 #[test]
 fn resume_is_off_while_the_prompt_is_not_empty() {
     let home = Home::new();

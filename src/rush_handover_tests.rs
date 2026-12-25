@@ -359,6 +359,23 @@ fn a_new_daemon_that_is_broken_has_failed_however_it_ends() {
     }
 }
 
+/// It says that it is broken and ends before the look is over, so both are in
+/// one look (#386). Nothing about this end speaks against it.
+#[test]
+fn an_answer_counts_before_the_end_that_the_same_look_sees() {
+    let handover = Handover::new("same-look", &["bad-state-b", "killed-b"]);
+    let mut supervisor = Supervisor::default();
+    // Nobody stops it: the time of a step is never over, so one poll does all.
+    HELD.set(Some(handover.root.join("never")));
+    ENDS_IN_THE_LOOK.set(true);
+    let state = handover.poll(&mut supervisor);
+    ENDS_IN_THE_LOOK.set(false);
+    assert_eq!(state, "Mismatch", "record: {:?}", handover.record());
+    let record = handover.record().unwrap();
+    assert!(record.contains(", reason=its state"), "{record}");
+    assert_eq!(handover.starts(), "a plain, b candidate, a plain");
+}
+
 /// The Mac shuts down, or somebody ends it. The Rush is not to blame.
 #[test]
 fn a_new_daemon_that_is_ended_from_outside_is_only_late() {

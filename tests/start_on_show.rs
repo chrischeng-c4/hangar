@@ -602,7 +602,47 @@ fn a_tab_that_still_runs_is_attached_and_the_others_do_not_start() {
     assert_eq!(desk.typed(3), Desk::resumed(3));
 }
 
+/// A window that finds the shell of a tab in `rustermd` keeps what the file
+/// has of the effort.
+#[test]
+fn a_tab_that_is_attached_keeps_its_effort() {
+    let mut state = one_workspace(2, 0);
+    let efforts = json!({ conversation(1): "medium" });
+    state["workspaces"][0]["tabs"][1]["claude_efforts"] = efforts.clone();
+    let mut desk = Desk::open(&state);
+    desk.wait("the resume", |d| d.typed(1).contains("--effort medium"));
+    desk.quit();
+    desk.start_window();
+    // A change, so that the file is written anew.
+    let pin = json!({ "session_id": tab_id(1) });
+    desk.call("tab.pin", pin).unwrap();
+    let saved = desk.quit();
+    let tab = &saved["workspaces"][0]["tabs"][0];
+    assert_eq!(tab["pinned"], true, "{saved}");
+    assert_eq!(tab["claude_efforts"], efforts);
+}
+
 // ----- the first look -------------------------------------------------------------
+
+/// The first look at a tab and a text to one that is not started resume with
+/// the effort that the file holds for the conversation (#384).
+#[test]
+fn a_tab_that_starts_later_is_resumed_with_its_effort() {
+    let mut state = one_workspace(3, 0);
+    for n in [0, 1] {
+        let tabs = &mut state["workspaces"][0]["tabs"];
+        tabs[n]["claude_efforts"] = json!({ conversation(n): "medium" });
+    }
+    let mut desk = Desk::open(&state);
+    desk.wait("the shown tab", |d| d.typed(2) == Desk::resumed(2));
+    let line = |n| format!("claude --resume {} --effort medium\n", conversation(n));
+    let focus = json!({ "session_id": tab_id(0) });
+    desk.call("tab.focus", focus).unwrap();
+    desk.wait("the resume line", |d| d.typed(0) == line(0));
+    let send = json!({ "session_id": tab_id(1), "text": "hello" });
+    desk.call("tab.send", send).unwrap();
+    desk.wait("the resume line", |d| d.typed(1).starts_with(&line(1)));
+}
 
 #[test]
 fn showing_a_tab_starts_it_once_and_the_window_does_not_wait() {

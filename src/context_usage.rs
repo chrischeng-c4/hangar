@@ -563,7 +563,20 @@ fn answer_of(line: &Value) -> Option<Answer> {
 /// The last answer of the main conversation in the tail of a conversation
 /// file, subagents left out. After a compaction its model still counts, but
 /// not its tokens.
+#[cfg(test)]
 pub(crate) fn last_answer(path: &Path) -> Option<Answer> {
+    last_marked(path).map(|(answer, _)| answer)
+}
+
+/// What names the answer of a line: its id, else that of the line.
+fn mark_of(line: &Value) -> Option<String> {
+    let of = |value: &Value, name: &str| value.get(name)?.as_str().map(str::to_owned);
+    let message = line.get("message").and_then(|message| of(message, "id"));
+    message.or_else(|| of(line, "uuid"))
+}
+
+/// As [`last_answer`], with what names the answer.
+fn last_marked(path: &Path) -> Option<(Answer, Option<String>)> {
     let (mut file, meta) = open_plain(path)?;
     let start = meta.len().saturating_sub(TAIL_LIMIT);
     file.seek(SeekFrom::Start(start)).ok()?;
@@ -587,14 +600,15 @@ pub(crate) fn last_answer(path: &Path) -> Option<Answer> {
             if compacted {
                 answer.tokens = None;
             }
-            return Some(answer);
+            return Some((answer, mark_of(&line)));
         }
     }
-    compacted.then_some(Answer {
+    let nothing = Answer {
         tokens: None,
         model: None,
         effort: None,
-    })
+    };
+    compacted.then_some((nothing, None))
 }
 
 /// The tokens of the whole conversation, without input read from the cache.
@@ -862,6 +876,9 @@ pub(crate) struct Want {
     pub projects: PathBuf,
     /// The Inspector shows it: only then its conversation file is read.
     pub inspected: bool,
+    /// Its workspace is shown. Of another one only what a resume needs is
+    /// reported.
+    pub shown: bool,
 }
 
 /// What was read for a tab.
@@ -870,6 +887,8 @@ pub(crate) struct Usage {
     pub session_id: String,
     pub record: Option<Record>,
     pub answer: Option<Answer>,
+    /// The answer came after the reader began to read the conversation file.
+    pub fresh: bool,
     pub totals: Option<Totals>,
 }
 
@@ -896,11 +915,66 @@ enum Ask {
     Prune(HashSet<String>, Duration),
 }
 
+/// The last answer of a tab that is not inspected and whose status says
+/// nothing: it has the effort that a resume needs. No totals are read.
+#[derive(Default)]
+struct Glance {
+    version: Option<(PathBuf, u64, Option<SystemTime>)>,
+    /// Without its tokens: nothing shows them.
+    answer: Option<Answer>,
+    mark: Option<String>,
+}
+
+impl Glance {
+    fn look(&mut self, path: Option<PathBuf>) {
+        let version = path.and_then(version_of);
+        if version == self.version {
+            return;
+        }
+        let found = version.as_ref().and_then(|(path, ..)| last_marked(path));
+        (self.answer, self.mark) = match found {
+            Some((answer, mark)) => (Some(effort_only(&answer)), mark),
+            None => (None, None),
+        };
+        self.version = version;
+    }
+}
+
+/// Of an answer what a resume needs: its effort, and whether it names a model.
+fn effort_only(answer: &Answer) -> Answer {
+    Answer {
+        tokens: None,
+        model: answer.model.as_ref().map(|_| String::new()),
+        effort: answer.effort.clone(),
+    }
+}
+
+/// The same of a record.
+fn effort_only_of(record: &Record) -> Record {
+    Record {
+        session_id: record.session_id.clone(),
+        used_percentage: None,
+        tokens: None,
+        model: record.model.as_ref().map(|_| String::new()),
+        effort: record.effort.clone(),
+        cost_usd: None,
+        written_at: 0,
+    }
+}
+
+/// What changes when the file does.
+fn version_of(path: PathBuf) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = fs::symlink_metadata(&path).ok()?;
+    Some((path, meta.len(), meta.modified().ok()))
+}
+
 /// A conversation file as it was read last.
 #[derive(Default)]
 struct Talk {
     version: Option<(PathBuf, u64, Option<SystemTime>)>,
     answer: Option<Answer>,
+    /// Of the last answer in the tail of the file.
+    mark: Option<String>,
     totals: TotalsReader,
     more: bool,
 }
@@ -908,16 +982,15 @@ struct Talk {
 impl Talk {
     /// Reads what changed, at most one step of the totals.
     fn look(&mut self, path: Option<PathBuf>) {
-        let version = path.and_then(|path| {
-            let meta = fs::symlink_metadata(&path).ok()?;
-            Some((path, meta.len(), meta.modified().ok()))
-        });
+        let version = path.and_then(version_of);
         if version == self.version && !self.more {
             return;
         }
         match &version {
             Some((path, ..)) => {
-                let tail = last_answer(path);
+                let found = last_marked(path);
+                self.mark = found.as_ref().and_then(|(_, mark)| mark.clone());
+                let tail = found.map(|(answer, _)| answer);
                 self.more = self.totals.step(path);
                 self.answer = self.totals.answer(tail);
             }
@@ -974,6 +1047,9 @@ fn work(
     let mut wants: Vec<Want> = Vec::new();
     let mut places = Transcripts::default();
     let mut talks: HashMap<(PathBuf, String), Talk> = HashMap::new();
+    let mut glances: HashMap<(PathBuf, String), Glance> = HashMap::new();
+    // The last answer when the reading of a file began, by conversation.
+    let mut first: HashMap<(PathBuf, String), Option<String>> = HashMap::new();
     let mut last = Found::new();
     let mut due = Instant::now();
     loop {
@@ -985,12 +1061,22 @@ fn work(
         match ask {
             Ok(Ask::Want(tabs)) => {
                 wants = tabs;
+                glances.retain(|(projects, id), _| {
+                    wants
+                        .iter()
+                        .any(|w| w.session_id == *id && w.projects == *projects)
+                });
                 // Another workspace may be shown for a moment only.
+                first.retain(|(projects, id), _| {
+                    wants
+                        .iter()
+                        .any(|w| w.session_id == *id && w.projects == *projects)
+                });
                 if talks.len() > KEPT_TALKS {
                     talks.retain(|(projects, id), _| {
                         wants
                             .iter()
-                            .any(|w| w.session_id == *id && w.projects == *projects)
+                            .any(|w| w.shown && w.session_id == *id && w.projects == *projects)
                     });
                 }
             }
@@ -1016,15 +1102,48 @@ fn work(
                     session_id: want.session_id.clone(),
                     record: data_dir.and_then(|data| read_record(data, &want.tab_id)),
                     answer: None,
+                    fresh: false,
                     totals: None,
                 };
+                // A record that names a model says the effort; the file is
+                // then not what counts.
+                let covered = usage
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.session_id == want.session_id && r.model.is_some());
+                let key = (want.projects.clone(), want.session_id.clone());
+                // What names the last answer, when the file was read.
+                let mut read = None;
                 if want.inspected {
-                    let key = (want.projects.clone(), want.session_id.clone());
-                    let talk = talks.entry(key).or_default();
-                    talk.look(places.place(&want.projects, &want.session_id));
+                    let talk = talks.entry(key.clone()).or_default();
+                    let path = places.place(&want.projects, &want.session_id);
+                    let there = path.is_some();
+                    talk.look(path);
                     more |= talk.more;
                     usage.answer = talk.answer.clone();
                     usage.totals = talk.totals.totals();
+                    read = there.then(|| talk.mark.clone());
+                } else if !covered {
+                    let path = places.place(&want.projects, &want.session_id);
+                    let there = path.is_some();
+                    let glance = glances.entry(key.clone()).or_default();
+                    glance.look(path);
+                    usage.answer = glance.answer.clone();
+                    read = there.then(|| glance.mark.clone());
+                }
+                match read {
+                    Some(mark) if !covered => {
+                        usage.fresh = *first.entry(key).or_insert_with(|| mark.clone()) != mark;
+                    }
+                    // The reading begins anew when the record is gone.
+                    _ if covered => {
+                        first.remove(&key);
+                    }
+                    _ => {}
+                }
+                if !want.shown {
+                    usage.record = usage.record.as_ref().map(effort_only_of);
+                    usage.answer = usage.answer.as_ref().map(effort_only);
                 }
                 (want.tab_id.clone(), usage)
             })

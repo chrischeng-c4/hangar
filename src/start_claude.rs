@@ -110,6 +110,8 @@ pub(crate) struct Click {
     pub binding: Binding,
     pub places: Places,
     pub typed: Typed,
+    /// What the tab keeps of the effort of its conversations.
+    pub efforts: crate::effort::Efforts,
 }
 
 /// `None` when another tab has the conversation `id`. Reads no file.
@@ -133,6 +135,7 @@ pub(crate) fn resume_now(rusterm: &Rusterm, tab_id: &str, id: &str) -> Option<Cl
         },
         places: Places::current(),
         typed: rusterm.typed.clone(),
+        efforts: tab.efforts.clone(),
     })
 }
 
@@ -168,6 +171,8 @@ impl Click {
             return Err(guard.unknown(&self.id));
         }
         let line = resume_line(&free.end).ok_or_else(|| guard.unknown(&self.id))?;
+        let effort = crate::effort::of(&self.efforts, &[&free.end, &self.id]);
+        let line = crate::effort::with(line, effort);
         Ok((free.end, self.binding.auth_source.claude_line(&line)))
     }
 }

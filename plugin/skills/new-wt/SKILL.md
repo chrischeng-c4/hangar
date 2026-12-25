@@ -7,12 +7,12 @@ argument-hint: "[task]"
 Use this for a task that stands on its own and may run beside this session. For a quick question or a small edit, do it here or with a subagent.
 
 1. Choose a short name, for example `fix-login`. It becomes the worktree and the branch, and both must be new.
-2. Choose a model for the task.
+2. Choose a model and an effort for the task. For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The levels are `low`, `medium`, `high`, `xhigh`, `max`.
 3. Write the first task into a file. The new session sees nothing of this conversation, so give the goal, the files to read, the limits, and what "done" means.
 4. Start it:
 
 ```sh
-rusterm wt new <name> --model <model> --prompt-file <file> --bg
+rusterm wt new <name> --model <model> --effort <level> --prompt-file <file> --bg
 ```
 
 Add `--ws <ws>` for another workspace, `--base <ref>` to start somewhere else than the latest `origin/main`.

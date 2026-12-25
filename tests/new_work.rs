@@ -423,6 +423,36 @@ fn the_task_is_one_argument_whatever_is_in_it() {
     assert!(!line.contains("second line") && line.len() < 512, "{line}");
 }
 
+/// (#383)
+#[test]
+fn the_effort_goes_to_claude_beside_the_model() {
+    let world = World::new();
+    let mut wanted = request("fix");
+    wanted.model = Some("sonnet".into());
+    wanted.effort = Some("medium".into());
+    world.run(&wanted).expect("started");
+    assert_eq!(
+        world.args()[..3],
+        ["--name=ws:fix", "--model=sonnet", "--effort=medium"]
+    );
+}
+
+/// (#383)
+#[test]
+fn an_effort_that_claude_does_not_have_makes_nothing() {
+    for word in ["", "Medium", "ultracode", "low --x"] {
+        let world = World::new();
+        let mut wanted = request("fix");
+        wanted.effort = Some(word.into());
+        let error = world.run(&wanted).expect_err(word);
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            assert!(error.contains(level), "{word:?}: {error}");
+        }
+        assert!(world.app.methods().is_empty(), "{:?}", world.app.methods());
+        world.nothing_made();
+    }
+}
+
 #[test]
 fn a_long_task_from_a_file_arrives_whole() {
     let world = World::new();
@@ -853,8 +883,8 @@ fn a_missing_base_or_workspace_or_app_makes_nothing() {
 fn the_tool_takes_the_same_request() {
     let args: Map<String, Value> = serde_json::from_value(json!({
         "name": "fix", "workspace": "ws", "branch": "b", "base": "main",
-        "agent": "claude", "model": "haiku", "session_name": "n",
-        "prompt": "do it now", "background": true
+        "agent": "claude", "model": "haiku", "effort": "low",
+        "session_name": "n", "prompt": "do it now", "background": true
     }))
     .unwrap();
     let wanted = Request {
@@ -864,6 +894,7 @@ fn the_tool_takes_the_same_request() {
         base: Some("main".into()),
         agent: Some("claude".into()),
         model: Some("haiku".into()),
+        effort: Some("low".into()),
         session_name: Some("n".into()),
         prompt: Some("do it now".into()),
         prompt_file: None,
@@ -893,6 +924,10 @@ fn the_tool_takes_the_same_request() {
         .find(|t| t["name"] == new_work::TOOL)
         .expect("the tool is listed");
     assert_eq!(tool["inputSchema"]["required"], json!(["name"]));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
 }
 
 fn words(line: &[&str]) -> Vec<String> {
@@ -917,6 +952,8 @@ fn the_command_and_its_help() {
             "--agent",
             "claude",
             "--model=haiku",
+            "--effort",
+            "medium",
             "--session-name",
             "n",
             "--prompt",
@@ -925,6 +962,7 @@ fn the_command_and_its_help() {
             "--json",
         ],
         &["rusterm", "wt", "new", "fix", "--prompt-file=/t"],
+        &["rusterm", "wt", "new", "fix", "--effort=max"],
         &["rusterm", "wt", "--help"],
         &["rusterm", "wt", "new", "--help"],
         &["rusterm", "help", "wt"],
@@ -950,6 +988,16 @@ fn the_command_and_its_help() {
     rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
     let help = String::from_utf8(out).unwrap();
     assert!(help.contains("rusterm wt new <name>"), "{help}");
+    let mut out = Vec::new();
+    let line = words(&["rusterm", "help", "wt"]);
+    rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
+    let usage = String::from_utf8(out).unwrap();
+    assert!(usage.contains("[--effort <level>]"), "{usage}");
+    let mut out = Vec::new();
+    let line = words(&["rusterm", "help", "agent"]);
+    rusterm::cli::run_with_io(&line, socket, None, &mut out, &mut err);
+    let guide = String::from_utf8(out).unwrap();
+    assert!(guide.contains("--effort medium"), "{guide}");
 }
 
 #[test]
@@ -989,6 +1037,7 @@ fn the_plugin_is_valid_and_its_skill_names_real_commands() {
     }
     assert!(found >= 2, "the skill shows its commands");
     assert!(skill.contains("rusterm wt new "));
+    assert!(skill.contains("--effort <level>"));
 }
 
 /// The built program, as it is typed in a shell of the repository.

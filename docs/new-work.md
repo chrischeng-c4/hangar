@@ -6,11 +6,12 @@ One command makes a new worktree on a new branch, opens a tab in it and starts a
 
 ```text
 rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
-               [--agent claude] [--model <model>] [--session-name <name>]
+               [--agent claude] [--model <model>] [--effort <level>]
+               [--session-name <name>]
                [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
 
-The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `agent`, `model`, `session_name`, `prompt`, `prompt_file` and `background`.
+The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`.
 
 The name of the command and of the skill may still change. The words of the command are constants in `src/new_work.rs`; the name of the skill is its folder in `plugin/skills/`.
 
@@ -69,8 +70,9 @@ Limits, checked before anything is made:
 
 ## The agent
 
-Only `claude`. Its arguments are `--name=<session name>`, `--model=<model>` when given, `--append-system-prompt <brief>`, then `--` and the task.
+Only `claude`. Its arguments are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
 
+- **Effort** ([#383](https://github.com/chrischeng-c4/rusterm/issues/383)). `--effort <level>` says how much the new session thinks. The levels are those of Claude Code: `low`, `medium`, `high`, `xhigh`, `max` (one list, `src/effort.rs`). Another word is refused before anything is made. Without the option the line is as before, and Claude Code takes its own setting. A choice that works: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The effort of a tab is [kept over a resume](restart-window.md#the-effort-of-a-resumed-conversation-384).
 - **Brief.** Rush adds the [start text](agent-context.md) to a `claude` that it starts, but not when the line has a task, and this `claude` is not started by Rush. So `wt exec` adds it, once. `RUSTERM_AGENT_CONTEXT=0` turns it off.
 - **Profiles.** A tab with an own sign-in source starts `$RUSTERM_CLAUDE`, as the app does for its other lines.
 - **Program.** `claude` is looked up in the `PATH` of the tab. A shell alias or function called `claude` is not used.

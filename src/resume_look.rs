@@ -574,6 +574,7 @@ pub(crate) fn has_by_now(tab: &Session, id: &str) -> bool {
 }
 
 fn copy_conversation(from: Session, to: &mut Session) {
+    to.efforts.extend(from.efforts);
     to.claude_session_id = from.claude_session_id;
     to.waiting_claude_session_id = from.waiting_claude_session_id;
     to.taken_up_early = from.taken_up_early;

@@ -1295,6 +1295,7 @@ fn look_at(label: &str, content: &str) -> (PathBuf, Worker, impl Fn() -> Option<
         session_id: SESSION.into(),
         projects,
         inspected: true,
+        shown: true,
     }]);
     let next = move || {
         let mut found: Found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -1340,6 +1341,116 @@ fn reading_finds_the_answer_before_a_long_line() {
     assert_eq!(next().and_then(|answer| answer.tokens), Some(111));
 }
 
+/// The effort of a tab that nobody inspects is needed to resume it (#384).
+/// Without a status the conversation file says it, and no totals are read.
+#[test]
+fn a_tab_that_is_not_inspected_and_has_no_status_has_its_last_answer() {
+    let data = scratch("effort");
+    let projects = data.join("projects");
+    write(
+        projects.join(format!("-work/{SESSION}.jsonl")),
+        &answer("a", (1, 10, 100, 5), false).replace(NO_MODEL, MODEL),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker::start(Some(data), Duration::from_millis(20), move |found| {
+        let _ = tx.send(found);
+    });
+    worker.want(vec![Want {
+        tab_id: TAB.into(),
+        session_id: SESSION.into(),
+        projects,
+        inspected: false,
+        shown: true,
+    }]);
+    let found: Found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let answer = found[TAB].answer.clone().expect("the answer");
+    assert_eq!(answer.effort.as_deref(), Some("high"));
+    assert_eq!(found[TAB].totals, None);
+}
+
+const UNSEEN: &str = "1c0a9d6f-3e68-4f1b-8e7f-4b2d8c9f5a21";
+
+/// What a resume needs of a tab in a workspace that is not shown.
+fn of_unseen(found: &Found) -> (Option<Record>, Option<Answer>) {
+    let usage = &found[UNSEEN];
+    assert_eq!(usage.totals, None);
+    (usage.record.clone(), usage.answer.clone())
+}
+
+/// A tab that nobody sees reports only what a resume needs (#384). `write`
+/// puts `tokens` and `effort` where the reader finds them for it. Each change
+/// is followed by one of a tab that is seen, which is read first: a report with
+/// that one was made after the change was there, and no other report comes.
+fn reports_only_the_effort(label: &str, write: impl Fn(&Path, u64, &str)) {
+    let data = scratch(label);
+    let projects = data.join("projects");
+    let seen = |n: u64| write_record(&data, TAB, &record(Some(1.), Some(n))).unwrap();
+    seen(1);
+    write(&data, 10, "medium");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker::start(Some(data.clone()), Duration::from_millis(5), move |found| {
+        let _ = tx.send(found);
+    });
+    let want = |tab: &str, shown| Want {
+        tab_id: tab.into(),
+        session_id: SESSION.into(),
+        projects: projects.clone(),
+        inspected: false,
+        shown,
+    };
+    worker.want(vec![want(TAB, true), want(UNSEEN, false)]);
+    let next = || -> Found { rx.recv_timeout(Duration::from_secs(20)).unwrap() };
+    let seen_tokens = |found: &Found| found[TAB].record.as_ref().unwrap().tokens;
+    let first = of_unseen(&next());
+    for n in 2..12 {
+        write(&data, 10 + n, "medium");
+        seen(n);
+        let found = next();
+        assert_eq!(seen_tokens(&found), Some(n), "a report for the unseen tab");
+        assert_eq!(of_unseen(&found), first);
+    }
+    // Its effort is reported.
+    write(&data, 99, "low");
+    let changed = of_unseen(&next());
+    assert_ne!(changed, first);
+    // Once its workspace is shown and the Inspector shows it, everything is
+    // there at once.
+    let inspected = Want {
+        inspected: true,
+        ..want(UNSEEN, true)
+    };
+    worker.want(vec![want(TAB, true), inspected]);
+    let found = next();
+    let usage = &found[UNSEEN];
+    let tokens = usage.record.as_ref().and_then(|r| r.tokens);
+    let tokens = tokens.or_else(|| usage.answer.as_ref().and_then(|a| a.tokens));
+    assert!(tokens.is_some(), "{usage:?}");
+}
+
+#[test]
+fn a_record_of_a_tab_that_is_not_shown_reports_only_its_effort() {
+    reports_only_the_effort("unseen-record", |data, tokens, effort| {
+        let mut record = record(Some(tokens as f64), Some(tokens));
+        record.effort = Some(effort.into());
+        record.cost_usd = Some(tokens as f64);
+        write_record(data, UNSEEN, &record).unwrap();
+    });
+}
+
+#[test]
+fn a_conversation_of_a_tab_that_is_not_shown_reports_only_its_effort() {
+    reports_only_the_effort("unseen-talk", |data, tokens, effort| {
+        let line = answer("a", (1, 10, tokens, 5), false)
+            .replace(NO_MODEL, MODEL)
+            .replace("high", effort);
+        let talk = data.join(format!("projects/-work/{SESSION}.jsonl"));
+        // In one step: a reader must not find half a line.
+        write(data.join("talk.tmp"), &line);
+        fs::create_dir_all(talk.parent().unwrap()).unwrap();
+        fs::rename(data.join("talk.tmp"), talk).unwrap();
+    });
+}
+
 #[test]
 fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     use std::sync::mpsc;
@@ -1366,6 +1477,7 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
         session_id: SESSION.into(),
         projects: projects.clone(),
         inspected,
+        shown: true,
     };
     let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
     // Not inspected: the record, and nothing of the conversation file.
@@ -1415,4 +1527,52 @@ fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     assert_eq!(read_record(&data, TAB), None);
     worker.want(Vec::new());
     assert!(next().is_empty());
+}
+
+/// What was in the file at the first look is not new (#384). Also not what came
+/// while a record said the effort, when the record is gone.
+#[test]
+fn only_an_answer_that_comes_later_is_fresh() {
+    let data = scratch("fresh");
+    let projects = data.join("projects");
+    let talk = projects.join(format!("-work/{SESSION}.jsonl"));
+    let answers = |ids: &[&str]| {
+        let lines: String = ids
+            .iter()
+            .map(|id| answer(id, (1, 10, 100, 5), false).replace(NO_MODEL, MODEL))
+            .collect();
+        write(data.join("talk.tmp"), &lines);
+        fs::create_dir_all(talk.parent().unwrap()).unwrap();
+        fs::rename(data.join("talk.tmp"), &talk).unwrap();
+    };
+    answers(&["a"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker::start(Some(data.clone()), Duration::from_millis(5), move |found| {
+        let _ = tx.send(found);
+    });
+    worker.want(vec![Want {
+        tab_id: TAB.into(),
+        session_id: SESSION.into(),
+        projects,
+        inspected: false,
+        shown: true,
+    }]);
+    let next = |ready: &dyn Fn(&Usage) -> bool| loop {
+        let mut found: Found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let usage = found.remove(TAB).unwrap();
+        if ready(&usage) {
+            return usage;
+        }
+    };
+    assert!(!next(&|_| true).fresh);
+    answers(&["a", "b"]);
+    assert!(next(&|_| true).fresh);
+    write_record(&data, TAB, &record(Some(1.), Some(1))).unwrap();
+    assert!(!next(&|usage| usage.record.is_some()).fresh);
+    answers(&["a", "b", "c"]);
+    fs::remove_file(record_dir(&data).join(format!("{TAB}.json"))).unwrap();
+    let usage = next(&|usage| usage.record.is_none() && usage.answer.is_some());
+    assert!(!usage.fresh, "{usage:?}");
+    answers(&["a", "b", "c", "d"]);
+    assert!(next(&|_| true).fresh);
 }

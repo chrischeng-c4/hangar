@@ -79,6 +79,11 @@ fn conversation(session: &str) {
 
 /// A window with one tab that claims to be Claude and has the conversation `session`.
 fn claude(n: u8, session: &str) -> Window {
+    claude_with(n, session, None)
+}
+
+/// The same, with the effort that the file has for the conversation.
+fn claude_with(n: u8, session: &str, effort: Option<&str>) -> Window {
     let home = home();
     let folder = home.join(format!("work-{n}"));
     std::fs::create_dir_all(&folder).unwrap();
@@ -88,7 +93,8 @@ fn claude(n: u8, session: &str) -> Window {
         json!({
             "version": 1, "selected": 0, "inspector_open": true,
             "workspaces": [{ "name": "home", "folder": null, "selected": 0,
-                "tabs": [{ "folder": folder, "tab_id": tab_id(n), "claude_session_id": session }] }],
+                "tabs": [{ "folder": folder, "tab_id": tab_id(n), "claude_session_id": session,
+                    "claude_efforts": effort.map_or(json!({}), |e| json!({ session: e })) }] }],
         })
         .to_string(),
     )
@@ -125,6 +131,58 @@ const ROWS: [&str; 4] = [
     "inspector-cost",
     "inspector-tokens",
 ];
+
+/// What the Inspector reads is kept with the tab, so that a resume can say it
+/// again (#384). The answers of [`conversation`] have the effort `low`.
+#[test]
+fn the_effort_of_the_last_answer_is_saved_with_the_tab() {
+    let mut window = claude(20, "sess-20");
+    ready(&mut window);
+    conversation("sess-20");
+    let file = home().join("workspaces-20.json");
+    window.wait("the effort in the saved file", |_| {
+        std::fs::read_to_string(&file).is_ok_and(|text| {
+            let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+            saved["workspaces"][0]["tabs"][0]["claude_efforts"] == json!({"sess-20": "low"})
+        })
+    });
+}
+
+/// The conversation file can be older than the level that is kept: it has the
+/// answer from before `/effort`.
+#[test]
+fn an_old_answer_leaves_the_kept_effort_and_a_new_one_replaces_it() {
+    let home = home();
+    conversation("sess-21");
+    let mut window = claude_with(21, "sess-21", Some("medium"));
+    ready(&mut window);
+    window.wait("the answer in the Inspector", |w| w.has("inspector-model"));
+    let file = home.join("workspaces-21.json");
+    let saved = || -> serde_json::Value {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    };
+    let efforts = || saved()["workspaces"][0]["tabs"][0]["claude_efforts"].clone();
+    // The file is written after a change: one that is made now, so that what
+    // is read was saved after the answer was shown.
+    window.press("inspector-toggle-btn");
+    window.wait("the file without the Inspector", |_| {
+        saved()["inspector_open"] != true
+    });
+    assert_eq!(efforts(), json!({"sess-21": "medium"}));
+    window.press("inspector-toggle-btn");
+    let talk = home.join(".claude/projects/-work/sess-21.jsonl");
+    let mut text = std::fs::read_to_string(&talk).unwrap();
+    let last = text.lines().last().unwrap().to_owned();
+    text.push_str(
+        &last
+            .replace("\"m2\"", "\"m3\"")
+            .replace("\"low\"", "\"high\""),
+    );
+    text.push('\n');
+    std::fs::write(&talk, text).unwrap();
+    window.wait("the new level", |_| efforts() == json!({"sess-21": "high"}));
+}
 
 #[test]
 fn context_row_percentage() {
