@@ -47,6 +47,7 @@ Now it sleeps until macOS says that somebody connects, or until it is told to st
 - **A stop wakes it, whoever asks for it**: the request `shutdown`, SIGTERM and SIGINT, or the end of the server in a test. All of them go through `DaemonState::shutdown`, and that writes to a pair of sockets which the loop listens to. It does not need the path of the socket. Before, a stop connected to that path, and when the file was gone or belonged to another `rustermd` by then, the wake went nowhere or to the wrong one.
 - **An error that stays**, such as no more open files, does not keep the thread busy: it waits 100 ms (`ACCEPT_PAUSE`) before it tries again. macOS closes the connection for which there was no file. The one that asked sees the end of the connection and can try again, as before. Those behind it wait in the queue of the socket meanwhile, and are served when files are free again.
 - The start with the file of an earlier `rustermd`, the check of the user on the other end, and the removal of the socket file at the end are as they were.
+- **Two threads still look at fixed times**, every 50 ms each: one for SIGTERM and SIGINT (`rustermd-signal`), one for the time limit of a stop (`rustermd-stop-limit`). They hold up no connection, but an idle `rustermd` still wakes about 40 times in a second for them.
 
 This is in `rustermd` alone, so the user has it after the next start of `rustermd`.
 

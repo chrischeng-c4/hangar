@@ -100,8 +100,9 @@ impl Loop {
         };
         let (end, ended) = mpsc::channel();
         let (loop_state, socket) = (Arc::clone(&state), folder.socket());
+        let stop = state.stop_signal().unwrap();
         thread::spawn(move || {
-            accept_loop(door, loop_state, socket);
+            accept_loop(door, stop, loop_state, socket);
             let _ = end.send(());
         });
         Self {
@@ -109,6 +110,18 @@ impl Loop {
             seen,
             state,
             ended,
+        }
+    }
+
+    /// The loop has met the error that stays.
+    fn wait_until_refused(&self) {
+        let end = Instant::now() + PATIENCE;
+        while self.seen.refused.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < end,
+                "it did not try to take the connection"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -184,21 +197,14 @@ fn an_error_that_stays_does_not_keep_the_loop_busy() {
     let running = Loop::start("full");
     running.seen.full.store(true, Ordering::SeqCst);
     let waiting = connect(&running.folder.socket());
-    let end = Instant::now() + PATIENCE;
-    while running.seen.refused.load(Ordering::SeqCst) == 0 {
-        assert!(
-            Instant::now() < end,
-            "it did not try to take the connection"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    running.wait_until_refused();
 
     let since = Instant::now();
     let before = running.seen.refused.load(Ordering::SeqCst);
     thread::sleep(WATCHED);
     let tries = running.seen.refused.load(Ordering::SeqCst) - before;
     // A busy Mac makes this more time and not more tries.
-    let most = since.elapsed().as_millis() as usize / 100 + 1;
+    let most = (since.elapsed().as_millis() / ACCEPT_PAUSE.as_millis()) as usize + 1;
     assert!(tries <= most, "{tries} tries, {most} are enough");
 
     // Files are free again: the one that waited is served, and the next one.
@@ -213,6 +219,7 @@ fn a_stop_ends_the_loop_also_while_an_error_stays() {
     let running = Loop::start("full-stop");
     running.seen.full.store(true, Ordering::SeqCst);
     let _waiting = connect(&running.folder.socket());
+    running.wait_until_refused();
     running.stop();
 }
 
