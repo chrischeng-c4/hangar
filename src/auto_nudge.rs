@@ -5,10 +5,13 @@
 //! decision/choice question that should have used `AskUserQuestion`, and
 //! schedules a debounced, anti-loop-protected nudge prompt.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -515,6 +518,14 @@ impl AutoNudgeEngine {
         Some((self.prompt.clone(), decision.reason))
     }
 
+    /// Forgets the nudge that was due at `at`, because the look at its tab
+    /// failed. One of a later turn stays.
+    fn give_up(&mut self, session_id: u64, at: Instant) {
+        if let Some(entry) = self.sessions.get_mut(&session_id) {
+            entry.pending.take_if(|pending| pending.scheduled_at <= at);
+        }
+    }
+
     /// Returns the earliest scheduled pending nudge `(session_id, scheduled_at)`.
     pub fn next_due(&self) -> Option<(u64, Instant)> {
         self.sessions
@@ -522,6 +533,55 @@ impl AutoNudgeEngine {
             .filter_map(|(&id, s)| s.pending.as_ref().map(|p| (id, p.scheduled_at)))
             .min_by_key(|(_, at)| *at)
     }
+}
+
+/// The lock, also after a thread failed while it had it. The engine is changed
+/// in steps that each leave it whole, so what it knows still counts.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    /// This thread looks at a tab.
+    static LOOKING: Cell<bool> = const { Cell::new(false) };
+    /// Where the look failed.
+    static FAILED_AT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Runs `look`, and says where in the code it failed if it did.
+///
+/// Rust itself writes the message of a failure to the error output, and that can
+/// quote the text of the tab. So during a look only the place is kept. A second
+/// failure on top of the first ends the process, and is written as any other.
+fn guarded(look: impl FnOnce()) -> Result<(), String> {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let usual = panic::take_hook();
+        panic::set_hook(Box::new(move |failure| {
+            if !LOOKING.replace(false) {
+                return usual(failure);
+            }
+            let place = failure.location();
+            let place = place.map(|at| format!("{}:{}", at.file(), at.line()));
+            FAILED_AT.set(place);
+        }));
+    });
+    LOOKING.set(true);
+    let done = panic::catch_unwind(AssertUnwindSafe(look));
+    LOOKING.set(false);
+    done.map_err(|_| {
+        FAILED_AT
+            .take()
+            .unwrap_or_else(|| "an unknown place".into())
+    })
+}
+
+/// One line about a look that failed, without text of the tab. When it cannot
+/// be written, the nudges still go on.
+fn report(session_id: u64, place: &str) {
+    let name = crate::names::DAEMON;
+    let line = format!("{name}: auto-nudge could not look at tab {session_id}: failed at {place}");
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 /// What [`AutoNudgeHandle::before_due`] runs.
@@ -538,22 +598,22 @@ pub struct AutoNudgeHandle {
 
 impl AutoNudgeHandle {
     pub fn set_enabled(&self, enabled: bool) {
-        self.engine.lock().unwrap().set_enabled(enabled);
+        locked(&self.engine).set_enabled(enabled);
         self.wake.notify_all();
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.engine.lock().unwrap().is_enabled()
+        locked(&self.engine).is_enabled()
     }
 
     pub fn nudge_count(&self, session_id: u64) -> u64 {
-        self.engine.lock().unwrap().nudge_count(session_id)
+        locked(&self.engine).nudge_count(session_id)
     }
 
     /// For tests: `gate` gets the session on the worker when its nudge is due,
     /// before anything about it is read.
     pub fn before_due(&self, gate: impl FnMut(u64) + Send + 'static) {
-        *self.before_due.lock().unwrap() = Some(Box::new(gate));
+        *locked(&self.before_due) = Some(Box::new(gate));
     }
 }
 
@@ -570,7 +630,14 @@ impl Drop for AutoNudgeHandle {
 /// Attaches the auto-nudge worker to a running `rustermd` [`DaemonState`].
 /// Transcript reads and classification run entirely off the UI thread.
 pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> AutoNudgeHandle {
-    let mut engine = AutoNudgeEngine::default();
+    attach(state, config, AutoNudgeEngine::default())
+}
+
+fn attach(
+    state: Arc<DaemonState>,
+    config: AutoNudgeConfig,
+    mut engine: AutoNudgeEngine,
+) -> AutoNudgeHandle {
     engine.set_enabled(config.enabled);
     engine.set_debounce(config.debounce);
     engine.set_prompt(config.prompt);
@@ -593,7 +660,7 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
             let input_seq = listener_state
                 .get_transport(id)
                 .map_or(0, |t| t.user_input_seq());
-            listener_engine.lock().unwrap().observe(
+            locked(&listener_engine).observe(
                 id,
                 program,
                 term_state,
@@ -604,14 +671,11 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
             listener_wake.notify_all();
         }
         DaemonEvent::SessionClosed { id } => {
-            listener_engine.lock().unwrap().on_tab_closed(id);
+            locked(&listener_engine).on_tab_closed(id);
             listener_wake.notify_all();
         }
         DaemonEvent::AutoNudgeConfigChanged { global, sessions } => {
-            listener_engine
-                .lock()
-                .unwrap()
-                .sync_enabled(global, &sessions);
+            locked(&listener_engine).sync_enabled(global, &sessions);
             listener_wake.notify_all();
         }
         DaemonEvent::ShuttingDown => {
@@ -632,8 +696,8 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
             if worker_stop.load(Ordering::Relaxed) || state.is_shutting_down() {
                 break;
             }
-            let due_id = {
-                let mut guard = worker_engine.lock().unwrap();
+            let (due_id, due_at) = {
+                let mut guard = locked(&worker_engine);
                 loop {
                     if worker_stop.load(Ordering::Relaxed) || state.is_shutting_down() {
                         return;
@@ -642,81 +706,95 @@ pub fn attach_auto_nudge(state: Arc<DaemonState>, config: AutoNudgeConfig) -> Au
                         Some((id, at)) => {
                             let now = Instant::now();
                             if now >= at {
-                                break id;
+                                break (id, at);
                             }
                             let wait = at.saturating_duration_since(now);
-                            let (next, _) = worker_wake.wait_timeout(guard, wait).unwrap();
+                            let (next, _) = worker_wake
+                                .wait_timeout(guard, wait)
+                                .unwrap_or_else(PoisonError::into_inner);
                             guard = next;
                         }
                         None => {
-                            guard = worker_wake.wait(guard).unwrap();
+                            guard = worker_wake
+                                .wait(guard)
+                                .unwrap_or_else(PoisonError::into_inner);
                         }
                     }
                 }
             };
 
-            if let Some(gate) = worker_gate.lock().unwrap().as_mut() {
-                gate(due_id);
-            }
-
-            // Read transcript / tail lines OUTSIDE the engine lock.
-            let Some(info) = state.get_session_info(due_id) else {
-                worker_engine.lock().unwrap().on_tab_closed(due_id);
-                continue;
-            };
-            let Some(transport) = state.get_transport(due_id) else {
-                worker_engine.lock().unwrap().on_tab_closed(due_id);
-                continue;
-            };
-            let (_, current_report) = transport.program_status();
-            let current_state = current_report.as_ref().map_or(State::Idle, |r| r.state);
-            let current_block_kind = current_report.as_ref().and_then(|r| r.kind);
-            let current_input_seq = transport.user_input_seq();
-
-            let claude_sid = info
-                .pid
-                .and_then(|pid| {
-                    info.binding.directory().and_then(|dir| {
-                        claude_session::for_process_tree_in(pid, &dir.join("sessions"))
-                    })
-                })
-                .map(|s| s.id);
-            let turn = match &projects_dir {
-                Some(base) => claude_session::find_latest_assistant_turn_for_session(
-                    base,
-                    &info.folder,
-                    claude_sid.as_deref(),
-                ),
-                None => info
-                    .binding
-                    .directory()
-                    .map(|d| d.join("projects"))
-                    .and_then(|base| {
-                        claude_session::find_latest_assistant_turn_for_session(
-                            &base,
-                            &info.folder,
-                            claude_sid.as_deref(),
-                        )
-                    }),
-            }
-            .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
-
-            let debounce_ms = config.debounce.as_millis() as u64;
-            let decision = worker_engine.lock().unwrap().evaluate_due(
-                due_id,
-                Instant::now(),
-                current_state,
-                current_block_kind,
-                current_input_seq,
-                turn.as_ref(),
-            );
-            if let Some((prompt, reason)) = decision {
-                // With a draft in the box the user is writing already.
-                let screen = transport.snapshot();
-                let empty = input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
-                if empty && transport.send_control_input(&prompt, true).is_ok() {
-                    state.notify_auto_nudge_fired(due_id, reason.to_owned(), debounce_ms);
+            let look = || {
+                if let Some(gate) = locked(&worker_gate).as_mut() {
+                    gate(due_id);
                 }
+
+                // Read transcript / tail lines OUTSIDE the engine lock.
+                let Some(info) = state.get_session_info(due_id) else {
+                    locked(&worker_engine).on_tab_closed(due_id);
+                    return;
+                };
+                let Some(transport) = state.get_transport(due_id) else {
+                    locked(&worker_engine).on_tab_closed(due_id);
+                    return;
+                };
+                let (_, current_report) = transport.program_status();
+                let current_state = current_report.as_ref().map_or(State::Idle, |r| r.state);
+                let current_block_kind = current_report.as_ref().and_then(|r| r.kind);
+                let current_input_seq = transport.user_input_seq();
+
+                // A test has both folders of its own, side by side.
+                let sessions = match &projects_dir {
+                    Some(projects) => Some(projects.with_file_name("sessions")),
+                    None => info.binding.directory().map(|dir| dir.join("sessions")),
+                };
+                let claude_sid = info
+                    .pid
+                    .zip(sessions)
+                    .and_then(|(pid, dir)| claude_session::for_process_tree_in(pid, &dir))
+                    .map(|s| s.id);
+                let turn = match &projects_dir {
+                    Some(base) => claude_session::find_latest_assistant_turn_for_session(
+                        base,
+                        &info.folder,
+                        claude_sid.as_deref(),
+                    ),
+                    None => info
+                        .binding
+                        .directory()
+                        .map(|d| d.join("projects"))
+                        .and_then(|base| {
+                            claude_session::find_latest_assistant_turn_for_session(
+                                &base,
+                                &info.folder,
+                                claude_sid.as_deref(),
+                            )
+                        }),
+                }
+                .or_else(|| claude_session::from_tail_lines(&transport.tail_lines(40)));
+
+                let debounce_ms = config.debounce.as_millis() as u64;
+                let decision = locked(&worker_engine).evaluate_due(
+                    due_id,
+                    Instant::now(),
+                    current_state,
+                    current_block_kind,
+                    current_input_seq,
+                    turn.as_ref(),
+                );
+                if let Some((prompt, reason)) = decision {
+                    // With a draft in the box the user is writing already.
+                    let screen = transport.snapshot();
+                    let empty =
+                        input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
+                    if empty && transport.send_control_input(&prompt, true).is_ok() {
+                        state.notify_auto_nudge_fired(due_id, reason.to_owned(), debounce_ms);
+                    }
+                }
+            };
+            // One tab must not end this thread, which serves all of them.
+            if let Err(place) = guarded(look) {
+                locked(&worker_engine).give_up(due_id, due_at);
+                report(due_id, &place);
             }
         })
         .expect(concat!(
@@ -974,3 +1052,7 @@ mod tests {
         drop(handle);
     }
 }
+
+#[cfg(test)]
+#[path = "auto_nudge_fail_tests.rs"]
+mod fail_tests;

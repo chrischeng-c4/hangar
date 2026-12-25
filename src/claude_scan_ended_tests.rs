@@ -10,8 +10,12 @@ use std::fs;
 
 const ENDED: Option<ExitStatus> = Some(ExitStatus::Code(0));
 
-fn sh(script: &str) -> SpawnSessionRequest {
-    let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+/// A shell with a home of its own, which keeps no history.
+fn sh(script: &str, home: &Path) -> SpawnSessionRequest {
+    let mut options = SpawnOptions::new("/bin/sh", "/")
+        .args(["-c", script])
+        .env("HOME", home)
+        .env("HISTFILE", "/dev/null");
     options.inherit_env = false;
     SpawnSessionRequest::from_options("w".to_owned(), options, false)
 }
@@ -142,6 +146,30 @@ fn an_ended_tab_keeps_its_conversation_while_the_file_of_its_claude_is_there() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// As before: an old file with the id counts too, also when a process that did
+/// not write it has the id. Here that is the process of the test.
+#[test]
+fn an_ended_tab_keeps_its_conversation_while_an_earlier_file_has_its_process_id() {
+    let dir = scratch("ended-earlier");
+    let pid = std::process::id();
+    let file = dir.join(format!("{pid}.json"));
+    let body = r#"{"sessionId":"own","procStart":"Mon Jan  1 00:00:00 2001"}"#;
+    fs::write(&file, body).unwrap();
+    let folder = Folder::load(&dir);
+    let alive = std::iter::once(pid).collect();
+    assert!(folder.living(&alive).unwrap().is_empty(), "it is of nobody");
+    let scanner = scanner_for(&dir, listed(&[(1, pid, ENDED)]));
+    let own = info("own", Some("mine"));
+    let a = slot(Some(own.clone()));
+    scanner.register(1, Arc::clone(&a));
+    assert!(scanner.scan().is_empty());
+    assert_eq!(value(&a), Some(own));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(scanner.scan(), vec![1]);
+    assert_eq!(value(&a), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A window that starts again finds the tab ended. Nothing is said of it, so
 /// the window keeps the id that it saved.
 #[test]
@@ -243,7 +271,7 @@ fn a_shell_that_ended_in_rustermd_gets_no_conversation() {
     let sock = dir.join("d.sock");
     let server = DaemonServer::start_with_state(&sock, Arc::new(DaemonState::new())).unwrap();
     let client = Arc::new(DaemonClient::connect(&sock).unwrap());
-    let shell = client.spawn_session(sh("read line")).unwrap();
+    let shell = client.spawn_session(sh("read line", &dir)).unwrap();
     let pid = shell.pid.unwrap();
     let asked = Arc::clone(&client);
     let shells: Shells = Arc::new(move || asked.status().ok().map(|s| shells_of(&s)));

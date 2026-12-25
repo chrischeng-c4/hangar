@@ -265,6 +265,9 @@ fn an_empty_process_table_and_an_unreadable_file_are_never_free() {
         fn cwd(&self, _: u32) -> Option<PathBuf> {
             None
         }
+        fn start(&self, _: u32) -> Option<i64> {
+            None
+        }
     }
     let home = Home::new();
     let path = home.said("x");

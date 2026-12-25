@@ -254,6 +254,7 @@ mod tests {
         let control = base.with_extension("sock");
         let daemon = DaemonServer::start(base.with_extension("pty")).unwrap();
         let client = Arc::new(DaemonClient::connect(daemon.socket_path()).unwrap());
+        let status = client.status().unwrap();
         let sock = control.clone();
         let mut app = weave_desktop::testing::Harness::open(800., 500., move |wake| {
             crate::window(
@@ -271,7 +272,7 @@ mod tests {
                 Some(sock),
                 Arc::new(crate::notify::NoopNotifier),
                 crate::DEFAULT_UNDO_GRACE,
-                Some(client),
+                Some((client, status)),
             )
         });
         // The shell starts on a thread of its own (#217).

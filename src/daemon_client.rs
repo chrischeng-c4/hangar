@@ -49,6 +49,9 @@ const LIST: Duration = Duration::from_secs(2);
 const PATIENT: usize = 24;
 /// The most connections that are kept while no request uses them.
 const IDLE_CONNECTIONS: usize = 4;
+/// The most that one read of an answer takes. A screen is about 1 MB. Each
+/// connection keeps this memory.
+const READ_SIZE: usize = 256 * 1024;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SPAWN_POLL: Duration = Duration::from_millis(30);
 
@@ -300,7 +303,7 @@ impl RpcConn {
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let writer = stream.try_clone()?;
         Ok(Self {
-            reader: BufReader::new(stream),
+            reader: BufReader::with_capacity(READ_SIZE, stream),
             writer,
         })
     }
@@ -799,7 +802,7 @@ impl DaemonClient {
 
     /// Asks for the status once, on a connection of its own, and waits at most
     /// `limit` for it.
-    fn status_within(&self, limit: Duration) -> io::Result<DaemonStatus> {
+    pub(crate) fn status_within(&self, limit: Duration) -> io::Result<DaemonStatus> {
         note_request(&DaemonRequest::Status);
         let mut conn = RpcConn::connect(&self.socket_path)?;
         conn.set_limit(limit)?;
@@ -1135,19 +1138,44 @@ impl DaemonClient {
     }
 
     pub(crate) fn open_subscription(&self) -> io::Result<Subscription> {
+        self.open_subscription_within(CLIENT_IO_TIMEOUT)
+    }
+
+    /// `limit` is for all of the "ok". What comes after it has none.
+    pub(crate) fn open_subscription_within(&self, limit: Duration) -> io::Result<Subscription> {
+        note_request(&DaemonRequest::Subscribe);
+        let end = Instant::now() + limit;
         let mut stream = crate::peer::connect(&self.socket_path)?;
+        stream.set_read_timeout(Some(limit))?;
         stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
         let mut payload = serde_json::to_vec(&DaemonRequest::Subscribe)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         payload.push(b'\n');
         stream.write_all(&payload)?;
-        stream.flush()?;
 
-        let reader_stream = stream.try_clone()?;
-        let mut reader = BufReader::new(reader_stream);
-        let mut ack = String::new();
-        reader.read_line(&mut ack)?;
-        let resp: DaemonResponse = serde_json::from_str(ack.trim())
+        let mut reader = BufReader::new(stream);
+        let mut ack = Vec::new();
+        while ack.last() != Some(&b'\n') {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // macOS refuses this when the other end is gone. Then no read
+            // waits, and what has arrived is still there.
+            let _ = reader.get_ref().set_read_timeout(Some(left));
+            let found = match reader.fill_buf() {
+                Ok([]) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(found) => found,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            let line = found.iter().position(|&byte| byte == b'\n');
+            let count = line.map_or(found.len(), |at| at + 1);
+            ack.extend_from_slice(&found[..count]);
+            reader.consume(count);
+        }
+        let _ = reader.get_ref().set_read_timeout(None);
+        let resp: DaemonResponse = serde_json::from_slice(&ack)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         expect_ok(resp)?;
 
