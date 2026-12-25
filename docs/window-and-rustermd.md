@@ -103,8 +103,8 @@ The window used to send its layout once before its first frame, and to wait for 
 
 - Nothing in the window reads this answer. What the window shows comes from the status that it already has.
 - **A `rustermd` that has no layout yet** (it has just started, or its tabs were opened by the CLI) goes on without one until the request arrives. That is the state that it had before the window was opened. A second window that asks in this time takes the workspaces from `workspaces.json`, as every first window does, and a `hive` command that comes neither from a tab nor with a profile counts for the Default profile.
-- **A `rustermd` that has a layout** keeps the one of the last window for that time. The new window has read the same one.
-- A layout whose connection ends is sent again by the thread, and a quit waits for it as for each later one.
+- **A `rustermd` that has a layout** keeps the old one for that time.
+- A layout whose connection ends is sent again by the thread, once, and a quit waits for it as for each later one.
 - The status still comes first. A window that has no status has no layout either, so it stores none (#322).
 
 ### A picture before the answers (#352)

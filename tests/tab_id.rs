@@ -644,9 +644,11 @@ fn the_id_survives_a_gui_that_attaches_to_the_daemon_again() {
     assert_eq!(layout.as_deref(), Some(id.as_str()));
     drop(first);
 
+    // Its end sends its layout. Before that the one of the first window can
+    // still be there (#352).
     let second = attach();
-    assert_eq!(held(&status()), (Some(id.clone()), Some(id.clone())));
     drop(second);
+    assert_eq!(held(&status()), (Some(id.clone()), Some(id.clone())));
 
     let session = status()["sessions"][0]["id"].as_u64().unwrap();
     client
