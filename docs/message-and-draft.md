@@ -97,7 +97,8 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `Ctrl+S` did not put the draft aside | no |
 | The input box does not hold exactly the message; Enter was not pressed | no |
 | A question came up while the message was typed; Enter was not pressed | no |
-| Something else typed into the tab; Enter was not pressed | no |
+| Something else typed into the tab before the message; Enter was not pressed | no |
+| Something else typed into the tab behind the message; it may have been sent with that | no |
 | The message is still in the input box after Enter | no |
 | The program has ended, or the tab was closed | no |
 | `rustermd` did not answer; the message was not typed | no |
@@ -119,7 +120,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 - Auto-Ask types its text and its Enter through `rustermd`, some milliseconds apart. A key of the user in between is sent with it, as before.
 - A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
 - When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
-- When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent.
+- When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent: the exit code is 3, "not known".
 - In the default mode a message that ends in a command with only its last letter missing (`please /compac`) is not sent: the letter that is offered looks like a typed one. The sender is told.
 - Two messages that wait for the same tab at the same time can arrive in either order.
 

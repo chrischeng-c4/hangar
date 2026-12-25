@@ -5,6 +5,7 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::caller::Outcome;
 use crate::control::Call;
 use crate::input;
 use crate::input_box::{self, Content, InputBox};
@@ -106,6 +107,8 @@ pub enum Why {
     NotShown,
     QuestionCame,
     OtherInput,
+    /// The same behind the message, so an Enter there has sent it.
+    TypedBehind,
     StillThere,
     Ended,
     Gone,
@@ -159,6 +162,10 @@ impl Why {
                 "the input box does not hold exactly the message, so Enter was not pressed"
             }
             Self::OtherInput => "something else typed into the tab, so Enter was not pressed",
+            Self::TypedBehind => {
+                "something else typed into the tab behind the message, so Enter was not pressed; \
+                 the message may have been sent with that"
+            }
             Self::StillThere => "the message is still in the input box after Enter",
             Self::Ended => "the program has ended, or the tab was closed",
             Self::Gone => "the sender did not wait",
@@ -196,6 +203,19 @@ impl Answer {
             }
         };
         Some(format!("{}{stashed}", why.text()))
+    }
+
+    /// The same, and whether it can have been sent all the same. Claude Code
+    /// can take an Enter later than anybody looks.
+    pub(crate) fn not_sent(self) -> Option<(String, Outcome)> {
+        let outcome = match self {
+            Self::Not {
+                why: Why::Unknown | Why::StillThere | Why::TypedBehind,
+                ..
+            } => Outcome::Unknown,
+            _ => Outcome::NotDone,
+        };
+        Some((self.reason()?, outcome))
     }
 
     /// What became of the draft of the user.
@@ -414,7 +434,7 @@ fn attempt(
         .as_ref()
         .is_none_or(|status| status.app.is_none())
     {
-        return as_before(tab, message, &now);
+        return as_before(tab, message, &now, course);
     }
     if asks(&now) {
         return Ok(Err(question(tab, message)));
@@ -423,11 +443,11 @@ fn attempt(
         if tab.half_written() && !tab.at_prompt() {
             return Ok(Err(Why::HalfWritten));
         }
-        return as_before(tab, message, &now);
+        return as_before(tab, message, &now, course);
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
-            return as_before(tab, message, &now);
+            return as_before(tab, message, &now, course);
         }
         return Ok(Err(Why::NoBox));
     };
@@ -473,11 +493,13 @@ fn attempt(
         now = tab.look()?;
     }
     let there = input_box::read(&now.screen);
+    // First: an Enter of the others can have sent it. Behind this nobody else
+    // has typed, so without the Enter below it is certain that it is not sent.
+    if now.typed != writes {
+        return Ok(Err(Why::TypedBehind));
+    }
     if asks(&now) {
         return Ok(Err(Why::QuestionCame));
-    }
-    if now.typed != writes {
-        return Ok(Err(Why::OtherInput));
     }
     // Letters that never came can stand in front of what is in view.
     let whole = |b: &InputBox| holds(b, &text) && !(missing && b.cut);
@@ -705,13 +727,19 @@ fn keys(
 }
 
 /// For a program that is not Claude Code, such as a shell.
-fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Result<Draft, Why>> {
+fn as_before(
+    tab: &mut dyn Tab,
+    message: &Message,
+    now: &Now,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
     if message.whom != For::Anyone {
         return Ok(Err(Why::Ended));
     }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
+    course.typed = true;
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
         tab.write(&bytes)?;
@@ -858,6 +886,8 @@ mod tests {
         screen: Option<String>,
         /// No answer after this many writes.
         broken_after: Option<usize>,
+        /// This write arrives, and its answer is lost.
+        lost_write: Option<usize>,
         prompt: bool,
         /// The user has scrolled up, and sees older lines.
         scrolled: usize,
@@ -892,6 +922,7 @@ mod tests {
                 other_after: None,
                 screen: None,
                 broken_after: None,
+                lost_write: None,
                 prompt: false,
                 scrolled: 0,
                 leaves: None,
@@ -1012,6 +1043,9 @@ mod tests {
             self.drawn.push((self.time, self.claude.clone()));
             if self.other_after == Some(self.writes.len()) {
                 self.typed += 1;
+            }
+            if self.lost_write == Some(self.writes.len()) {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
             Ok(())
         }
@@ -1780,17 +1814,40 @@ mod tests {
         assert!(tab.claude.question);
         assert!(tab.claude.sent.is_empty());
         assert!(!Why::QuestionCame.passes());
+        // Nobody else typed, so there was no Enter.
+        assert_eq!(outcome(Why::QuestionCame), Outcome::NotDone);
+        assert_eq!(outcome(Why::NotShown), Outcome::NotDone);
+    }
+
+    fn outcome(why: Why) -> Outcome {
+        not(why).not_sent().expect("a reason").1
+    }
+
+    /// It can be about the message, when the other keys had an Enter.
+    #[test]
+    fn a_question_behind_keys_of_another_client_leaves_it_open() {
+        let mut claude = FakeClaude::default();
+        claude.asks_after_paste = true;
+        let mut tab = Model::new(claude);
+        tab.other_after = Some(1);
+        assert_eq!(tab.send("hi"), not(Why::TypedBehind));
     }
 
     #[test]
     fn keys_of_another_client_stop_it_before_the_enter() {
-        for (draft, writes) in [("", 1), ("my draft", 2)] {
+        for (draft, writes, reason, known) in [
+            ("", 1, Why::TypedBehind, Outcome::Unknown),
+            ("my draft", 2, Why::TypedBehind, Outcome::Unknown),
+            // Before the message was typed.
+            ("my draft", 1, Why::OtherInput, Outcome::NotDone),
+        ] {
             let mut tab = Model::new(FakeClaude::with_draft(draft));
             tab.other_after = Some(writes);
             let Answer::Not { why, stashed } = tab.send("hi") else {
                 panic!("sent");
             };
-            assert_eq!((why, stashed), (Why::OtherInput, !draft.is_empty()));
+            assert_eq!((why, stashed), (reason, !draft.is_empty()));
+            assert_eq!(outcome(why), known);
             assert!(tab.claude.sent.is_empty());
         }
     }
@@ -1813,7 +1870,11 @@ mod tests {
             claude.ignores_enter = true;
             let mut tab = Model::new(claude);
             let why = Why::StillThere;
-            assert_eq!(tab.send("hi"), Answer::Not { why, stashed });
+            let answer = tab.send("hi");
+            assert_eq!(answer, Answer::Not { why, stashed });
+            // Claude Code can still take it.
+            let (_, outcome) = answer.not_sent().expect("a reason");
+            assert_eq!(outcome, Outcome::Unknown);
             assert_eq!(tab.claude.draft(), "hi");
             assert_eq!(tab.writes.last().map(Vec::as_slice), Some(&b"\r"[..]));
             assert!(tab.writes.len() <= 3, "{:?}", tab.writes);
@@ -1864,6 +1925,14 @@ mod tests {
         let mut tab = codex("idle");
         assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+
+        // The text, or its Enter, can have arrived.
+        for write in [1, 2] {
+            let mut tab = codex("idle");
+            tab.lost_write = Some(write);
+            assert_eq!(tab.send("hi"), not(Why::Unknown), "{write}");
+            assert_eq!(tab.writes.len(), write);
+        }
 
         let mut tab = codex("idle");
         tab.half = true;

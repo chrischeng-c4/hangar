@@ -244,6 +244,11 @@ impl Fixture {
     }
 
     fn mcp(&self, name: &str, arguments: Value) -> Value {
+        let result = self.mcp_result(name, arguments);
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    fn mcp_result(&self, name: &str, arguments: Value) -> Value {
         let mut child = self
             .command()
             .arg("mcp")
@@ -254,8 +259,7 @@ impl Fixture {
         writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).unwrap();
         let response: Value =
             serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        response["result"].clone()
     }
 }
 impl Drop for Fixture {
@@ -300,6 +304,10 @@ fn parallel_cross_provider_dispatch_is_idempotent_and_detached() {
     f.start();
     assert_eq!(done, f.request(&["status", &id]));
     assert_eq!(f.mcp("rusterm_pipeline_list", json!({}))[0]["id"], id);
+    // An error does not claim that nothing was done: nobody has said so.
+    let error = f.mcp_result("rusterm_pipeline_cancel", json!({"id": "nothing"}));
+    assert_eq!(error["isError"], true, "{error}");
+    assert_eq!(error["structuredContent"], Value::Null, "{error}");
     assert!(f.call(&["resume", &id]).is_err());
 }
 

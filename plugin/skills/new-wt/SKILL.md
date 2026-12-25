@@ -23,4 +23,12 @@ Add `--ws <ws>` for another workspace, `--base <ref>` to start somewhere else th
 rusterm tab read <id>
 ```
 
-6. Report the worktree, the branch, the tab and the session name. When the command fails, say what it left in place; delete nothing unless the user asks.
+6. When the command ends with exit code 3, nobody knows whether the tab was opened. Do not run it again. Look first:
+
+```sh
+rusterm tab list --json
+```
+
+The worktree is there, and the agent may run in its tab already. In a tab that opens late it does not start. Start it in the worktree only when no tab has one, or ask the user.
+
+7. Report the worktree, the branch, the tab and the session name. When the command fails, say what it left in place; delete nothing unless the user asks.

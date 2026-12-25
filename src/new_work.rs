@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::cli::{send_request, AGENT_BRIEF};
+use crate::caller::{Failed, Outcome, Patience};
+use crate::cli::{request as ask, AGENT_BRIEF};
 use crate::discover::{self, WorktreeLayout};
 use crate::git_run::{self, Limit};
 use crate::names::{var, CLI};
@@ -257,8 +258,7 @@ struct Workspace {
     layout: WorktreeLayout,
 }
 
-fn workspace(socket: &Path, asked: Option<&str>) -> Result<Workspace, String> {
-    let listed = send_request(socket, "workspace.list", json!({}))?;
+fn workspace(listed: &Value, asked: Option<&str>) -> Result<Workspace, String> {
     let all = listed["workspaces"].as_array().cloned().unwrap_or_default();
     let found = match asked {
         None => all.iter().position(|w| w["selected"] == true),
@@ -420,8 +420,7 @@ fn add_worktree(
 
 /// The name for the new session: that asked for, else `<workspace>:<name>`,
 /// with a number when an open tab has it.
-fn session_name(socket: &Path, workspace: &str, request: &Request) -> Result<String, String> {
-    let listed = send_request(socket, "tab.list", json!({}))?;
+fn session_name(listed: &Value, workspace: &str, request: &Request) -> String {
     let others: Vec<&str> = listed["tabs"]
         .as_array()
         .into_iter()
@@ -432,7 +431,7 @@ fn session_name(socket: &Path, workspace: &str, request: &Request) -> Result<Str
         .session_name
         .clone()
         .unwrap_or_else(|| format!("{workspace}:{}", request.name));
-    Ok(start_claude::propose(Some(&wanted), None, workspace, "", None, &others).name)
+    start_claude::propose(Some(&wanted), None, workspace, "", None, &others).name
 }
 
 /// `text` as one word of a shell line.
@@ -499,7 +498,9 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
             if !alive(pid) {
                 return Err(format!("{agent} ended right after it started."));
             }
-            let shown = send_request(&env.socket, "tab.status", json!({"session_id": session}));
+            let left = deadline.saturating_duration_since(Instant::now());
+            let params = json!({"session_id": session});
+            let shown = ask(&env.socket, "tab.status", params, &mut Patience::of(left));
             if shown.is_ok_and(|tab| tab["program"] == agent) || since.elapsed() >= env.settle {
                 return Ok(());
             }
@@ -518,26 +519,38 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
 }
 
 pub fn run(request: &Request, env: &Env) -> Result<Started, String> {
+    start(request, env, &mut Patience::default()).map_err(|failed| failed.to_string())
+}
+
+/// The same, with what an error says about the tab.
+pub(crate) fn start(
+    request: &Request,
+    env: &Env,
+    patience: &mut Patience,
+) -> Result<Started, Failed> {
     let checked = check(request)?;
-    let workspace = workspace(&env.socket, request.workspace.as_deref())?;
+    let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
+    let workspace = workspace(&workspaces, request.workspace.as_deref())?;
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
 
     let (_, target) =
         discover::worktree_target(&repo, &request.name, workspace.layout).map_err(in_repo)?;
     if target.parent().is_some_and(Path::is_symlink) {
-        return Err(in_repo(
-            "refusing to follow a symlink at the worktree destination".into(),
-        ));
+        return Err(
+            in_repo("refusing to follow a symlink at the worktree destination".into()).into(),
+        );
     }
     if fs::symlink_metadata(&target).is_ok() {
-        return Err(in_repo(format!("{} already exists.", target.display())));
+        return Err(in_repo(format!("{} already exists.", target.display())).into());
     }
     let branch = checked.branch;
     if has_branch(env, &repo, &branch) {
-        return Err(in_repo(format!("the branch {branch} already exists.")));
+        return Err(in_repo(format!("the branch {branch} already exists.")).into());
     }
-    let session_name = session_name(&env.socket, &workspace.name, request).map_err(in_repo)?;
+    let tabs = ask(&env.socket, "tab.list", json!({}), patience);
+    let tabs = tabs.map_err(|failed| failed.explained(in_repo))?;
+    let session_name = session_name(&tabs, &workspace.name, request);
     let mut args = vec![format!("--name={session_name}")];
     if let Some(model) = &request.model {
         args.push(format!("--model={model}"));
@@ -561,20 +574,30 @@ pub fn run(request: &Request, env: &Env) -> Result<Started, String> {
         if request.background {
             params["focus"] = json!(false);
         }
-        let opened = send_request(&env.socket, "tab.open", params)?;
+        let opened = ask(&env.socket, "tab.open", params, patience)?;
         let session_id = opened["session_id"]
             .as_u64()
             .ok_or("the app opened no tab")?;
         tab = Some(session_id);
         wait_for_agent(env, &launch, session_id, checked.agent)?;
-        Ok::<_, String>((worktree, session_id))
+        Ok::<_, Failed>((worktree, session_id))
     })();
-    let (worktree, session_id) = started.map_err(|why| {
-        let tab = tab.map_or_else(|| "no tab".to_owned(), |id| format!("tab #{id}"));
-        in_repo(format!(
-            "{why}\nLeft in place (nothing was deleted): worktree {}, branch {branch}, {tab}.",
-            target.display()
-        ))
+    let (worktree, session_id) = started.map_err(|failed| {
+        let tab = match (tab, failed.outcome) {
+            (Some(id), _) => format!("tab #{id}"),
+            (None, Outcome::NotDone) => "no tab".to_owned(),
+            // The folder with its arguments is removed when this returns, but
+            // the agent can have started before that.
+            (None, Outcome::Unknown) => {
+                format!("and maybe a tab, with or without {}", checked.agent)
+            }
+        };
+        failed.explained(|why| {
+            in_repo(format!(
+                "{why}\nLeft in place (nothing was deleted): worktree {}, branch {branch}, {tab}.",
+                target.display()
+            ))
+        })
     })?;
     Ok(Started {
         repository: repo,

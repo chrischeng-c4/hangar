@@ -89,7 +89,7 @@ Protocol change: if the installed protocol differs from the running rustermd's, 
 - The old window answers the control call when it has `state: started`. The answer is *restarting*, not *restarted*: the old window is about to end.
 - The CLI then polls `restart.json` every 250 ms, up to 60 s. It prints the result of the new window: `attached` (with the tab count) or `failed` (with the reason).
 
-Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did not start (the old window is still open). `3` the new window started and failed to attach, or the 60 s passed. Nothing is stopped in any case, except what the user confirmed.
+Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did not start (the old window is still open). `3` the new window started and failed to attach, or the 60 s passed, or the window did not answer the request, so nobody knows whether it restarts. Nothing is stopped in any case, except what the user confirmed.
 
 A tab that calls `rusterm restart` runs in rustermd, so its own shell lives on. The restart does not stop it.
 

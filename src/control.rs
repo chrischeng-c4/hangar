@@ -6,9 +6,10 @@
 //!
 //! - Request:  `{"id":1,"method":"workspace.list","params":{}}\n`
 //! - Response: `{"id":1,"ok":true,"result":{...}}\n`
-//!   or `{"id":1,"ok":false,"error":"..."}\n`
+//!   or `{"id":1,"ok":false,"error":"...","outcome":"not_done"}\n`
 
 use crate::awake::InWork;
+use crate::caller::{self, Outcome, Patience};
 use crate::names::APP;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
@@ -27,8 +28,54 @@ use serde_json::{json, Value};
 /// Timeout for ordinary client reads/writes and waiting on UI dispatch.
 /// A tty.run reply can take as long as the user's interaction.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a client waits: longer than the window, whose error says more.
-pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(17);
+
+/// How long the two sides of a request wait.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The window says that it took too long.
+    pub window: Duration,
+    /// The caller says once that it still waits.
+    pub still_waiting: Duration,
+    /// The caller gives up.
+    pub caller: Duration,
+    /// An MCP tool gives up. Some clients end a tool after 60 s themselves, and
+    /// then nobody hears that it is not known.
+    pub tool: Duration,
+}
+
+pub const LIMITS: Limits = Limits {
+    window: REQUEST_TIMEOUT,
+    still_waiting: Duration::from_secs(17),
+    // The thread that writes the answer of the window can be late too: 55 ms of
+    // work took up to 19 s in a program that macOS held back (#318). And the
+    // shell of an agent often ends a command after 120 s.
+    caller: Duration::from_secs(60),
+    tool: Duration::from_secs(45),
+};
+
+type SharedLimits = Arc<Mutex<Limits>>;
+
+thread_local! {
+    static OF_THIS_THREAD: SharedLimits = Arc::new(Mutex::new(LIMITS));
+}
+
+/// For tests: the limits of the callers and the windows of this thread, also
+/// for a command that has begun already.
+#[doc(hidden)]
+pub fn use_limits(limits: Limits) {
+    OF_THIS_THREAD.with(|shared| {
+        *shared.lock().unwrap_or_else(PoisonError::into_inner) = limits;
+    });
+}
+
+pub(crate) fn limits() -> Limits {
+    OF_THIS_THREAD.with(read_limits)
+}
+
+fn read_limits(shared: &SharedLimits) -> Limits {
+    *shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// How often a request looks whether its caller still waits.
 const LOOK_FOR_CALLER: Duration = Duration::from_millis(250);
 
@@ -92,6 +139,9 @@ pub struct ControlResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Of an error: whether the command can have been carried out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
 }
 
 impl ControlResponse {
@@ -101,6 +151,7 @@ impl ControlResponse {
             ok: true,
             result: Some(result),
             error: None,
+            outcome: None,
         }
     }
 
@@ -110,7 +161,13 @@ impl ControlResponse {
             ok: false,
             result: None,
             error: Some(error.into()),
+            outcome: Some(Outcome::NotDone),
         }
+    }
+
+    fn unless_known(mut self, outcome: Outcome) -> Self {
+        self.outcome = self.error.is_some().then_some(outcome);
+        self
     }
 }
 
@@ -125,19 +182,36 @@ pub struct ControlEnvelope {
 }
 
 /// What the caller and the one who carries out its command know of each other.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
     begun: Arc<AtomicBool>,
     /// The caller was told that it took too long, and did not leave by itself.
     told: Arc<AtomicBool>,
-    /// What exists by now, for the error of a time-out.
-    note: Arc<Mutex<String>>,
+    /// What exists by now, for the error of a time-out, and whether that is
+    /// nothing of the command.
+    note: Arc<Mutex<(String, Outcome)>>,
+    /// An error of the command does not say that nothing was done.
+    in_doubt: Arc<AtomicBool>,
     /// Claude Code did not work in the last look before the message was sent.
     pub(crate) idle: Arc<AtomicBool>,
     /// Dropped when nobody has the call any more.
     work: Arc<OnceLock<InWork>>,
+}
+
+impl Default for Call {
+    fn default() -> Self {
+        Self {
+            gone: Arc::default(),
+            begun: Arc::default(),
+            told: Arc::default(),
+            note: Arc::new(Mutex::new((String::new(), Outcome::Unknown))),
+            in_doubt: Arc::default(),
+            idle: Arc::default(),
+            work: Arc::default(),
+        }
+    }
 }
 
 impl Call {
@@ -165,20 +239,47 @@ impl Call {
 
     /// Says what the error of a time-out has to say from now on.
     pub(crate) fn exists(&self, what: impl Into<String>) {
-        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = what.into();
+        self.note(what.into(), Outcome::Unknown);
+    }
+
+    /// The same, while the command has done nothing and will do nothing for a
+    /// caller that was told of the time-out.
+    pub(crate) fn nothing_yet(&self, what: impl Into<String>) {
+        self.note(what.into(), Outcome::NotDone);
+    }
+
+    fn note(&self, what: String, outcome: Outcome) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = (what, outcome);
+    }
+
+    /// The command ends with an error, and it, or a part of it, can have been
+    /// carried out.
+    pub(crate) fn is_in_doubt(&self) {
+        self.in_doubt.store(true, Ordering::SeqCst);
+    }
+
+    fn outcome(&self) -> Outcome {
+        match self.in_doubt.load(Ordering::SeqCst) {
+            true => Outcome::Unknown,
+            false => Outcome::NotDone,
+        }
     }
 
     /// The error of a time-out. The flag is set first, so whoever reads it
     /// after this makes nothing that the text does not have.
-    fn time_out(&self, left: bool, nothing: &str) -> String {
+    fn time_out(&self, left: bool, nothing: &str) -> (String, Outcome) {
         let begun = self.give_up();
         if !left {
             self.told.store(true, Ordering::SeqCst);
         }
         let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
-        match note.is_empty() {
-            true => timed_out(begun, nothing),
-            false => format!("timed out waiting for {APP} UI; {note}"),
+        match (note.0.is_empty(), begun) {
+            (true, true) => (timed_out(true, nothing), Outcome::Unknown),
+            (true, false) => (timed_out(false, nothing), Outcome::NotDone),
+            (false, _) => (
+                format!("timed out waiting for {APP} UI; {}", note.0),
+                note.1,
+            ),
         }
     }
 
@@ -266,6 +367,7 @@ impl ControlServer {
         let active_clients = Arc::new(AtomicUsize::new(0));
 
         let accept_shutdown = Arc::clone(&shutdown);
+        let limits = OF_THIS_THREAD.with(Arc::clone);
         let thread = thread::Builder::new()
             .name("rusterm-ctl-accept".to_owned())
             .spawn(move || {
@@ -275,6 +377,7 @@ impl ControlServer {
                     &dispatch,
                     &accept_shutdown,
                     &active_clients,
+                    &limits,
                 );
             })
             .map_err(|err| {
@@ -350,6 +453,7 @@ fn accept_loop(
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &Arc<AtomicBool>,
     active_clients: &Arc<AtomicUsize>,
+    limits: &SharedLimits,
 ) {
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -405,6 +509,7 @@ fn accept_loop(
                     let dispatch = Arc::clone(dispatch);
                     let shutdown = Arc::clone(shutdown);
                     let active = Arc::clone(active_clients);
+                    let limits = Arc::clone(limits);
                     active.fetch_add(1, Ordering::AcqRel);
                     let spawned = thread::Builder::new()
                         .name("rusterm-ctl-client".to_owned())
@@ -416,7 +521,7 @@ fn accept_loop(
                                 }
                             }
                             let _guard = ActiveGuard(active);
-                            handle_client(stream, &dispatch, &shutdown);
+                            handle_client(stream, &dispatch, &shutdown, &limits);
                         });
                     if spawned.is_err() {
                         active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -496,6 +601,7 @@ fn handle_client(
     stream: UnixStream,
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &AtomicBool,
+    limits: &SharedLimits,
 ) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
@@ -547,6 +653,11 @@ fn handle_client(
             }
         };
 
+        // Both sides can have been held back for longer than the caller waits.
+        if caller_is_gone(&stream) {
+            break;
+        }
+
         let id = request.id.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
         let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
@@ -556,6 +667,7 @@ fn handle_client(
             "tab.send" | "msg.send" => "nothing was typed",
             _ => "nothing was done",
         };
+        let only_reads = caller::only_reads(&request.method, &request.params);
         let record = HANDED_ON
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -602,12 +714,13 @@ fn handle_client(
             }
         }
 
-        let end = Instant::now() + REQUEST_TIMEOUT;
+        let start = Instant::now();
         let mut left_us = false;
         let response = loop {
-            let left = end.saturating_duration_since(Instant::now());
+            let limit = read_limits(limits).window;
+            let left = limit.saturating_sub(start.elapsed());
             match reply_rx.recv_timeout(left.min(LOOK_FOR_CALLER)) {
-                Ok(resp) => break resp,
+                Ok(resp) => break resp.unless_known(call.outcome()),
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
                     if peer_closed(&stream) {
                         call.give_up();
@@ -615,7 +728,8 @@ fn handle_client(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break ControlResponse::err(id, call.time_out(left_us, nothing));
+                    let (error, outcome) = call.time_out(left_us, nothing);
+                    break ControlResponse::err(id, error).unless_known(outcome);
                 }
                 // The window dropped it. The caller may have closed only its
                 // writing side, so it can still read this.
@@ -626,14 +740,20 @@ fn handle_client(
                     );
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break ControlResponse::err(
-                        id,
-                        concat!(crate::names::app!(), " UI is shutting down"),
-                    );
+                    let (what, outcome) = match call.give_up() {
+                        true => ("the command may have been carried out", Outcome::Unknown),
+                        false => (nothing, Outcome::NotDone),
+                    };
+                    let error = format!("{APP} UI is shutting down; {what}");
+                    break ControlResponse::err(id, error).unless_known(outcome);
                 }
             }
         };
 
+        let response = match only_reads {
+            true => response.unless_known(Outcome::NotDone),
+            false => response,
+        };
         if write_response(&stream, &response).is_err() {
             break;
         }
@@ -646,6 +766,22 @@ fn timed_out(begun: bool, nothing: &str) -> String {
         false => nothing,
     };
     format!("timed out waiting for {APP} UI; {what}")
+}
+
+/// Whether nobody can read an answer any more. A caller that has closed only
+/// its writing side still can.
+fn caller_is_gone(stream: &UnixStream) -> bool {
+    // SAFETY: the stream owns the fd, and no byte is read from the pointer. A
+    // write of nothing sends nothing, and it says whether one is possible.
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
+            0,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    sent < 0 && io::Error::last_os_error().kind() == ErrorKind::BrokenPipe
 }
 
 fn peer_closed(stream: &UnixStream) -> bool {
@@ -711,54 +847,8 @@ fn write_response(mut stream: &UnixStream, response: &ControlResponse) -> io::Re
 /// Sends a single RPC request over the Unix socket at `socket` and returns its
 /// `result` payload on success or the error string on failure.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let mut stream = crate::peer::connect(socket).map_err(|err| {
-        if crate::peer::refused(&err) {
-            return err.to_string();
-        }
-        format!(
-            "{APP} is not running (could not connect to {}: {err}). Launch {APP}.app first.",
-            socket.display()
-        )
-    })?;
-    if method != "tty.run" {
-        let _ = stream.set_read_timeout(Some(ANSWER_TIMEOUT));
-    }
-    let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
-
-    let req = ControlRequest {
-        id: Value::from(1u64),
-        method: method.to_owned(),
-        params,
-    };
-    let mut payload =
-        serde_json::to_vec(&req).map_err(|err| format!("failed to encode request: {err}"))?;
-    payload.push(b'\n');
-    stream
-        .write_all(&payload)
-        .and_then(|()| stream.flush())
-        .map_err(|err| format!("failed to write request to {}: {err}", socket.display()))?;
-
-    let mut reader = BufReader::new(&stream);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|err| format!("failed to read response from {}: {err}", socket.display()))?;
-    if n == 0 {
-        return Err(format!(
-            "control socket {} closed without a response",
-            socket.display()
-        ));
-    }
-
-    let resp: ControlResponse = serde_json::from_str(line.trim())
-        .map_err(|err| format!("invalid response JSON from {APP}: {err}"))?;
-    if resp.ok {
-        Ok(resp.result.unwrap_or(Value::Null))
-    } else {
-        Err(resp
-            .error
-            .unwrap_or_else(|| "unknown control error".to_owned()))
-    }
+    caller::ask(socket, method, params, &mut Patience::default())
+        .map_err(|failed| failed.to_string())
 }
 
 #[cfg(test)]
@@ -891,6 +981,44 @@ mod tests {
         let nothing = "nothing was done";
         assert!(timed_out(true, nothing).contains("may still be carried out"));
         assert!(timed_out(false, nothing).contains(nothing));
+    }
+
+    /// What the window gets of a request that lay in the socket until `then`.
+    fn handed_on_after(then: impl FnOnce(UnixStream)) -> usize {
+        let (mut caller, stream) = UnixStream::pair().unwrap();
+        writeln!(caller, "{}", json!({"id": 1, "method": "tab.open"})).unwrap();
+        then(caller);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::clone(&count);
+        let dispatch: Arc<dyn Fn(ControlEnvelope) + Send + Sync> = Arc::new(move |env| {
+            counts.fetch_add(1, Ordering::SeqCst);
+            let _ = env.reply.send(ControlResponse::ok(json!(1), json!(true)));
+        });
+        let limits = Arc::new(Mutex::new(LIMITS));
+        handle_client(stream, &dispatch, &AtomicBool::new(false), &limits);
+        count.load(Ordering::SeqCst)
+    }
+
+    /// The window was held back, and its caller gave up in the meantime (#354).
+    #[test]
+    fn a_request_whose_caller_has_gone_does_not_reach_the_window() {
+        assert_eq!(handed_on_after(drop), 0);
+    }
+
+    /// As `nc -U` does it. The caller still reads.
+    #[test]
+    fn a_request_of_a_half_closed_caller_reaches_the_window() {
+        let mut open = None;
+        let count = handed_on_after(|caller| {
+            caller.shutdown(std::net::Shutdown::Write).unwrap();
+            open = Some(caller);
+        });
+        assert_eq!(count, 1);
+        let mut answer = String::new();
+        BufReader::new(open.unwrap())
+            .read_line(&mut answer)
+            .unwrap();
+        assert!(answer.contains("true"), "{answer}");
     }
 
     /// It closes only its writing side, so it can still read the answer.

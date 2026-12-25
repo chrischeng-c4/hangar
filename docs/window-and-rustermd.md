@@ -333,7 +333,7 @@ A command has up to three steps. The window thread finds the tab and checks the 
 - Answers and errors keep their text.
 - Commands of one connection stay in order, because its thread waits for each answer. Text for one tab is ordered by its queue.
 - The third step looks the workspace and the tab up again by their ids, as they may have moved or closed in the meantime.
-- **A caller that gave up**, after 15 s or because it ended: a command that has not begun is not carried out, and text that still waits in the queue is not typed. What has begun is finished. The error after 15 s says which of the two it is: "nothing was done" (for a text "nothing was typed") or "it may still be carried out". A caller has to keep its connection open until the answer.
+- **A caller that gave up**, after 15 s or because it ended: a command that has not begun is not carried out, and text that still waits in the queue is not typed. What has begun is finished. The error after 15 s says which of the two it is: "nothing was done" (for a text "nothing was typed") or "it may still be carried out". A caller has to keep its connection open until the answer: a request whose caller has gone when the server reads it never reaches the window. A caller that has closed only its writing side is not gone (#354). The thread of the connection writes this error, so it comes also while the window thread is busy. `rusterm` waits 60 s for it and an MCP tool 45 s, and a script can tell "nothing was done" from "not known": [control-plane.md](control-plane.md#carried-out-not-carried-out-not-known).
 
 There are two pull requests:
 
@@ -357,7 +357,7 @@ A workspace has an id for this. It is a number that is used once in a run. It is
 | The workspace was moved or renamed | The tab goes to that workspace |
 | The workspace or the profile was closed | The new shell is closed, and the answer is an error |
 | The caller was told of the time-out | A shell that was not asked for is not started. One that has no tab yet is closed; nobody can have used it. A tab that is there stays |
-| The caller closed its connection | Everything is finished and the tab stays, so a script that sends and leaves gets its tab |
+| The caller closed its connection | Everything is finished and the tab stays. A command that had not begun is not carried out |
 | Another call with `--reuse` opened the tab | The new shell is closed, and that tab is the answer |
 | The shell does not start | The answer is an error and there is no new tab. `tab reopen` is different, see the next two rows |
 | `tab reopen`, and it is known why there is no shell, such as a folder that is gone | The tab opens as a failed tab with its name and its conversation, as with ⌘⇧T, and the answer has the reason in `shell_error`. The next `tab reopen` takes the next older tab. The CLI prints "Its shell did not start" with the reason and exits with 0, because the tab is open |
