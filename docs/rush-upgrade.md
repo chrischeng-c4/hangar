@@ -71,12 +71,12 @@ RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒�
 |---|---|---|---|---|
 | 1. 請舊 daemon 準備 | 沒有回答：請它取消，30 秒後再試 | 忙碌不算失敗 | Update pending | 舊 daemon 10 秒後自己恢復 |
 | 2. 請舊 daemon 停止 | 沒有回答：請它取消。它答應取消，就會繼續服務；否則當成正在停止，進入步驟 3，每次輪詢再問 | 無 | Update pending | 同步驟 1 或 3 |
-| 3. 等舊程序結束 | 不啟動任何 daemon，也不計次數，每次輪詢再看 | 無 | Update pending，30 秒後 Unavailable | 沒有 daemon，直到下一個 `rustermd` 直接啟動新版，與重開機後相同 |
-| 4. 等新 daemon 就緒 | 啟動後 10 秒仍未就緒，或自己以 exit 0 結束。從未送出 `activate`，或 `activate` 被拒絕時，停止它並進入步驟 5。`activate` 送出後沒有回答時，它可能已在工作，**不停止它**，每次輪詢再問，直到它啟用或結束 | 其他 exit code、signal、無法執行，或及時回答但狀態、commit 不對：進入步驟 5 | Update pending | 它 10 秒後自己結束，或已啟用並繼續服務 |
+| 3. 等舊程序結束 | 不啟動任何 daemon，也不計次數，每次輪詢再看。結束後若程式已換成別的 commit，或無法啟動，就不判定它，直接進入步驟 5 | 無 | Update pending，30 秒後 Unavailable | 沒有 daemon，直到下一個 `rustermd` 直接啟動新版，與重開機後相同 |
+| 4. 等新 daemon 就緒 | 啟動後 10 秒仍未就緒，或自己以 exit 0 結束。從未送出 `activate`，或 `activate` 被拒絕時，停止它並進入步驟 5。`activate` 送出後沒有回答時，它可能已在工作，**不停止它**，每次輪詢再問，直到它啟用或結束 | 其他 exit code、signal，或回答了但狀態、commit 不對：進入步驟 5 | Update pending，30 秒後 Unavailable | 它 10 秒後自己結束，或已啟用並繼續服務 |
 | 5. 舊版重新啟動 | 不停止它，每次輪詢再看 | 它結束：由例行檢查直接啟動新版 | Unavailable；舊版回答後，太晚顯示 Update pending，失敗顯示 Mismatch | 舊版繼續啟動 |
 
-- 舊 daemon 以**程序已結束**為準，不看 `daemon.pid`：Rush 先刪除這個檔案，之後才放開 `daemon.lock` 與 `state/state.lock`。
-- 任何時候都不會有兩個 daemon 服務同一個資料夾：Rush 以 `daemon.lock` 保證。步驟 3 至 5 若有其他程序在這個資料夾回答，這次交接就結束，不判定成敗。
+- 舊 daemon 以**程序已結束**為準，不看 `daemon.pid`：Rush 先刪除這個檔案，之後才放開 `daemon.lock` 與 `state/state.lock`。它的 pid 可能已被別的程式重用，所以 `daemon.lock` 連續 1 秒沒有人持有，也算結束。
+- 任何時候都不會有兩個 daemon 服務同一個資料夾：Rush 以 `daemon.lock` 保證。步驟 3 至 5 若有其他程序在這個資料夾回答，這次交接就結束，不判定成敗；步驟 4 已判定的失敗仍然算數。
 - **太晚之後**：從那次嘗試結束算起，1 分鐘後再試，再來 10 分鐘，之後每小時一次，直到成功或 `rustermd` 結束。每次仍要等 Rush 連續閒置 10 秒。太晚不寫 `upgrade-error`，只在 stderr 留一行。
 - **失敗之後**：同一個 commit 不再嘗試，`rustermd` 重新啟動後也一樣。`upgrade-error` 的格式是 `Failed <新版>, rollback <舊版>, restored=<true|false>, reason=<原因>`。
 - **沒有 `reason` 的舊記錄不算數**：0.8.1 與更早的版本把太晚也寫成失敗，檔案看不出差別。新版會再試一次；Rush 若真的壞了，這次會寫下原因，之後不再嘗試。
