@@ -3411,9 +3411,6 @@ fn window(
         rusterm.start_next_group(&sessions);
         move_view::arrive(&mut rusterm, &sessions);
         let first = rusterm.shown_live();
-        if sessions.is_daemon_connected() {
-            sessions.save_first_layout(rusterm.daemon_layout());
-        }
         let (rush_results, versions) = cx.channel();
         rusterm.rush_results = Some(rush_results);
         rusterm.restart_error = restart_window::attach_on_arrival(
@@ -3601,6 +3598,7 @@ fn window(
                     nudge_sessions.sync_auto_nudge(next.0, next.1);
                 }
             });
+            // The first one too: the first frame does not wait for rustermd.
             let layout_sessions = Rc::clone(&sessions);
             effect(move || {
                 let _part = part(concat!("layout for ", crate::names::daemon!()));

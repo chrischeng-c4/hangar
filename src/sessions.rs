@@ -720,14 +720,6 @@ impl Sessions {
         self.checkouts.ask(folder);
     }
 
-    /// The first layout of a window, before its first frame. It waits, so
-    /// `rustermd` has a layout as soon as the window is there.
-    pub(crate) fn save_first_layout(&self, layout: DaemonLayout) {
-        if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.save_layout(layout);
-        }
-    }
-
     /// Keeps the layout in `rustermd` for the next window, if it does not have
     /// it yet. Another `rustermd` does not have these tabs, and keeps its own.
     /// Returns at once.
