@@ -643,6 +643,33 @@ fn showing_a_tab_starts_it_once_and_the_window_does_not_wait() {
     desk.wait("the typed text", |d| d.typed(0) == line);
 }
 
+/// ⌘ held over the place of a terminal that is not there yet (#117).
+#[test]
+fn a_tab_that_starts_takes_the_keys_that_are_held_over_it() {
+    let mut desk = Desk::open(&one_workspace(3, 0));
+    desk.only([2]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for (x, y) in [(700., 120.), (700., 400.), (700., 700.)] {
+        let runtime = desk.window().runtime_mut();
+        runtime.dispatch(Event::PointerMove { x, y }).unwrap();
+        runtime.dispatch_modifiers(command).unwrap();
+        desk.window().draw();
+        assert!(desk.texts().contains("Starting this tab…"));
+        assert!(!desk.has("terminal-grid-0"));
+        let runtime = desk.window().runtime_mut();
+        runtime.dispatch_modifiers(Modifiers::default()).unwrap();
+        desk.window().draw();
+    }
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+}
+
 /// As a click in the switcher does (docs/profile-shortcuts.md).
 #[test]
 fn a_switch_to_a_profile_starts_its_selected_tab_alone_and_once() {

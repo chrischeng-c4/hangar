@@ -289,6 +289,9 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
                 rusterm::use_context_folders(std::path::Path::new(&home));
             }
             rusterm::awake::hold_with(rusterm::awake::MacOs::default(), rusterm::awake::AFTER);
+            let seen = rusterm::seen::Seen::default();
+            rusterm::seen::watch(&seen);
+            rusterm::seen::tell_next_window(&seen);
             rusterm::live_app_after_move(
                 wake,
                 launch,

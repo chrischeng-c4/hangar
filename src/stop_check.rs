@@ -108,6 +108,11 @@ impl Rusterm {
             .any(|(_, s)| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id))
     }
 
+    /// Whether the conversation of the tab of `owner` waits for the disk.
+    fn waits_for_disk(&self, owner: SessionId) -> bool {
+        sessions_of(self).any(|(_, s)| s.live == Some(owner) && !s.changes.is_empty())
+    }
+
     /// Whether the profile has a tab that runs, or one that would lose its
     /// conversation with the profile.
     pub(crate) fn has_tabs_in_use(&self) -> bool {
@@ -134,6 +139,10 @@ impl Rusterm {
             .flat_map(|workspace| &mut workspace.sessions)
             .filter(|s| s.live != Some(owner) && s.claude_session_id.as_deref() == Some(id));
         for session in others {
+            // It is not known yet what it holds.
+            if !session.changes.is_empty() {
+                continue;
+            }
             if session.live.is_none() {
                 let other = session.waiting_claude_session_id.replace(id.to_owned());
                 session.claude_session_id = other.filter(|other| other != id);
@@ -198,14 +207,17 @@ impl Rusterm {
     }
 }
 
-/// After the wake of `owner`: no other tab keeps the conversation it runs.
+/// After the wake of `owner`: no other tab keeps the conversation it runs. Not
+/// before the tab has it itself, when that waits for the disk.
 pub(crate) fn settle((state, set_state): Shared, sessions: &Rc<Sessions>, owner: SessionId) {
     let Some(info) = sessions.live(owner).and_then(|live| live.claude_session()) else {
         return;
     };
     if sessions.claude_unknown(owner)
         || sessions.daemon_unreachable()
-        || state.with(|h| h.quit_confirmed || !h.holds_elsewhere(owner, &info.id))
+        || state.with(|h| {
+            h.quit_confirmed || !h.holds_elsewhere(owner, &info.id) || h.waits_for_disk(owner)
+        })
     {
         return;
     }
@@ -272,13 +284,16 @@ pub(crate) fn line_zh(check: &Check) -> Option<(String, Color)> {
     }
 }
 
-fn next_seq() -> u64 {
+pub(crate) fn next_seq() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Looks for the Claude sessions, and answers [`checked`] on the UI thread.
 fn look(state: Shared, sessions: &Rc<Sessions>, seq: u64) {
+    state
+        .1
+        .update(|h| h.looks.began = Some(std::time::Instant::now()));
     let answer = crate::restart_window::check_sender();
     if let Some(outcome) = unheard(sessions.is_daemon_connected(), answer.is_some()) {
         checked(state, sessions, seq, outcome);
@@ -359,7 +374,10 @@ pub(crate) fn cancel((state, set_state): Shared, sessions: &Rc<Sessions>) {
     if state.with(|h| h.restart_ask.as_ref().is_some_and(|ask| ask.stopping)) {
         return;
     }
-    set_state.update(|h| h.restart_ask = None);
+    set_state.update(|h| {
+        h.restart_ask = None;
+        h.looks.no_stop();
+    });
     sessions.focus(state.with(|h| h.shown_live()));
 }
 
@@ -390,6 +408,9 @@ fn persist(state: Shared, sessions: &Rc<Sessions>, seq: u64, then: Check) {
         if let Some(ask) = &mut h.restart_ask {
             (ask.check, ask.then) = (Check::Checking, Some(then));
         }
+        // What the disk did not say by now is saved as it was seen last. An
+        // answer that comes while this is written changes it again.
+        h.tabs_end(true);
     });
     let saved = state.0.with(Rusterm::saved);
     match crate::restart_window::flush(seq, &saved) {
@@ -418,6 +439,7 @@ pub(crate) fn flushed(state: Shared, sessions: &Rc<Sessions>, answer: Flushed) {
         // Said already, and the user presses on.
         Err(_) if ask.unsaved.is_some() => proceed(state, sessions, ask.stop),
         Err(reason) => state.1.update(|h| {
+            h.tabs_end(false);
             if let Some(ask) = &mut h.restart_ask {
                 (ask.check, ask.then, ask.unsaved) = (then, None, Some(reason));
             }
@@ -500,6 +522,7 @@ pub(crate) fn stopped(state: Shared, sessions: &Rc<Sessions>, result: Result<(),
         }
         Err(reason) => state.1.update(|h| {
             h.quit_confirmed = false;
+            h.tabs_end(false);
             if let Some(ask) = &mut h.restart_ask {
                 (ask.stopping, ask.failed) = (false, Some(reason));
             }
@@ -522,12 +545,26 @@ pub(crate) fn checked(state: Shared, sessions: &Rc<Sessions>, seq: u64, outcome:
         }
         ScanOutcome::TimedOut | ScanOutcome::Unavailable => None,
     };
+    // The answers of the disk can be here already. The stop goes on with them,
+    // under another number.
+    crate::resume_look::looked(state, sessions);
     let Some(ask) = state.0.with(|h| h.restart_ask.clone()) else {
         return;
     };
     if ask.seq != seq || ask.check != Check::Checking {
         return;
     }
+    // Some ids are still being decided: that is part of the look.
+    let unsure = match unsure {
+        Some(unsure) if state.0.with(Rusterm::has_open_looks) => {
+            if crate::resume_look::stop_waits(state, seq, &unsure) {
+                return;
+            }
+            None
+        }
+        other => other,
+    };
+    state.1.update(|h| h.looks.no_wait());
     let check = match unsure {
         None => Check::Failed,
         Some(unsure) => match state.0.with(|h| h.not_resumable(&unsure)) {

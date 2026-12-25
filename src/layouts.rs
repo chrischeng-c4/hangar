@@ -12,7 +12,7 @@ use crate::new_workspace::Newest;
 use crate::window_transport::daemon_gone;
 
 /// How long a window that ends waits for a late `rustermd`, in all.
-const LAST_WORDS: Duration = Duration::from_secs(1);
+pub(crate) const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// When the waits of a window that ends are over. They share one end.
 #[derive(Default)]

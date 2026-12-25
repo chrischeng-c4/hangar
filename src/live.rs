@@ -15,9 +15,9 @@ use surface::{
     Role, Style,
 };
 use surface_app::{
-    AccessibilityPress, CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput, Modifiers,
-    PointDrag, PointDragSession, PointerButton, PointerInput, PointerPhase, Queue, ScrollInput,
-    View,
+    AccessibilityPress, Composition, CursorStyle, GesturePhase, Key, KeyPress, MagnifyInput,
+    Modifiers, PointDrag, PointDragSession, PointerButton, PointerInput, PointerModifiers,
+    PointerPhase, Queue, ScrollInput, View,
 };
 use surface_material::MaterialSymbol;
 use surface_platform::Clipboard;
@@ -25,15 +25,18 @@ use weave_desktop::{action, Action};
 
 use crate::cells::{self, SearchHighlight, Selection};
 use crate::claude_session::ClaudeSessionInfo;
+use crate::composed::Composed;
 use crate::control::Call;
-use crate::copies::{Copied, Copies};
+use crate::copies::{self, Copied, Copies};
 use crate::deliver::steps;
+use crate::link_files::FileCheck;
+use crate::slow_record::{part, Times};
 use crate::terminal::{
     DefaultColors, ExitStatus, MouseMode, Position, ProgramStatus, SearchMatch, Snapshot,
     SpawnOptions, Terminal, INPUT_LIMIT,
 };
 use crate::transport::{InProcessTransport, MakeSteps, Now, SentDone, SessionTransport, Steps};
-use crate::{folder, git_head, input, links, look, wake};
+use crate::{folder, git_head, input, link_box, links, look, wake};
 
 /// The least time between two wakes for a changed status of a program.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
@@ -88,6 +91,9 @@ enum SelectionMode {
 enum PointerGesture {
     /// Primary `⌘+Click` on a detected link; activates on `Up` unless dragged away.
     CmdClick { origin: (f32, f32) },
+    /// The button is still down, but its release does nothing any more: a
+    /// `⌘+Click` was dragged away, or the lines moved under the press.
+    Over,
     /// Deferred primary press in Claude Code or click-only mouse mode:
     /// dragging promotes to local text selection, while releasing without
     /// dragging sends SGR/X10 Press + Release to the PTY.
@@ -190,6 +196,38 @@ fn shorten(text: &str, max: usize) -> String {
 const OPEN_FAILED_TAKEN: f32 = 230.;
 const OPEN_FAILED_CHARACTER: f32 = 7.;
 
+/// ⌘ is down over the terminal.
+struct Held {
+    /// The pointer, from the top left of the grid, in pixels.
+    at: (f32, f32),
+    /// The screen that was last looked at here.
+    seen: Option<Arc<Snapshot>>,
+}
+
+/// The link under the pointer while ⌘ is held.
+#[derive(Clone, Default, PartialEq)]
+struct Found {
+    /// The cells that are underlined. Empty when a click there opens no address
+    /// and no file.
+    cells: Vec<links::LinkCells>,
+    /// Where a link goes whose text says something else.
+    told: Option<Told>,
+}
+
+/// A destination, and the box that shows it.
+#[derive(Clone, PartialEq)]
+struct Told {
+    to: links::Destination,
+    place: link_box::Place,
+}
+
+/// What finds the link under the pointer, beside the drawn screen.
+struct LinkLook {
+    transport: Arc<dyn SessionTransport>,
+    folder: Arc<Mutex<PathBuf>>,
+    files: FileCheck,
+}
+
 /// Draws the window again, from any thread.
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -226,16 +264,30 @@ struct Shown {
     /// The pointer of a selection past the edge. The view scrolls later in a
     /// tab of `rustermd`, and the selection then goes on to this place.
     past_edge: Option<PointerInput>,
+    /// Set while ⌘ is held and the pointer is over the terminal.
+    held: Option<Held>,
+    link: Found,
+    look: LinkLook,
+    /// The text that an input method composes in this tab.
+    composition: Option<Composition>,
     /// Number of times `CellGrid` was rebuilt after initial creation.
     redraws: u64,
+    /// [`Times::screens`] just before `snapshot` was taken.
+    screens: u64,
 }
 
 impl Shown {
-    fn new(snapshot: Arc<Snapshot>) -> Self {
+    fn new(snapshot: Arc<Snapshot>, look: LinkLook) -> Self {
         let font_size = look::FONT_SIZE;
         let bang_blocks = links::visible_bang_blocks(&snapshot);
         Self {
-            grid: cells::grid_with_options(&snapshot, None, SearchHighlight::default(), font_size),
+            grid: cells::grid_with_options(
+                &snapshot,
+                None,
+                SearchHighlight::default(),
+                &[],
+                font_size,
+            ),
             snapshot,
             selection: None,
             gesture: None,
@@ -255,18 +307,152 @@ impl Shown {
             bang_actions: (0..bang_blocks.len()).map(|_| OnceCell::new()).collect(),
             bang_blocks,
             past_edge: None,
+            held: None,
+            link: Found::default(),
+            look,
+            composition: None,
             redraws: 0,
+            screens: 0,
         }
     }
 
+    /// The row and column under a point from the top left of the grid.
+    fn cell_under(&self, (x, y): (f32, f32)) -> (u16, u16) {
+        cells::cell_at(&self.snapshot, self.cell, x, y)
+    }
+
+    /// The screen with the text that is being composed, if there is any.
+    fn composed(&self) -> Option<Composed> {
+        Some(Composed::over(
+            self.grid.as_ref()?,
+            self.composition.as_ref()?,
+            self.snapshot.cursor_cell.unwrap_or_default(),
+            self.snapshot.exit.is_some(),
+        ))
+    }
+
+    /// Whether text that is being composed is on a cell. What the program has
+    /// under it cannot be seen, so there is no link and nothing is opened.
+    fn is_composed_on(&self, (row, column): (u16, u16)) -> bool {
+        let column = u32::from(column);
+        self.composed()
+            .is_some_and(|composed| composed.covers(row.into(), column..column + 1))
+    }
+
+    /// The press that is on its way does nothing any more.
+    fn end_gesture(&mut self) {
+        self.gesture = self.gesture.map(|_| PointerGesture::Over);
+        self.pressed_link = None;
+    }
+
+    /// ⌘ is down with the pointer at `at`, or it is not.
+    fn hold(&mut self, at: Option<(f32, f32)>) {
+        match (at, &mut self.held) {
+            (Some(at), Some(held)) => held.at = at,
+            (Some(at), None) => self.held = Some(Held { at, seen: None }),
+            (None, _) => {
+                self.held = None;
+                self.look.files.forget();
+            }
+        }
+        self.look_again();
+    }
+
+    /// Draws again when another link is under the pointer, or none.
+    fn look_again(&mut self) {
+        if self.find_link() {
+            self.redraw();
+        }
+    }
+
+    /// Reads the link under the pointer from the shown screen. True when other
+    /// cells are to be underlined, or another destination is to be shown.
+    fn find_link(&mut self) -> bool {
+        let link = self.link_held().unwrap_or_default();
+        let changed = link != self.link;
+        self.link = link;
+        changed
+    }
+
+    fn link_held(&mut self) -> Option<Found> {
+        let held = self.held.as_mut()?;
+        let new = !held
+            .seen
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, &self.snapshot));
+        held.seen = Some(Arc::clone(&self.snapshot));
+        let at = held.at;
+        // A press for a selection or for the program is no click on a link, and
+        // a click on an old screen opens nothing.
+        let opens = matches!(self.gesture, None | Some(PointerGesture::CmdClick { .. }))
+            && self.look.transport.is_current()
+            && !self.is_composed_on(self.cell_under(at));
+        let link = opens
+            .then(|| {
+                let (row, column) = self.cell_under(at);
+                let folder = self
+                    .look
+                    .folder
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                links::link_at(&self.snapshot, &folder, row, column)
+            })
+            .flatten();
+        let only = |cells| Found { cells, told: None };
+        match link {
+            Some(links::Link::Files(mut files)) => {
+                let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+                let found = self.look.files.first(&paths, new)?;
+                Some(only(files.swap_remove(found).cells))
+            }
+            Some(links::Link::Told { to, cells }) => {
+                if let links::LinkTarget::File { path, .. } = to.target() {
+                    self.look.files.first(&[path], new)?;
+                } else {
+                    self.look.files.forget();
+                }
+                // Without room for all of it the link is refused.
+                let place = self.place_of(&to, &cells)?;
+                let told = Some(Told { to, place });
+                Some(Found { cells, told })
+            }
+            Some(links::Link::Url { cells, .. }) => {
+                self.look.files.forget();
+                Some(only(cells))
+            }
+            None => {
+                self.look.files.forget();
+                None
+            }
+        }
+    }
+
+    /// Where the box for a link with these cells is, when it fits.
+    fn place_of(
+        &self,
+        to: &links::Destination,
+        cells: &[links::LinkCells],
+    ) -> Option<link_box::Place> {
+        let size = self.snapshot.size;
+        let rows = (cells.first()?.row, cells.last()?.row);
+        link_box::place(to.shown(), self.cell, (size.columns, size.rows), rows)
+    }
+
     fn redraw(&mut self) {
+        self.find_link();
         let search = SearchHighlight {
             matches: &self.search_matches,
             current: self.search_current,
             query: &self.search_query,
         };
-        self.grid =
-            cells::grid_with_options(&self.snapshot, self.selection, search, self.font_size);
+        self.grid = cells::grid_with_options(
+            &self.snapshot,
+            self.selection,
+            search,
+            &self.link.cells,
+            self.font_size,
+        );
         let blocks = links::visible_bang_blocks(&self.snapshot);
         self.bang_actions.resize_with(blocks.len(), OnceCell::new);
         for (index, block) in blocks.iter().enumerate() {
@@ -278,6 +464,10 @@ impl Shown {
         self.redraws += 1;
     }
 }
+
+/// A box with a destination has to be there this long before a press opens it: a
+/// program can change the link right before the button goes down.
+const READ_AFTER: Duration = Duration::from_millis(300);
 
 /// The same query is searched again at most this often.
 const SEARCH_EVERY: Duration = Duration::from_millis(200);
@@ -359,6 +549,8 @@ pub(crate) struct Live {
     clipboard: Clipboard,
     queue: RefCell<Option<Queue<Action>>>,
     open_failure: Arc<Mutex<OpenFailure>>,
+    /// The destination that the last view of this terminal shows, and since when.
+    told: RefCell<Option<(links::Destination, Instant)>>,
     search_slot: Arc<Mutex<SearchSlot>>,
     waker: RefCell<Option<Waker>>,
     /// The copies of all tabs of the window.
@@ -380,7 +572,7 @@ fn at_once(bytes: Vec<u8>) -> Steps {
     vec![(Duration::ZERO, bytes)]
 }
 
-/// Whether a paste may have it. Refused before it is copied again: the
+/// Whether a paste may be so long. Refused before it is copied again: the
 /// terminal cannot take more.
 fn fits(text: &str) -> bool {
     let fits = text.len() <= INPUT_LIMIT - PASTE_MARKS;
@@ -390,9 +582,11 @@ fn fits(text: &str) -> bool {
             text.len()
         );
     }
-    fits && !text.is_empty()
+    fits
 }
 
+/// No text is an empty paste: Claude Code looks for a picture in the clipboard
+/// then (#301). Without bracketed paste it is nothing.
 fn paste_steps(text: &str, now: &Now) -> Steps {
     let bracketed = now.screen.bracketed_paste;
     at_once(input::paste_for_app(text, bracketed, now.is_claude_code()))
@@ -545,7 +739,12 @@ impl Live {
         transport: Arc<dyn SessionTransport>,
         clipboard: Clipboard,
     ) -> Rc<Self> {
-        let shown = RefCell::new(Shown::new(transport.snapshot()));
+        let look = LinkLook {
+            transport: Arc::clone(&transport),
+            folder: Arc::clone(&folder),
+            files: FileCheck::new(),
+        };
+        let shown = RefCell::new(Shown::new(transport.snapshot(), look));
         Rc::new(Self {
             session_id: session,
             ids: NodeIds::new(session),
@@ -561,6 +760,7 @@ impl Live {
             clipboard,
             queue: RefCell::new(None),
             open_failure: Arc::default(),
+            told: RefCell::default(),
             search_slot: Arc::default(),
             waker: RefCell::new(None),
             copies: RefCell::default(),
@@ -576,7 +776,10 @@ impl Live {
     /// Sets what draws the window again when something changes off the UI
     /// thread, other than the screen.
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
-        *self.waker.borrow_mut() = Some(Arc::new(wake));
+        let wake: Waker = Arc::new(wake);
+        let files = Arc::clone(&wake);
+        self.shown.borrow().look.files.set_waker(move || files());
+        *self.waker.borrow_mut() = Some(wake);
     }
 
     /// The copies of the window, which this tab shares.
@@ -639,6 +842,19 @@ impl Live {
         }
         if !self.visible.swap(visible, Ordering::SeqCst) && visible {
             self.refresh();
+        }
+        // ⌘ can go up over another tab, and nothing says so here.
+        if !visible {
+            self.forget_held();
+        }
+    }
+
+    /// Surface will not say here that ⌘ goes up: the terminal left the view,
+    /// something covers it, or the window has another size.
+    pub(crate) fn forget_held(&self) {
+        let mut shown = self.shown.borrow_mut();
+        if shown.held.is_some() {
+            shown.hold(None);
         }
     }
 
@@ -857,8 +1073,14 @@ impl Live {
         self.take_answer();
         let changed = self.take_snapshot();
         self.search_again();
-        if !self.take_answer() && changed {
-            self.shown.borrow_mut().redraw();
+        if !self.take_answer() {
+            let mut shown = self.shown.borrow_mut();
+            if changed {
+                shown.redraw();
+            } else {
+                // The disk may have answered, or the screen be current now.
+                shown.look_again();
+            }
         }
         let past_edge = self.shown.borrow_mut().past_edge.take();
         if let Some(input) = past_edge.filter(|_| changed) {
@@ -877,15 +1099,17 @@ impl Live {
     /// Takes the screen without drawing it. True when it is another one, and
     /// then an open search is out of date.
     fn take_snapshot(&self) -> bool {
+        let screens = self.transport.times().map_or(0, Times::screens);
         let snapshot = self.transport.snapshot();
         let mut shown = self.shown.borrow_mut();
+        shown.screens = screens;
         if Arc::ptr_eq(&snapshot, &shown.snapshot) {
             return false;
         }
         if snapshot.size != shown.snapshot.size {
             // Its lines are wrapped at other places now.
             shown.selection = None;
-            shown.gesture = None;
+            shown.end_gesture();
         }
         shown.snapshot = snapshot;
         if !shown.search_query.is_empty() {
@@ -1158,7 +1382,7 @@ impl Live {
     /// The lines are about to be at other places, and the screen that says
     /// where can be late.
     fn drop_selection(&self) {
-        self.shown.borrow_mut().gesture = None;
+        self.shown.borrow_mut().end_gesture();
         self.clear_selection();
     }
 
@@ -1172,8 +1396,7 @@ impl Live {
             let mut shown = self.shown.borrow_mut();
             shown.snapshot = snapshot;
             shown.selection = None;
-            shown.gesture = None;
-            shown.pressed_link = None;
+            shown.end_gesture();
             shown.search_matches.clear();
             shown.search_current = None;
             shown.search_jump = true;
@@ -1408,21 +1631,14 @@ impl Live {
         // Asked before the clipboard is read: a copy that ends between the two
         // is in the clipboard then.
         let late = self.copies.borrow().late();
-        let text = match self.clipboard.get_text() {
-            Ok(text) => text.unwrap_or_default(),
-            Err(error) => {
-                eprintln!("{CLI}: {error}");
-                String::new()
-            }
-        };
-        self.paste_text(text, late);
+        self.paste_text(copies::text_of(&self.clipboard), late);
     }
 
-    /// Pastes what the clipboard had, or what the copy gives that was on its
-    /// way then.
-    pub(crate) fn paste_text(&self, text: String, late: Option<Arc<Copied>>) {
+    /// Pastes what [`copies::text_of`] gave, or what the copy gives that was
+    /// on its way then.
+    pub(crate) fn paste_text(&self, text: Option<String>, late: Option<Arc<Copied>>) {
         let Some(late) = late else {
-            if fits(&text) {
+            if let Some(text) = text.filter(|text| fits(text)) {
                 self.send_checked(text.len(), Box::new(move |now| paste_steps(&text, now)));
             }
             return;
@@ -1469,8 +1685,9 @@ impl Live {
         let bytes = input::encode(press, application_cursor, keyboard_flags)?;
         let press = press.clone();
         Some(action(move || {
+            let _part = part("key");
             if live.transport.is_current() {
-                live.send(&bytes);
+                live.send_key(&bytes);
                 return;
             }
             // The modes of the program are not known here.
@@ -1486,10 +1703,45 @@ impl Live {
         }))
     }
 
+    /// [`Self::send`] of a key, which is measured on its way.
+    fn send_key(&self, bytes: &[u8]) {
+        let times = self.transport.times();
+        if let Some(times) = times {
+            times.key();
+        }
+        if !self.send(bytes) {
+            if let Some(times) = times {
+                times.refused();
+            }
+        }
+    }
+
     /// Text that was typed or that an input method committed.
     pub fn text(&self, text: &str) {
         if !text.is_empty() {
-            self.send(&input::paste(text, false));
+            let _part = part("key");
+            self.send_key(&input::paste(text, false));
+        }
+    }
+
+    /// The pointer from the top left of the grid, while ⌘ is down over it.
+    fn held_at(
+        keys: Modifiers,
+        position: Option<(f32, f32)>,
+        bounds: surface::Rect,
+    ) -> Option<(f32, f32)> {
+        position
+            .filter(|&(x, y)| keys.meta && bounds.contains(x, y))
+            .map(|(x, y)| (x - bounds.x, y - bounds.y))
+    }
+
+    /// Whether [`Shown::hold`] has anything to do: ⌘ went down or up, or the
+    /// pointer is over another cell with it. Without ⌘ a move does nothing.
+    fn holds_anew(shown: &Shown, at: Option<(f32, f32)>) -> bool {
+        match (&shown.held, at) {
+            (None, None) => false,
+            (Some(held), Some(at)) => shown.cell_under(held.at) != shown.cell_under(at),
+            _ => true,
         }
     }
 
@@ -1507,7 +1759,8 @@ impl Live {
                 _ => false,
             },
             PointerPhase::Move => {
-                if shown.gesture.is_some() {
+                let held = Self::held_at(input.modifiers, Some(input.position), input.bounds);
+                if shown.gesture.is_some() || Self::holds_anew(&shown, held) {
                     true
                 } else if shown.snapshot.mouse_mode == MouseMode::Motion && !bypass {
                     let (row, col) = cells::cell_at(
@@ -1536,6 +1789,8 @@ impl Live {
             PointerPhase::Up => self.pointer_up(input),
             PointerPhase::Cancel => self.pointer_cancel(input),
         }
+        let held = Self::held_at(input.modifiers, Some(input.position), input.bounds);
+        self.shown.borrow_mut().hold(held);
     }
 
     fn pointer_down(&self, input: PointerInput) {
@@ -1562,6 +1817,13 @@ impl Live {
         // ⌘ + Primary Click on a URL, file path, or `! <cmd>` block takes precedence
         // even inside a TUI with mouse reporting enabled.
         if input.modifiers.meta && input.button == Some(PointerButton::Primary) {
+            if let Some(links::Link::Told { to, cells }) =
+                links::link_at(&screen, &self.folder(), row, col)
+            {
+                if self.press_told(&to, &cells, input.position) {
+                    return;
+                }
+            }
             let found =
                 links::detect_shown_at(self.transport.as_ref(), &screen, &self.folder(), pos);
             // A command is looked for again right before it runs. What else is
@@ -1696,12 +1958,93 @@ impl Live {
         self.focus();
     }
 
+    /// ⌘+Click on a link whose text is not its address. It opens the string that
+    /// the window shows, once that was there long enough to be read. Before that
+    /// the press opens nothing. False when it is not taken: the link is refused,
+    /// or it is a file that no box has shown.
+    fn press_told(
+        &self,
+        to: &links::Destination,
+        cells: &[links::LinkCells],
+        origin: (f32, f32),
+    ) -> bool {
+        let mut shown = self.shown.borrow_mut();
+        let has_box = shown.link.told.as_ref().is_some_and(|told| told.to == *to);
+        let target = to.target();
+        // Whether a file is there is not asked for a press: a server that is
+        // gone would hold the window.
+        let will_have_one =
+            || matches!(target, links::LinkTarget::Url(_)) && shown.place_of(to, cells).is_some();
+        if !self.transport.is_current() || !(has_box || will_have_one()) {
+            return false;
+        }
+        let read = has_box
+            && self
+                .told
+                .borrow()
+                .as_ref()
+                .is_some_and(|(last, since)| last == to && since.elapsed() >= READ_AFTER);
+        let opens = read
+            && match &target {
+                links::LinkTarget::File { path, .. } => shown.look.files.is_there(path),
+                _ => true,
+            };
+        shown.gesture = Some(PointerGesture::CmdClick { origin });
+        shown.pressed_link = opens.then_some(target);
+        shown.last_hover_cell = None;
+        drop(shown);
+        self.focus();
+        true
+    }
+
+    /// The box with the destination of the link under the pointer. It has no
+    /// node that takes the pointer, and is over everything else, so nothing
+    /// hides a part of it.
+    fn told_view(&self, told: &Told) -> V {
+        let session = self.session_id;
+        let place = &told.place;
+        let (beside, above) = link_box::PADDING;
+        let lines = place.lines.iter().enumerate().map(|(index, line)| {
+            View::new(
+                Node::new(Role::Text, line)
+                    .id(format!("link-destination-{session}-{index}"))
+                    .text(line)
+                    .styled(
+                        crate::view::type_style(
+                            link_box::FONT_SIZE,
+                            look::ON_SURFACE,
+                            look::FONT_FAMILY,
+                        )
+                        .height(Length::Px(link_box::LINE_HEIGHT)),
+                    ),
+            )
+        });
+        let style = Style::column()
+            .absolute(Insets {
+                left: Length::Px(0.),
+                top: Length::Px(place.top),
+                right: Length::Auto,
+                bottom: Length::Auto,
+            })
+            .width(Length::Px(place.width))
+            .height(Length::Px(place.height))
+            .padding_edges(Edges::new(beside, above, beside, above))
+            .radius(8.)
+            .background(look::SURFACE_HIGH);
+        View::new(
+            Node::new(Role::Tooltip, told.to.shown())
+                .id(format!("link-destination-{session}"))
+                .styled(style),
+        )
+        .children(lines.collect::<Vec<_>>())
+    }
+
     fn pointer_move(&self, input: PointerInput) {
         let gesture = self.shown.borrow().gesture;
         match gesture {
             Some(PointerGesture::CmdClick { origin, .. }) => {
                 if (input.position.0 - origin.0).hypot(input.position.1 - origin.1) > 6.0 {
-                    self.shown.borrow_mut().gesture = None;
+                    self.shown.borrow_mut().end_gesture();
                 }
             }
             Some(PointerGesture::MouseReport { button, last_cell }) => {
@@ -1766,7 +2109,7 @@ impl Live {
             }) => {
                 self.update_selection_move(input, mode, anchor_span, dragged);
             }
-            None => {
+            Some(PointerGesture::Over) | None => {
                 // Hover motion in DEC ?1003h (`MouseMode::Motion`) with no button pressed.
                 let bypass = input.modifiers.alt || input.modifiers.shift;
                 // The program that wanted it may have ended.
@@ -1985,7 +2328,7 @@ impl Live {
                 }
                 self.focus();
             }
-            None => {}
+            Some(PointerGesture::Over) | None => {}
         }
     }
 
@@ -2128,9 +2471,14 @@ impl Live {
     ) -> V {
         let on_terminal_focus = Rc::new(on_terminal_focus);
         let shown = self.shown.borrow();
+        if let Some(times) = self.transport.times() {
+            times.built(shown.screens);
+        }
         let fill = Insets::all(0.);
         let mut children = Vec::new();
-        if let Some(grid) = &shown.grid {
+        let composed = shown.composed();
+        let grid = composed.as_ref().map(|composed| &composed.grid);
+        if let Some(grid) = grid.or(shown.grid.as_ref()) {
             // The label is what a screen reader and a test read.
             let node = Node::new(Role::Group, grid.text())
                 .id(&self.ids.grid)
@@ -2138,7 +2486,10 @@ impl Live {
                 .styled(Style::column().grow(1.));
             children.push(View::new(node));
         }
-        children.push(self.input_view(&shown));
+        if let Some(composed) = &composed {
+            children.extend(composed.underlines(self.session_id, shown.cell));
+        }
+        children.push(self.input_view(&shown, composed.as_ref()));
 
         let pointer = Rc::clone(self);
         let drag_pointer = Rc::clone(self);
@@ -2146,6 +2497,7 @@ impl Live {
         let wheel = Rc::clone(self);
         let pinch = Rc::clone(self);
         let screen_keys = Rc::clone(self);
+        let held_keys = Rc::clone(self);
         let screen = Node::new(Role::Group, "Terminal screen")
             .id(&self.ids.screen)
             // Only a focusable node takes a press from the input under it.
@@ -2154,7 +2506,19 @@ impl Live {
             .styled(Style::default().absolute(fill));
         children.push(
             View::new(screen)
-                .cursor(CursorStyle::Text)
+                .cursor(if shown.link.cells.is_empty() {
+                    CursorStyle::Text
+                } else {
+                    CursorStyle::Pointer
+                })
+                .on_modifiers_change(move |keys: PointerModifiers| {
+                    let held = Live::held_at(keys.modifiers, keys.position, keys.bounds);
+                    if !Live::holds_anew(&held_keys.shown.borrow(), held) {
+                        return None;
+                    }
+                    let live = Rc::clone(&held_keys);
+                    Some(action(move || live.shown.borrow_mut().hold(held)))
+                })
                 .translate_command_keys()
                 .on_key(move |press: &KeyPress| {
                     if let Some(act) = screen_keys.key(press) {
@@ -2186,11 +2550,17 @@ impl Live {
                     }
                     let live = Rc::clone(&pointer);
                     let clear = Rc::clone(&on_terminal_focus);
+                    // The press ends the composition before the action runs.
+                    let on_composed = pointer.command_press_on_composed(input);
                     Some(action(move || {
                         if input.phase == PointerPhase::Down {
                             clear();
                         }
-                        live.pointer_input(input);
+                        if on_composed {
+                            live.focus();
+                        } else {
+                            live.pointer_input(input);
+                        }
                     }))
                 })
                 .on_point_drag_with_bounds(self.drag.clone(), move |drag, bounds| {
@@ -2224,7 +2594,10 @@ impl Live {
                 }),
         );
         if command_actions {
-            for (idx, row) in overlay_rows(&shown).into_iter().enumerate() {
+            for (idx, row) in overlay_rows(&shown, composed.as_ref())
+                .into_iter()
+                .enumerate()
+            {
                 if let Some(row) = row {
                     let block = &shown.bang_blocks[idx];
                     children.push(self.bang_overlay_view(idx, block, row, &shown));
@@ -2243,6 +2616,13 @@ impl Live {
             // A cast saturates, so a narrow terminal still shows a few.
             children.push(self.open_failed_view(what, is_file, (room as usize).max(24)));
         }
+        let told = shown.link.told.as_ref();
+        children.extend(told.map(|told| self.told_view(told)));
+        let mut last = self.told.borrow_mut();
+        if last.as_ref().map(|(to, _)| to) != told.map(|told| &told.to) {
+            *last = told.map(|told| (told.to.clone(), Instant::now()));
+        }
+        drop(last);
         let area = View::new(
             Node::new(Role::Group, "Terminal area").styled(Style::column().grow(1.).clip(true)),
         )
@@ -2262,9 +2642,24 @@ impl Live {
         .children([area])
     }
 
+    /// Whether a ⌘ press is on text that is being composed.
+    fn command_press_on_composed(&self, input: PointerInput) -> bool {
+        if input.phase != PointerPhase::Down
+            || input.button != Some(PointerButton::Primary)
+            || !input.modifiers.meta
+        {
+            return false;
+        }
+        let shown = self.shown.borrow();
+        shown.is_composed_on(shown.cell_under((
+            input.position.0 - input.bounds.x,
+            input.position.1 - input.bounds.y,
+        )))
+    }
+
     /// The input method writes where the cursor is. Its value is always
     /// empty: committed text goes to the program at once.
-    fn input_view(self: &Rc<Self>, shown: &Shown) -> V {
+    fn input_view(self: &Rc<Self>, shown: &Shown, composed: Option<&Composed>) -> V {
         let (column, row) = shown.snapshot.cursor_cell.unwrap_or_default();
         let columns = shown.snapshot.size.columns.saturating_sub(column).max(1);
         let cell = shown.cell;
@@ -2275,14 +2670,18 @@ impl Live {
                 right: Length::Auto,
                 bottom: Length::Auto,
             })
-            // Wide enough to show the text that is being composed.
             .width(Length::Px(f32::from(columns) * cell.width))
             .height(Length::Px(cell.height))
             .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
             .font_size(shown.font_size)
             .foreground(look::TERMINAL_FOREGROUND);
+        let style = match composed {
+            Some(composed) => composed.field(style, cell),
+            None => style,
+        };
         let keys = Rc::clone(self);
         let text = Rc::clone(self);
+        let composing = Rc::clone(self);
         View::new(
             Node::new(Role::TextInput, "Terminal input")
                 .id(&self.ids.input)
@@ -2303,6 +2702,14 @@ impl Live {
             let live = Rc::clone(&text);
             live.start_field.set(false);
             action(move || live.text(&typed))
+        })
+        .on_composition(move |composition| {
+            let live = Rc::clone(&composing);
+            action(move || {
+                let mut shown = live.shown.borrow_mut();
+                shown.composition.clone_from(&composition);
+                shown.look_again();
+            })
         })
     }
 
@@ -2595,14 +3002,17 @@ const OVERLAY_REACH: f32 = 92.;
 
 /// Where the buttons of each block go so that they cover no text: `Some(None)`
 /// on the block, `Some(Some(row))` on a free row beside it, `None` nowhere.
-fn overlay_rows(shown: &Shown) -> Vec<Option<Option<u16>>> {
+fn overlay_rows(shown: &Shown, composed: Option<&Composed>) -> Vec<Option<Option<u16>>> {
     let size = shown.snapshot.size;
     let reach = (OVERLAY_REACH / shown.cell.width).ceil() as u16;
     let first = usize::from(size.columns.saturating_sub(reach));
     let free = |row: u16| {
+        let columns = first as u32..size.columns.into();
         shown.snapshot.row(row)[first..]
             .iter()
             .all(|cell| matches!(cell.character, ' ' | '\0'))
+            // Text that is being composed is not covered either.
+            && !composed.is_some_and(|composed| composed.covers(row.into(), columns))
     };
     let mut taken = Vec::new();
     shown
@@ -2889,6 +3299,283 @@ mod tests {
         assert_eq!(
             live.shown.borrow().pressed_link,
             Some(links::LinkTarget::Url("https://a.com/old".to_owned()))
+        );
+    }
+
+    const FIELD: Rect = Rect {
+        x: 0.,
+        y: 0.,
+        width: 1000.,
+        height: 500.,
+    };
+
+    /// The pointer over the second cell of the first row, with ⌘ down.
+    fn on_link(live: &Live, phase: PointerPhase) {
+        let pressed = phase == PointerPhase::Down;
+        let command = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        live.pointer_input(raw_pointer(
+            phase,
+            pressed.then_some(PointerButton::Primary),
+            (look::FONT_SIZE * 0.6 * 1.5, 1.),
+            FIELD,
+            command,
+            u8::from(pressed),
+        ));
+    }
+
+    /// Presses on the link. Returns whether the press was taken as one on a
+    /// link, and what the release would open. It is not released.
+    fn press_link(live: &Live) -> (bool, Option<links::LinkTarget>) {
+        live.shown.borrow_mut().pressed_link = None;
+        on_link(live, PointerPhase::Down);
+        let shown = live.shown.borrow();
+        let taken = matches!(shown.gesture, Some(PointerGesture::CmdClick { .. }));
+        let opens = shown.pressed_link.clone();
+        drop(shown);
+        on_link(live, PointerPhase::Cancel);
+        (taken, opens)
+    }
+
+    /// The box of the last view is there since `ago`.
+    fn up_since(live: &Live, ago: Duration) {
+        let mut told = live.told.borrow_mut();
+        told.as_mut().expect("a box in the last view").1 = Instant::now() - ago;
+    }
+
+    fn osc_line(uri: &str) -> String {
+        format!("printf '\\033[H\\033]8;;{uri}\\033\\\\the page\\033]8;;\\033\\\\'; ")
+    }
+
+    const LONG: Duration = Duration::from_secs(1);
+
+    /// The central rule: a press opens the string of the last view, never one
+    /// that only the newest frame has.
+    #[test]
+    fn a_press_opens_only_a_destination_that_the_last_view_had() {
+        let (a, b) = ("https://a.example/a", "https://a.example/b");
+        let opens = |uri: &str| Some(links::LinkTarget::Url(uri.to_owned()));
+        let script = format!(
+            "stty -echo; {}echo; echo ONE; read x; {}printf '\\033[5;1HTWO'; exec sleep 30",
+            osc_line(a),
+            osc_line(b)
+        );
+        let (live, wakes) = start_live(&script, 60, 12);
+        wait_text(&live, &wakes, "ONE");
+        on_link(&live, PointerPhase::Move);
+        assert_eq!(press_link(&live), (true, None), "no view had a box yet");
+        let _ = live.view(false, || {});
+        up_since(&live, LONG);
+        assert_eq!(press_link(&live), (true, opens(a)));
+
+        live.transport.write_user(b"\n").unwrap();
+        wait_text(&live, &wakes, "TWO");
+        let told = live.shown.borrow().link.told.clone();
+        assert_eq!(told.expect("the new link").to.shown(), b);
+        assert_eq!(press_link(&live), (true, None), "the view still says a");
+        let _ = live.view(false, || {});
+        up_since(&live, LONG);
+        assert_eq!(press_link(&live), (true, opens(b)));
+    }
+
+    /// A program can change the link right before the button goes down.
+    #[test]
+    fn a_press_opens_nothing_until_the_box_was_there_long_enough_to_be_read() {
+        let uri = "https://a.example/a";
+        let (live, wakes) = start_live(&format!("{}echo; echo ONE; read x", osc_line(uri)), 60, 12);
+        wait_text(&live, &wakes, "ONE");
+        on_link(&live, PointerPhase::Move);
+        let _ = live.view(false, || {});
+        up_since(&live, Duration::ZERO);
+        assert_eq!(press_link(&live), (true, None));
+        // The same box in more views does not start again.
+        up_since(&live, LONG);
+        let _ = live.view(false, || {});
+        let url = links::LinkTarget::Url(uri.to_owned());
+        assert_eq!(press_link(&live), (true, Some(url)));
+        // It went away in between.
+        live.forget_held();
+        let _ = live.view(false, || {});
+        assert!(live.told.borrow().is_none());
+        on_link(&live, PointerPhase::Move);
+        let _ = live.view(false, || {});
+        assert_eq!(press_link(&live), (true, None));
+    }
+
+    /// The thread of the window asks the disk only for a file whose box was
+    /// read: a server that is gone can hold it for minutes.
+    #[test]
+    fn a_press_on_a_file_that_was_not_shown_does_not_ask_the_disk() {
+        use std::sync::atomic::AtomicUsize;
+        let line = osc_line("file:///some/file");
+        let (live, wakes) = start_live(&format!("{line}echo; echo ONE; read x"), 60, 12);
+        wait_text(&live, &wakes, "ONE");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let here = std::thread::current().id();
+        let count = Arc::clone(&asked);
+        live.shown.borrow_mut().look.files = FileCheck::asking(move |_| {
+            if std::thread::current().id() == here {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        });
+        press_link(&live);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no box");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while live.shown.borrow().link.told.is_none() {
+            assert!(Instant::now() < deadline);
+            on_link(&live, PointerPhase::Move);
+            live.shown.borrow_mut().look_again();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        press_link(&live);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no view with the box");
+        let _ = live.view(false, || {});
+        up_since(&live, Duration::ZERO);
+        press_link(&live);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "not long enough");
+        up_since(&live, LONG);
+        assert!(press_link(&live).1.is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// What is refused is no link: the press goes on as on any text.
+    #[test]
+    fn a_press_on_a_link_that_is_refused_is_not_taken() {
+        // Twelve rows have room for this one under the first row, and not when
+        // the link is in the middle.
+        let long = format!("https://a.example/{}", "x".repeat(400));
+        let middle = "printf '\\033[6;1H'; ";
+        let (live, wakes) = start_live(
+            &format!(
+                "{middle}{}echo; echo ONE; read x",
+                osc_line(&long).replace("\\033[H", "")
+            ),
+            60,
+            12,
+        );
+        wait_text(&live, &wakes, "ONE");
+        let to = links::destination(&long).expect("an address");
+        let shown = live.shown.borrow();
+        let run = |row| {
+            [links::LinkCells {
+                row,
+                start: 0,
+                end: 7,
+            }]
+        };
+        assert!(shown.place_of(&to, &run(0)).is_some());
+        assert!(shown.place_of(&to, &run(5)).is_none());
+        let down = 5.5 * shown.cell.height;
+        drop(shown);
+        let command = Modifiers {
+            meta: true,
+            ..Modifiers::default()
+        };
+        let button = Some(PointerButton::Primary);
+        live.pointer_input(raw_pointer(
+            PointerPhase::Down,
+            button,
+            (4., down),
+            FIELD,
+            command,
+            1,
+        ));
+        let gesture = live.shown.borrow().gesture;
+        assert!(
+            !matches!(gesture, Some(PointerGesture::CmdClick { .. })),
+            "{gesture:?}"
+        );
+
+        let long = format!("https://a.example/{}", "x".repeat(1500));
+        for uri in ["file:///no/such/file", "ftp://a.example/", long.as_str()] {
+            let script = format!("{}echo; echo ONE; read x", osc_line(uri));
+            let (live, wakes) = start_live(&script, 60, 12);
+            wait_text(&live, &wakes, "ONE");
+            on_link(&live, PointerPhase::Move);
+            assert_eq!(press_link(&live), (false, None), "{uri:.40}");
+        }
+    }
+
+    /// Measured with the fonts of the window. A width is laid out in whole
+    /// pixels, and a line that is one too narrow is painted as two.
+    #[test]
+    fn every_line_of_the_box_is_drawn_as_one_line_inside_it() {
+        use surface::{FontFamily, TextMeasurer as _};
+        let mut fonts = surface_wgpu::TextSystem::default();
+        for font in crate::fonts() {
+            fonts.add_font(font);
+        }
+        // Emoji and symbols of a path come from the fonts of the Mac.
+        for path in look::system_fallback_font_paths() {
+            fonts.add_font_file(&path).expect("a font of the Mac");
+        }
+        let long = format!("https://a.example/{}", "sign-up/".repeat(20));
+        let mut uris: Vec<String> = (18..160).map(|end| long[..end].to_owned()).collect();
+        for letter in [
+            "中", "é", "e\u{301}", "😀", "⏺", "→", "⎿", "∑", "①", "ｱ", "Ж", "한",
+        ] {
+            let repeated = |count| format!("file:///a/{}", letter.repeat(count));
+            uris.extend([1, 5, 20, 33, 60].map(repeated));
+        }
+        let mono = |size: f32, height: f32| {
+            Style::default()
+                .font_family(FontFamily::Named(look::FONT_FAMILY.to_owned()))
+                .font_size(size)
+                .line_height(height)
+                .text_style()
+        };
+        let text = mono(link_box::FONT_SIZE, link_box::LINE_HEIGHT);
+        let (live, _wakes) = start_live("exec sleep 30", 40, 8);
+        let mut wrong = Vec::new();
+        for size in [9., 10., 11., 12., 13.] {
+            let cell = CellMetrics {
+                height: cells::line_height(size),
+                ..fonts.cell_metrics(&mono(size, cells::line_height(size)))
+            };
+            for uri in &uris {
+                let to = links::destination(uri).expect("a destination");
+                let place = link_box::place(to.shown(), cell, (90, 30), (0, 0)).expect("room");
+                let told = Told { to, place };
+                let (seen, view_live) = (told.clone(), Rc::clone(&live));
+                let app = weave_desktop::WeaveApp::new(
+                    || {},
+                    move |_| {
+                        move || {
+                            let root = Node::new(Role::Window, "test").id("window");
+                            View::new(root.styled(Style::column()))
+                                .children([view_live.told_view(&seen)])
+                        }
+                    },
+                );
+                let mut window = surface_app::Runtime::new(app).expect("a window");
+                window
+                    .render_extended(1000., 800., &mut fonts)
+                    .expect("a frame");
+                let bounds = |id: &str| {
+                    let node = window.dom().by_id(id).expect("a node");
+                    window.computed().expect("a layout").nodes[node.index()].bounds
+                };
+                let of_box = bounds("link-destination-0");
+                for (index, line) in told.place.lines.iter().enumerate() {
+                    let of_line = bounds(&format!("link-destination-0-{index}"));
+                    let (width, height) = fonts.measure_text(line, &text, Some(of_line.width));
+                    let ends = (of_line.x + width, of_line.y + height);
+                    let inside =
+                        ends.0 <= of_box.x + of_box.width && ends.1 <= of_box.y + of_box.height;
+                    if height > link_box::LINE_HEIGHT || !inside {
+                        wrong.push((size, line.clone(), of_line.width, width, height));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} lines: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
         );
     }
 
@@ -3259,10 +3946,19 @@ mod tests {
     struct Held {
         inner: InProcessTransport,
         asked: Mutex<Vec<(String, SearchDone)>>,
+        /// Takes no input any more.
+        full: AtomicBool,
+        times: Option<Arc<Times>>,
     }
 
     impl SessionTransport for Held {
+        fn times(&self) -> Option<&Times> {
+            self.times.as_deref()
+        }
         fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
             self.inner.write_user(bytes)
         }
         fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
@@ -3367,6 +4063,58 @@ mod tests {
         }
     }
 
+    /// The next thing that is typed, such as a report of the pointer, is not
+    /// that key.
+    #[test]
+    fn a_key_that_is_refused_is_not_measured() {
+        let folder = std::env::temp_dir().join(format!("rt-live-full-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("slow.jsonl");
+        let record = crate::slow_record::Record::with(file.clone(), || false, || false).unwrap();
+        let mut options = SpawnOptions::new("/bin/cat", "/");
+        options.alone();
+        let times = Times::new(7, Some(record.clone()));
+        let held = Arc::new(Held {
+            inner: InProcessTransport::new(Terminal::spawn(options, || {}).unwrap()),
+            asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(true),
+            times: Some(Arc::clone(&times)),
+        });
+        let live = Live::from_transport(
+            0,
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            Arc::default(),
+            Arc::clone(&held) as Arc<dyn SessionTransport>,
+            Clipboard::memory(),
+        );
+        let answered = || {
+            std::thread::sleep(Duration::from_millis(150));
+            times.put(true);
+            times.done(false);
+        };
+        live.text("x");
+        answered();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !record.is_written_for_test() {
+            assert!(Instant::now() < deadline, "the record hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let text = || std::fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(text(), "", "of the key that was refused");
+        // One that is taken has its line.
+        held.full.store(false, Ordering::SeqCst);
+        live.text("x");
+        answered();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !text().contains("key to rustermd") {
+            assert!(Instant::now() < deadline, "no line");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        live.end();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn a_late_answer_is_shown_after_a_wake_and_one_for_an_older_query_is_dropped() {
         let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", "echo ab ab; read x"]);
@@ -3381,6 +4129,8 @@ mod tests {
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
             asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+            times: None,
         });
         let live = Live::from_transport(
             0,
@@ -3439,6 +4189,8 @@ mod tests {
         let held = Arc::new(Held {
             inner: InProcessTransport::new(terminal),
             asked: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
+            times: None,
         });
         printed(&held, "READY");
         let live = Live::from_transport(
@@ -3666,6 +4418,24 @@ mod tests {
             phase: GesturePhase::Moved,
         });
         assert_eq!(live.font_size(), 14.0);
+    }
+
+    #[test]
+    fn a_late_copy_of_nothing_is_an_empty_paste_and_a_failed_one_is_none() {
+        let script = "stty -echo -icanon; printf '\\033[?2004hREADY\\n'; exec cat -v";
+        for (copied, typed) in [
+            (Some(String::new()), "^[[200~^[[201~after"),
+            (None, "after"),
+        ] {
+            let (live, rx) = start_live(script, 80, 14);
+            wait_text(&live, &rx, "READY");
+            let copying = live.copies.borrow().start();
+            live.paste();
+            live.text("after");
+            copying.finish(&live.clipboard, copied);
+            let text = wait_text(&live, &rx, "after");
+            assert!(text.lines().any(|line| line.trim() == typed), "{text}");
+        }
     }
 
     #[test]

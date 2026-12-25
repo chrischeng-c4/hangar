@@ -634,6 +634,60 @@ fn two_ids_with_one_end_resume_it_once() {
     assert_eq!(resumed, ["y"]);
 }
 
+#[test]
+fn a_tab_that_loses_its_own_conversation_keeps_the_one_it_waits_for() {
+    let home = Home::new();
+    home.said("x");
+    home.said("y");
+    let shown = launched(vec![tab(Some("x"), None), tab(Some("x"), Some("y"))]);
+    assert_eq!(ids(first(&shown)), both(Some("x"), None));
+    assert_eq!(resumed_ids(&shown), ["x", "y"]);
+}
+
+/// What the check of a tab with two ids found, told by hand.
+fn told_of_two(profile: &str, typed: bool) -> Rusterm {
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    home.said("x");
+    let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+    shown.start_every_tab(&sessions);
+    // Only now: a shell of a profile makes a folder in the real home folder.
+    shown.profile.id = profile.to_owned();
+    let mut wait = shown.pending_resume.pop().unwrap();
+    wait.binding.profile_id = profile.to_owned();
+    let sent = crate::resume_once::Found::Sent {
+        saved: "x".to_owned(),
+        end: "x".to_owned(),
+        waiting: Some("own".to_owned()),
+        typed,
+    };
+    shown.resume_confirmed(vec![(wait, sent)], &sessions);
+    shown
+}
+
+#[test]
+fn of_two_ids_none_is_lost_when_the_line_was_not_typed() {
+    let shown = told_of_two("default", false);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    assert!(first(&shown).resume_pending);
+}
+
+/// Rusterm resumed x, and its Claude ends at the sign-in.
+#[test]
+fn of_two_ids_none_is_lost_when_the_resumed_one_ends_before_the_sign_in() {
+    let shown = told_of_two(PROFILE, true);
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("own")));
+    let shown = after(shown, false, info("x", Some("x")));
+    assert_eq!(ids(first(&shown)), both(Some("x"), Some("own")));
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    // Without a sign-in to wait for, the user has ended it.
+    let shown = after(told_of_two("default", true), false, info("x", None));
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("own")));
+}
+
 fn closed(shown: &mut Rusterm, session: Session) {
     shown.closed_tabs.push(ClosedTab {
         workspace_name: "home".to_owned(),
@@ -720,6 +774,87 @@ fn waiting_id_comes_back_with_a_reopened_tab() {
     assert_eq!(ids(&tab), both(None, Some("x")));
 }
 
+/// A tab that only waits has not got it (#257).
+#[test]
+fn a_reopened_tab_gets_its_conversation_when_another_one_only_waits() {
+    for (claude, waiting) in [(Some("x"), None), (None, Some("x"))] {
+        let home = Home::new();
+        home.said("x");
+        let (bin, log) = fake_claude(&home);
+        let mut shown = rusterm(vec![tab(None, Some("x"))]);
+        closed(&mut shown, tab(claude, waiting));
+        let (_harness, state, sessions) = open(shown, Some(bin));
+        let answer = reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+        assert!(answer.checking);
+        state.1.update(|h| asked(h, &sessions));
+        assert_eq!(started(&log, 1), ["--resume x"]);
+        // The other one starts now. It goes on waiting, and x runs once.
+        state.1.update(|h| h.resume_every_tab(&sessions));
+        assert_eq!(after_a_while(&log), ["--resume x"]);
+        state.0.with(|h| {
+            let tabs = &h.workspaces[0].sessions;
+            let back = tabs.iter().find(|tab| tab.claude_session_id.is_some());
+            assert_eq!(ids(back.unwrap()), both(Some("x"), waiting));
+            let other = tabs.iter().find(|tab| tab.claude_session_id.is_none());
+            assert_eq!(ids(other.unwrap()), both(None, Some("x")));
+        });
+    }
+}
+
+/// Both are looked at in the same moment: one gets it, the other waits on.
+#[test]
+fn a_reopened_tab_and_one_that_waits_resume_a_conversation_once() {
+    for reopened_first in [true, false] {
+        let home = Home::new();
+        home.said("x");
+        let (bin, log) = fake_claude(&home);
+        let mut shown = rusterm(vec![tab(None, Some("x"))]);
+        closed(&mut shown, tab(Some("x"), None));
+        let (_harness, state, sessions) = open(shown, Some(bin));
+        // Its check is on the way when the other tab comes back.
+        state.1.update(|h| h.start_every_tab(&sessions));
+        reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+        state.1.update(|h| {
+            assert_eq!(h.pending_resume.len(), 2);
+            if reopened_first {
+                h.pending_resume.reverse();
+            }
+            asked(h, &sessions);
+        });
+        assert_eq!(started(&log, 1), ["--resume x"], "{reopened_first}");
+        assert_eq!(after_a_while(&log).len(), 1, "{reopened_first}");
+        state.0.with(|h| {
+            let mut all: Vec<_> = h.workspaces[0].sessions.iter().map(ids).collect();
+            all.sort();
+            let one_each = [both(None, Some("x")), both(Some("x"), None)];
+            assert_eq!(all, one_each, "{reopened_first}");
+        });
+    }
+}
+
+/// The line of the tab that waits is on its way to its shell.
+#[test]
+fn a_reopened_tab_waits_when_the_other_one_resumes_it_just_now() {
+    let home = Home::new();
+    home.said("x");
+    let (bin, log) = fake_claude(&home);
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
+    closed(&mut shown, tab(Some("x"), None));
+    let waits = first(&shown).tab_id.clone();
+    let (_harness, state, sessions) = open(shown, Some(bin));
+    reopen_closed_tab_now(state, &Some(sessions.clone())).unwrap();
+    state.1.update(|h| {
+        assert_eq!(h.typed.reserve("x", &waits), Some(true));
+        asked(h, &sessions);
+    });
+    assert!(after_a_while(&log).is_empty());
+    state.0.with(|h| {
+        for tab in &h.workspaces[0].sessions {
+            assert_eq!(ids(tab), both(None, Some("x")));
+        }
+    });
+}
+
 /// The line that the Resume button types now.
 fn pressed(claude: &str) -> Option<String> {
     let shown = rusterm(vec![tab(None, None)]);
@@ -751,7 +886,7 @@ fn the_resume_button_types_the_end_of_the_chain() {
     assert_eq!(pressed("x").as_deref(), Some("claude --resume y"));
 }
 
-fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSessionInfo>) -> Rusterm {
+pub(crate) fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSessionInfo>) -> Rusterm {
     shown.workspaces[0].sessions[0].live = Some(1);
     let exit = exit.then_some(crate::terminal::ExitStatus::Signal(1));
     shown.session_changed(1, exit, None, claude.as_ref(), false);
@@ -816,6 +951,160 @@ fn waiting_id_stays_while_a_profile_was_not_seen_signed_in() {
     assert_eq!(ids(first(&shown)), both(Some("x"), None));
 }
 
+/// The user runs the command for the second conversation in the tab (#281).
+#[test]
+fn a_tab_with_two_ids_keeps_both_when_it_takes_up_the_second() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    for pending in [true, false] {
+        for seen in [info("x", Some("x")), info("fresh", Some("x"))] {
+            let mut two = tab(Some("own"), Some("x"));
+            two.resume_pending = pending;
+            let shown = after(rusterm(vec![two]), false, seen.clone());
+            let id = seen.unwrap().id;
+            assert_eq!(ids(first(&shown)), both(Some(&id), Some("own")));
+        }
+    }
+    // Its own one is an earlier part of what it took up.
+    home.moved("own", "x");
+    let shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+    let shown = after(shown, false, info("x", Some("x")));
+    assert_eq!(ids(first(&shown)), both(Some("x"), None));
+}
+
+#[test]
+fn a_tab_with_two_ids_keeps_both_while_a_profile_was_not_seen_signed_in() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    let taken_up = || {
+        let mut two = tab(Some("own"), Some("x"));
+        two.resume_pending = true;
+        let mut shown = rusterm(vec![two]);
+        shown.profile.id = PROFILE.to_owned();
+        let shown = after(shown, false, info("x", Some("x")));
+        assert_eq!(ids(first(&shown)), both(Some("x"), Some("own")));
+        shown
+    };
+    // Its Claude ends: perhaps it only asked for the sign-in.
+    let shown = after(taken_up(), false, None);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    assert!(first(&shown).resume_pending);
+    // The same shell goes on, and nothing is lost.
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    // Signed in, it is a conversation that the user has ended.
+    let mut shown = taken_up();
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("own")));
+}
+
+/// The next window does not know that the profile was not seen signed in: the
+/// Claude that ends then is one that the user has ended. The limit is in
+/// docs/rename.md 4.6.
+#[test]
+fn a_restart_of_the_window_keeps_both_ids_of_a_tab_that_took_up_the_second() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    let shown = after(shown, false, info("x", Some("x")));
+    let mut next = Rusterm::restored(&shown.saved(), |_| "~".to_owned());
+    assert_eq!(next.profile.id, PROFILE);
+    assert_eq!(ids(first(&next)), both(Some("x"), Some("own")));
+    next = after(next, false, info("x", Some("x")));
+    assert_eq!(ids(first(&next)), both(Some("x"), Some("own")));
+    next = after(next, false, None);
+    assert_eq!(ids(first(&next)), both(None, Some("own")));
+}
+
+/// `/resume` inside Claude: the process still names what it was started with.
+#[test]
+fn a_change_inside_claude_keeps_both_ids() {
+    let home = Home::new();
+    for id in ["own", "x", "fresh"] {
+        home.said(id);
+    }
+    let polled = |mut shown: Rusterm, id: &str, resumed: &str, want: Ids| {
+        for poll in 1..3 {
+            shown = after(shown, false, info(id, Some(resumed)));
+            assert_eq!(ids(first(&shown)), want, "{id} {resumed} {poll}");
+            let seen = info(id, Some(resumed));
+            assert!(!shown.is_outdated(1, None, None, seen.as_ref()));
+        }
+        shown
+    };
+    let own_waits = || both(Some("x"), Some("own"));
+    let x_waits = || both(Some("own"), Some("x"));
+    for started_with in ["own", "x"] {
+        let shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+        let shown = polled(shown, "x", started_with, own_waits());
+        let shown = polled(shown, "own", started_with, x_waits());
+        let shown = polled(shown, "x", started_with, own_waits());
+        // `/clear` ends x, and says nothing about the other one.
+        polled(
+            shown,
+            "fresh",
+            started_with,
+            both(Some("fresh"), Some("own")),
+        );
+    }
+    // A new window finds the tab after the change.
+    let shown = rusterm(vec![tab(Some("x"), Some("own"))]);
+    let shown = polled(shown, "x", "own", own_waits());
+    polled(shown, "fresh", "own", both(Some("fresh"), Some("own")));
+}
+
+#[test]
+fn a_waiting_id_that_was_cleared_away_goes_with_the_sign_in() {
+    let _home = Home::new();
+    let mut shown = rusterm(vec![tab(None, Some("x"))]);
+    shown.profile.id = PROFILE.to_owned();
+    for _ in 0..2 {
+        shown = after(shown, false, info("fresh", Some("x")));
+        assert_eq!(ids(first(&shown)), both(Some("fresh"), Some("x")));
+    }
+    shown.signed_in_answer(PROFILE.to_owned(), true);
+    let shown = after(shown, false, info("fresh", Some("x")));
+    assert_eq!(ids(first(&shown)), both(Some("fresh"), None));
+}
+
+#[test]
+fn an_id_that_comes_back_is_not_taken_from_another_tab() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    let mut shown = rusterm(vec![tab(Some("own"), Some("x")), tab(None, None)]);
+    shown.profile.id = PROFILE.to_owned();
+    let mut shown = after(shown, false, info("x", Some("x")));
+    // Reopened meanwhile.
+    shown.workspaces[0].sessions[1].claude_session_id = Some("own".to_owned());
+    let shown = after(shown, false, None);
+    assert_eq!(ids(first(&shown)), both(None, Some("x")));
+    let other = &shown.workspaces[0].sessions[1];
+    assert_eq!(ids(other), both(Some("own"), None));
+}
+
+/// The shells stop, and the values of Claude stay as they are.
+#[test]
+fn a_stop_changes_none_of_two_ids() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    for profile in ["default", PROFILE] {
+        for seen in [info("x", Some("x")), None] {
+            let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+            shown.profile.id = profile.to_owned();
+            shown.workspaces[0].sessions[0].live = Some(1);
+            shown.session_changed(1, None, None, seen.as_ref(), true);
+            assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+        }
+    }
+}
+
 #[test]
 fn waiting_id_round_trips() {
     let shown = rusterm(vec![tab(None, Some("x")), tab(Some("y"), None)]);
@@ -870,8 +1159,9 @@ fn one_conversation_one_tab_with_a_waiting_one() {
     let tabs = &shown.workspaces[0].sessions;
     assert_eq!(ids(&tabs[0]), both(None, Some("x")));
     assert_eq!(ids(&tabs[1]), both(Some("x"), None));
-    assert!(shown.holds("x"));
-    assert!(rusterm(vec![tab(None, Some("x"))]).holds("x"));
+    assert!(shown.shows_in_a_tab("x"));
+    // One that only waits for it has not got it (#257).
+    assert!(!rusterm(vec![tab(None, Some("x"))]).shows_in_a_tab("x"));
     // Of two that wait, one.
     let shown = launched(vec![tab(None, Some("x")), tab(None, Some("x"))]);
     let tabs = &shown.workspaces[0].sessions;
@@ -1588,6 +1878,72 @@ fn of_two_ids_its_own_is_resumed_when_the_newer_one_is_held() {
 }
 
 #[test]
+fn of_two_ids_its_own_is_resumed_when_the_newer_one_cannot_be_checked() {
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    // A time in the future is unknown.
+    stamp(
+        &home.said("x"),
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let mut shown = launched(vec![tab(Some("own"), Some("x"))]);
+    for start in 1..4 {
+        assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")), "{start}");
+        assert_eq!(resumed_ids(&shown), ["own"], "{start}");
+        assert!(shown.notice(&first(&shown).tab_id).is_none(), "{start}");
+        shown = restarted(&shown);
+    }
+}
+
+#[test]
+fn of_two_ids_the_notice_names_the_newer_one_when_none_can_be_checked() {
+    let home = Home::new();
+    let later = |seconds| SystemTime::now() + Duration::from_secs(seconds);
+    stamp(&home.said("own"), later(1800));
+    stamp(&home.said("x"), later(3600));
+    let shown = launched(vec![tab(Some("own"), Some("x"))]);
+    assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+    assert!(first(&shown).resume_pending);
+    let notice = shown.notice(&first(&shown).tab_id).unwrap();
+    assert_eq!(notice.id, "x");
+    assert_eq!(notice.command.as_deref(), Some("claude --resume x"));
+}
+
+/// The newer one was free at the first look only.
+#[test]
+fn of_two_ids_its_own_is_resumed_when_the_newer_one_is_still_written() {
+    // Its own one was written just now too, or long ago.
+    for (written, watched) in [(3600, 1), (30, 2)] {
+        let home = Home::new();
+        age(&home.said("own"), written);
+        let path = home.said("x");
+        age(&path, 1);
+        let (_harness, _, sessions) = open(rusterm(Vec::new()), Some("/var/empty".into()));
+        let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+        shown.start_every_tab(&sessions);
+        // It writes all the time, so no look has to come at a certain moment.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            let line = format!("{}\n", said("assistant"));
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            while !ended.load(Ordering::SeqCst) {
+                file.write_all(line.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        super::test::WAITS.with(|waits| waits.set(0));
+        asked(&mut shown, &sessions);
+        done.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert_eq!(super::test::WAITS.with(std::cell::Cell::get), watched);
+        assert_eq!(ids(first(&shown)), both(Some("own"), Some("x")));
+        assert_eq!(resumed_ids(&shown), ["own"]);
+        assert!(shown.notice(&first(&shown).tab_id).is_none());
+    }
+}
+
+#[test]
 fn of_two_ids_none_is_resumed_or_lost_when_both_are_held() {
     let home = Home::new();
     age(&home.said("own"), 3600);
@@ -1600,6 +1956,28 @@ fn of_two_ids_none_is_resumed_or_lost_when_both_are_held() {
         assert_eq!(first(&shown).program, Program::Shell, "{start}");
         assert!(first(&shown).resume_pending, "{start}");
         shown = restarted(&shown);
+    }
+}
+
+/// The user took up x in the tab (#281). The starts after it do not go back
+/// and forth between the two.
+#[test]
+fn of_two_ids_the_starts_after_a_change_agree() {
+    // The one that was written last comes back, as at every start.
+    for (own, x, comes) in [(3600, 600, "x"), (600, 3600, "own")] {
+        let home = Home::new();
+        age(&home.said("own"), own);
+        age(&home.said("x"), x);
+        let shown = rusterm(vec![tab(Some("own"), Some("x"))]);
+        let mut shown = after(shown, false, info("x", Some("x")));
+        assert_eq!(ids(first(&shown)), both(Some("x"), Some("own")));
+        let other = if comes == "x" { "own" } else { "x" };
+        for start in 1..4 {
+            shown = restarted(&shown);
+            let now = ids(first(&shown));
+            assert_eq!(now, both(Some(comes), Some(other)), "{start}");
+            assert_eq!(resumed_ids(&shown), [comes], "{start}");
+        }
     }
 }
 
@@ -1648,6 +2026,53 @@ fn a_text_that_is_sent_while_the_conversation_is_watched_stops_the_line() {
     let found = crate::resume_once::look(vec![pending]);
     sent.join().unwrap();
     assert_eq!(super::test::WAITS.with(std::cell::Cell::get), 1);
+    assert_eq!(shell.prompt(), Prompt::Typed);
+    assert!(matches!(found[0].1, Found::InUse), "typed after `make`");
+}
+
+/// The same when its own conversation comes in place of the newer one.
+#[test]
+fn a_text_that_is_sent_meanwhile_stops_the_line_of_the_own_conversation() {
+    use crate::resume_once::{Found, Look, Pending};
+    use crate::terminal::{Prompt, SpawnOptions, Terminal};
+    use crate::transport::{InProcessTransport, SessionTransport};
+    let home = Home::new();
+    age(&home.said("own"), 3600);
+    let path = home.said("x");
+    age(&path, 1);
+    let script = r"stty -icanon -echo; printf '$ \033]133;B\007\033[?2004h'; read line";
+    let mut options = SpawnOptions::new("/bin/sh", "/tmp");
+    options.args = vec!["-c".into(), script.into()];
+    let shell = Terminal::spawn(options, || {}).unwrap();
+    let shell = Arc::new(InProcessTransport::new(shell));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while shell.prompt() != Prompt::Ready {
+        assert!(Instant::now() < deadline, "{:?}", shell.prompt());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let two = tab(Some("own"), Some("x"));
+    let pending = Pending {
+        tab_id: two.tab_id.clone(),
+        live: 1,
+        binding: Default::default(),
+        places: crate::resume_guard::Places::current(),
+        input_seq: shell.user_input_seq(),
+        seen: Some("own".to_owned()),
+        look: Look::First {
+            tab: Box::new(two),
+            held: Default::default(),
+            gone: None,
+            left: Some(shell.clone()),
+        },
+    };
+    let sender = Arc::clone(&shell);
+    let sent = std::thread::spawn(move || {
+        std::thread::sleep(WATCH / 4);
+        append(&path, &said("assistant"));
+        sender.send_control_input("make", false).unwrap();
+    });
+    let found = crate::resume_once::look(vec![pending]);
+    sent.join().unwrap();
     assert_eq!(shell.prompt(), Prompt::Typed);
     assert!(matches!(found[0].1, Found::InUse), "typed after `make`");
 }

@@ -60,11 +60,36 @@ rusterm msg send 12 'Check the API tests and report the failures.' --json
 rusterm msg history --session 12 --limit 5 --json
 ```
 
-Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished. After a time-out, read the error before you try again: with "it may still be carried out" the text can still arrive, and a second try can send it twice.
+Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished.
 
-Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
+## When you do not know whether a command was carried out
+
+On a busy Mac an answer can be late or missing although the command was carried out. A command waits up to 60 seconds, and says `still waiting` on stderr once; do not end it earlier. Check the exit code of every command that changes something:
+
+- `0`: carried out. With `--json` stdout has the result. After `msg send`, read the `status` of each delivery as well. `tab send` to a tab that only starts also ends with 0 and has `"starting": true`: the text follows when Claude is ready, and it can still be dropped later. `msg history` has it then, as `failed`.
+- `1`: not carried out, and the error says why and what is left. `2`: the command line was wrong.
+- `3`: **not known.** With `--json` stdout has `{"outcome": "unknown", "error": "..."}`. An MCP tool returns an error with `outcome` `unknown`.
+
+After `3`, never send the same command again at once: it can open a second tab or type a text twice. Wait some seconds, look, and try again only when it is clear that nothing happened.
+
+```sh
+rusterm tab list --json
+rusterm msg history --session 12 --limit 5 --json
+rusterm tab read 12 --lines 20 --json
+```
+
+- After `tab open`, look for the folder in `tab list`. With `--worktree`, git can still be at work: `git worktree list` shows it, and `tab open --reuse` with the same worktree takes the tab that is there.
+- After `msg send`, look for the message in `msg history`. A message that is still on its way is not in it, so look at the tab too.
+- After `tab send`, read the tab. When you still cannot tell, tell your user and do not send it again.
+
+A command that only reads can always be asked again.
+
+## When a message was not sent
+
+Check each delivery. `failed` means that the message was not submitted, and `reason` says why. With `"outcome": "unknown"` beside it nobody knows: look at the tab, as above. `tab send` gives the reason as an error.
 
 - A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
+- What the user typed last is not to be seen in the input box yet: Claude Code is slow, or the letters were a command, as in the normal mode of vim. Nothing was typed. Wait 10 seconds and send it again.
 - The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
 - The box does not hold exactly the message, or still has it after Enter: it may stand there unsent. Do not send it again; tell your user.
 - `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` brings the draft back once the box is empty.

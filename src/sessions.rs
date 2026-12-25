@@ -23,11 +23,12 @@ use crate::daemon::{DaemonLayout, DaemonPush, DaemonRequest, SessionInfo, SpawnS
 use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
-use crate::layouts::{LastWords, Layouts};
+use crate::layouts::{LastWords, Layouts, LAST_WORDS};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
 use crate::rush_bridge::{self, RushBridge, TelemetrySnapshot};
+use crate::slow_record::Record;
 use crate::sys_metrics::{SysMetricsSampler, SystemMetrics};
 use crate::tab_id;
 use crate::transport::{self, SessionTransport};
@@ -113,7 +114,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// The window closes. In-process programs (both active and soft-closed/parked)
 /// are told to end before any is waited for, so that ones that ignore SIGHUP
 /// cost half a second together, not each. When backed by `rustermd`, dropping
-/// detaches cleanly without sending SIGHUP.
+/// detaches cleanly without sending SIGHUP; only closed tabs end.
 impl Drop for Sessions {
     fn drop(&mut self) {
         self.flush_rest();
@@ -719,14 +720,6 @@ impl Sessions {
         self.checkouts.ask(folder);
     }
 
-    /// The first layout of a window, before its first frame. It waits, so
-    /// `rustermd` has a layout as soon as the window is there.
-    pub(crate) fn save_first_layout(&self, layout: DaemonLayout) {
-        if let Some(daemon) = &self.daemon {
-            let _ = daemon.client.save_layout(layout);
-        }
-    }
-
     /// Keeps the layout in `rustermd` for the next window, if it does not have
     /// it yet. Another `rustermd` does not have these tabs, and keeps its own.
     /// Returns at once.
@@ -876,20 +869,63 @@ impl Sessions {
             .count()
     }
 
-    /// The window is about to end: waits until `rustermd` has what was typed,
-    /// the tabs that were closed and the last layout, for [`LastWords`] at the
-    /// most.
+    /// Ends the terminals of tabs that the window before this one had closed,
+    /// one after the other up to the first error, and returns those that ended
+    /// within [`LAST_WORDS`]. The first frame waits for this.
+    pub(crate) fn end_closed(&self, ids: Vec<SessionId>) -> Vec<SessionId> {
+        let Some(daemon) = &self.daemon else {
+            return Vec::new();
+        };
+        let client = Arc::clone(&daemon.client);
+        let end = Instant::now() + LAST_WORDS;
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for id in ids {
+                // One that is not ended in time is shown, so it must run on.
+                if Instant::now() >= end
+                    || client.close_session(id).is_err()
+                    || tell.send(id).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let mut ended = Vec::new();
+        while let Ok(id) = told.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            ended.push(id);
+        }
+        ended
+    }
+
+    /// Records which tab has the terminal `id`. `rustermd` knows only the tab
+    /// id that it was started with.
+    pub(crate) fn name_terminal(&self, id: SessionId, tab_id: &str) {
+        self.tab_ids.borrow_mut().insert(id, tab_id.to_owned());
+    }
+
+    /// The window is about to end: ends the closed tabs, which nobody can
+    /// reopen after it, and waits until `rustermd` has that, what was typed and
+    /// the last layout, for [`LastWords`] at the most.
     pub(crate) fn flush(&self) {
         self.last_words.begin(Instant::now());
         self.flush_rest();
     }
 
-    /// Waits for what came after [`Self::flush`], but only until the time of
-    /// that wait is over. Without one it waits as long as that.
+    /// Ends and waits for what came after [`Self::flush`], but only until the
+    /// time of that wait is over. Without one it waits as long as that.
     pub(crate) fn flush_rest(&self) {
         let Some(daemon) = &self.daemon else { return };
         let end = self.last_words.end(Instant::now());
-        for live in self.all_live().iter().chain(&self.all_parked_live()) {
+        // They ended with their `rustermd`, and another one has other tabs with
+        // these numbers.
+        let ended = daemon.readers.ended();
+        let closed = std::mem::take(&mut *self.parked.borrow_mut());
+        for (tab, _) in closed.into_values().filter(|_| !ended) {
+            if let Tab::Running { live, .. } = tab {
+                self.end(live);
+            }
+        }
+        for live in self.all_live() {
             live.transport().flush(end);
         }
         for live in self.closing.take() {
@@ -952,6 +988,14 @@ impl Sessions {
     /// (`Duration::ZERO` disables parking and terminates immediately).
     pub fn with_undo_grace(self, grace: Duration) -> Self {
         self.undo_grace.set(grace);
+        self
+    }
+
+    /// Tabs of `rustermd` that come after this say there when they were late.
+    pub(crate) fn with_record(self, record: Option<&Record>) -> Self {
+        if let (Some(daemon), Some(record)) = (&self.daemon, record) {
+            daemon.readers.record_to(record.clone());
+        }
         self
     }
 
@@ -1522,17 +1566,15 @@ impl Sessions {
     }
 
     /// The clipboard now, and the ⌘C that is on its way, if one is.
-    pub(crate) fn clipboard_now(&self) -> (String, Option<std::sync::Arc<crate::copies::Copied>>) {
+    pub(crate) fn clipboard_now(
+        &self,
+    ) -> (
+        Option<String>,
+        Option<std::sync::Arc<crate::copies::Copied>>,
+    ) {
         // Asked before the clipboard is read, as for a paste in a tab.
         let late = self.copies.late();
-        let text = match self.clipboard.get_text() {
-            Ok(text) => text.unwrap_or_default(),
-            Err(error) => {
-                eprintln!("{CLI}: {error}");
-                String::new()
-            }
-        };
-        (text, late)
+        (crate::copies::text_of(&self.clipboard), late)
     }
 
     /// The copies of the window, for a copy button that is not in a tab.
@@ -1607,6 +1649,10 @@ impl Sessions {
     /// Returns true when the size is another one.
     pub fn set_viewport(&self, width: f32, height: f32) {
         self.viewport.set((width, height));
+        // Surface does not know where the pointer is until it moves again.
+        for live in self.all_live() {
+            live.forget_held();
+        }
     }
 
     /// Gives the keyboard to the node `id`.
@@ -1726,6 +1772,13 @@ impl Sessions {
         let shown = visible.and_then(|id| self.live(id));
         for live in self.all_live() {
             live.set_visible(shown.as_ref().is_some_and(|shown| Rc::ptr_eq(shown, &live)));
+        }
+    }
+
+    /// The terminal of `id` is not in the view, or something covers it.
+    pub(crate) fn forget_held(&self, id: Option<SessionId>) {
+        if let Some(live) = id.and_then(|id| self.live(id)) {
+            live.forget_held();
         }
     }
 

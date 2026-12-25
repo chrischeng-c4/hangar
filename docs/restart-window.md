@@ -89,9 +89,11 @@ Protocol change: if the installed protocol differs from the running rustermd's, 
 - The old window answers the control call when it has `state: started`. The answer is *restarting*, not *restarted*: the old window is about to end.
 - The CLI then polls `restart.json` every 250 ms, up to 60 s. It prints the result of the new window: `attached` (with the tab count) or `failed` (with the reason).
 
-Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did not start (the old window is still open). `3` the new window started and failed to attach, or the 60 s passed. Nothing is stopped in any case, except what the user confirmed.
+Exit codes: `0` attached. `1` cancelled in the window. `2` the new window did not start (the old window is still open). `3` the new window started and failed to attach, or the 60 s passed, or the window did not answer the request, so nobody knows whether it restarts. Nothing is stopped in any case, except what the user confirmed.
 
 A tab that calls `rusterm restart` runs in rustermd, so its own shell lives on. The restart does not stop it.
+
+`rusterm restart` takes no arguments. `--help` and `-h` print its usage, and any other argument is refused with exit code 1; neither restarts the window.
 
 Preview: `rusterm-preview restart` uses the Preview control socket, its folder, and `open -n` on `Rusterm Preview.app` (the bundle of the running executable). The stable app is never addressed.
 
@@ -204,6 +206,25 @@ Not wired yet: `lib.rs`, `daemon_upgrade.rs` (`relaunch`), `control.rs` (`app.re
 - **Only this app.** The restart and the update check accept only `<bundle>.app/Contents/MacOS/<exe>`, whose `CFBundleIdentifier` is the one of the channel.
 - **Written before rustermd stops.** After the look and before ⌘Q stop-all or the update stop-all, the writer of the window writes the newest tabs (file synced, then renamed) off the window thread, waits at most 5 s, and writes again if tabs or ids changed meanwhile. A failed or late write, or a writer that has ended, stops nothing: the dialog says why. The next press tries again and then stops. On the upgrade screen a look that cannot use the saved file is said the same way.
 
+### When the disk does not answer before a stop (#298)
+
+Where a conversation went on is read from the transcripts on a thread ([window-and-rustermd.md](window-and-rustermd.md#the-conversation-of-a-tab-298)). Before "Stop all" and the update, the look waits for these answers too, within the same 5 s. Without them it ends like any look that ran out of time: *Rusterm could not check the Claude conversations. Some may not be resumed automatically.* Nothing stops until the user presses again.
+
+If the user goes on, the shells end, and no later window can see again what ran in them. So the file gets the conversation that was **seen last** as the one of the tab, and the one that the tab **waited for** goes on waiting (decided on 2026-12-25). An answer that comes before the file is written, or while it is written, still counts. When the stop is called off or fails, the tab keeps its ids and goes on waiting for the answer.
+
+The tab waits for X, and Y is seen in it:
+
+| The tab's own | With the answer | Without it |
+|---|---|---|
+| none | Y; X waits only if it did not go on in Y | Y, and X waits: nothing is lost |
+| A, and Y *is* X | X; A waits only if it did not go on in X | X, and A waits: nothing is lost |
+| A, and X did not go on in Y | Y, and X waits | the same |
+| A, and X went on in Y | Y, and A waits | Y, and X waits: **the tab forgets A** |
+
+The last row is the one case that is worse. The file has room for two conversations, and nothing says without the disk which one can go. A is still in the list of conversations of its folder. The same choice is made for a change that has waited 60 s, for the first of more than 32 changes, and for a closed tab that comes back with a new shell before the answer. It is one function for all of them, and for the decision with the answer (`decide` in `src/resume_look.rs`): a transcript that is not known counts as "it went on nowhere".
+
+A quit or a restart that leaves the tabs running is different: the file keeps the ids that the tab had (A, and X), because the next window sees Y again and asks then. A limit: when the disk is late by more than the 0.9 s that it has then, and Y or `rustermd` ends or the Mac restarts before the next window, that window cannot see Y. Then Y is in no tab, and when the shell still runs, A goes as after any Claude that ended.
+
 New sentences, approved by the user on 2026-12-20, as was stopping on the second press when the write still fails:
 
 - 「分頁資料沒有存到（<原因>）。停止後，分頁和 Claude 對話可能無法接回。」
@@ -212,11 +233,39 @@ New sentences, approved by the user on 2026-12-20, as was stopping on the second
 - *Rusterm cannot read when its own process started, so it does not restart. Try again.*
 - *The installed app is not this Rusterm.*
 
+## Closed tabs stay closed (#291)
+
+A tab closed with `⌘W` or `tab close` keeps its terminal for 60 s, so that `⌘⇧T` can take it back. `rustermd` knows nothing of the close until then. A window that ended within that time left the terminal running, and the next window showed every terminal that no list has: the closed tab came back at the end of its workspace, with its Claude running, and `rusterm restart` said that the tabs differ.
+
+- **A window that ends in order** ends the terminals of its closed tabs first. It waits for `rustermd` for 1 s at the most, together with the last layout and what was typed. When that `rustermd` has ended, it ends none: another one at the same socket has other tabs with the same numbers.
+- **A window that crashes, or a close that did not get out in time.** The snapshot in the layout names the closed tabs (`closed_tabs`), each with its tab id and the number of its terminal. The next window ends those terminals before it attaches the others. The names are in the snapshot, because a `rustermd` that already runs keeps the snapshot whole and drops a field of the layout that it does not know. An older window ignores them.
+- **Only what is known to be closed is ended.** Number and tab id of the terminal are both those of a closed tab, no tab of the layout has that terminal, and neither the layout nor the saved file has the tab open. The tab id alone is not enough: two terminals can have the same one, and only one of them was closed. Every other terminal that no list has is shown as before: one without a tab id, one that the CLI opened, all of them when there is no layout.
+- **Ending them has 1 s together** before the first frame, and stops at the first error. A closed tab whose terminal was not ended by then is shown, so nothing runs unseen.
+- **The list of closed tabs does not outlive the window.** After a restart `tab reopen` does not bring back a tab that was closed before it, also within the 60 s.
+- **The check of the restart** stays exact: the same tab ids as before. A closed tab is in neither set.
+
+### Two terminals with one tab id
+
+This can happen, for example when an answer of `rustermd` was lost. `rustermd` keeps the tab id that a terminal was started with, so the layout and the numbers of the terminals decide, not that id:
+
+- A tab gets the terminal that the layout names for it. Only a tab whose terminal is gone takes another one by its tab id: the newest that still runs, and never one that the layout names for another tab.
+- A terminal that is left over is shown as a tab of its own with a new tab id. When a list has two tabs with one id, as an older window saved it, each keeps its terminal, name and pin, and the second one gets a new id. So a tab id never names two tabs, and what is typed for one tab never goes to the other.
+- The new id is named on stderr, with the numbers of both terminals. The restart that finds such a terminal says once that the tabs differ.
+
+A window that has ended the terminals of its closed tabs and stays open all the same reopens such a tab as after the 60 s: in a new shell, with the resume. A restart that does not start ends nothing.
+
+Limits:
+
+- A tab that is reopened right before a crash can still be named as closed, and its terminal is then ended. The layout without the name is sent when the reopening begins, before the tab is shown and without a delay, so this takes a crash within the time of that one message (about a millisecond, longer when `rustermd` is late).
+- When `rustermd` takes longer than the 1 s, the terminal that it was asked to end last is shown and can still end a little later.
+- After a crash, a closed tab comes back when it had got a new tab id, because its terminal still has the old one.
+- A closed tab comes back when neither the close nor a layout with its name reached `rustermd`, and after a crash before the file was written (at most 1 s after the close).
+
 ## Conversations while tabs resume
 
 A tab is *resuming* from the moment `--resume` is asked for its conversation until a Claude is seen in it (by a look or by its own status report) or its shell ends. A resuming tab keeps its id and name, also when the command is missing or fails and when its shell could not start. The state is saved (`resume_pending`), so a window that is closed or restarted meanwhile does not take the absence of Claude for an end of the conversation.
 
-What else removes an id or a name: the shell of the tab ends (not by a stop); a look or a wake finds a plain shell, not resuming, without a status report; another tab is seen to run the same conversation (a tab that has no shell keeps its name then, and waits for the conversation; a tab that waits goes on waiting); the upgrade screen, for the same reason; closing the tab (reopening brings it back); an id that is not well formed, on load.
+What else removes an id or a name: the shell of the tab ends (not by a stop); a look or a wake finds a plain shell, not resuming, without a status report (after what was seen before it is [decided](window-and-rustermd.md#the-conversation-of-a-tab-298)); another tab is seen to run the same conversation (a tab that has no shell keeps its name then, and waits for the conversation; a tab that waits goes on waiting); the upgrade screen, for the same reason; closing the tab (reopening brings it back); an id that is not well formed, on load.
 
 The update check runs the installed program only after no staging file is left and the signature holds, and it keeps the answer while `Info.plist` and the executable stay as they are.
 
@@ -233,7 +282,7 @@ Design approved by the owner on 2026-12-23, with the artboards [tab strip, tab l
 - At the start, only the shown tab and the pinned tabs start. A tab that still runs in `rustermd` is attached as before. Every other Claude tab is **not started**: it keeps its name, folder, pin and conversation id. A plain shell tab starts when it is shown, as before, and looks as before.
 - Such a tab has a moon icon and a dimmer name, is named `Not started` for screen readers and in `tab list`, and counts in no status of the sidebar. ⌘J does not stop at it.
 - Showing it starts it once. The terminal area says `Starting this tab…` until the resume line is in the shell and the shell has written something, and keys typed then go nowhere: a key before the line would stop the resume. (A tab without a conversation keeps them, see [window-and-rustermd.md](window-and-rustermd.md#new-tabs-by-mouse-or-key-part-b2).) When the conversation is not resumed, the shell is shown at once, with the notice. A plain shell shows the first line only while it is asked for. The context row does not change.
-- The resume checks (a conversation that may still run, one that another tab has) are made when the tab starts, and not at the start of the window. When two saved tabs have the same conversation, the window still decides at its start which one keeps it. When the conversation of such a tab is opened in another tab meanwhile, the tab keeps its name and waits for it: at its start it gets the conversation, or says that it is still open somewhere else. A tab that waits for a conversation keeps its id as long as another tab has it, also over a restart, so the conversation is not lost when the other tab is closed. The guard asks before each resume, so it still runs in one tab only. A tab that has a conversation of its own and waits for another one resumes its own when the other one was written later and another tab has it or it still runs; it goes on waiting.
+- The resume checks (a conversation that may still run, one that another tab has) are made when the tab starts, and not at the start of the window. When two saved tabs have the same conversation, the window still decides at its start which one keeps it. When the conversation of such a tab is opened in another tab meanwhile, the tab keeps its name and waits for it: at its start it gets the conversation, or says that it is still open somewhere else. A tab that waits for a conversation keeps its id as long as another tab has it, also over a restart, so the conversation is not lost when the other tab is closed. The guard asks before each resume, so it still runs in one tab only. A tab that has a conversation of its own and waits for another one resumes its own when the other one was written later and another tab has it, it still runs, or it cannot be told whether it does ([#257](https://github.com/chrischeng-c4/rusterm/issues/257)); it goes on waiting. The same holds when the other one was free at the first look and is not at the second one, because somebody still writes it.
 - It has no session number (`#-` in `tab list`), so its name or its tab id addresses it (`tab focus docs-site`, `tab focus <uuid>`). `tab focus` starts it, and so does `tab open --reuse` for its folder when no tab that runs is there; with `--cmd` that is refused, because the text would come before the resume line. `tab close`, `tab pin` and `tab move` do not. `tab read` answers `tab '<name>' has not started`. `tab send` and `msg send` start it, see below. `msg send @all` skips such tabs and says how many. No Auto-Ask. `ws discover` and the tab picker know its folder as open, and the picker shows the tab. A command for a tab of a profile that is not in view does not start the selected tab of that profile.
 - A workspace with such a tab is not closed without the question, and a profile with one is not removed: the conversations would be lost. A tab that is starting counts too. So it does when the window is closed: `rustermd` may start its shell already, and the question comes as before.
 - A tab that is not started cannot take messages of other Claude sessions: no `claude` runs in it, so they do not find it. Only what comes through Rusterm (`tab send`, `msg send` and the MCP tools) reaches it.

@@ -10,11 +10,12 @@ base64 = "0.22"
 security-framework = "3.7"
 zeroize = "1.9"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle", "NSProcessInfo"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "NSURL", "NSBundle", "NSProcessInfo", "NSNotification", "NSOperation", "block2"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSAlert", "NSButton", "NSControl", "NSWindow", "NSView",
     "NSSecureTextField", "NSTextField", "NSResponder", "NSWorkspace",
-    "NSRunningApplication", "libc",
+    "NSRunningApplication", "NSApplication", "NSEvent", "libc",
 ] }
 # VT parser and screen state. Its PTY layer is not used, see src/terminal/mod.rs.
 alacritty_terminal = { version = "=0.26.0", default-features = false }

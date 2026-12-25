@@ -35,7 +35,7 @@ pub(crate) enum Typed {
     /// Typed or committed by an input method.
     Text(String),
     /// What the clipboard had at ⌘V, or what a ⌘C that was on its way gives.
-    Paste(String, Option<Arc<Copied>>),
+    Paste(Option<String>, Option<Arc<Copied>>),
 }
 
 impl Typed {
@@ -44,7 +44,8 @@ impl Typed {
             Self::Key(press) => {
                 input::encode(press, false, KeyboardFlags::default()).map_or(0, |bytes| bytes.len())
             }
-            Self::Text(text) | Self::Paste(text, _) => text.len(),
+            Self::Text(text) => text.len(),
+            Self::Paste(text, _) => text.as_ref().map_or(0, String::len),
         }
     }
 
@@ -156,10 +157,11 @@ impl Sessions {
         }
     }
 
-    /// ⌘V, with the clipboard as it is now.
+    /// ⌘V, with the clipboard as it is now. Without a text there is nothing to
+    /// keep: a shell has no use for a picture.
     fn keep_paste(&self, tab_id: &str) {
         let (text, late) = self.clipboard_now();
-        if !text.is_empty() || late.is_some() {
+        if text.as_ref().is_some_and(|text| !text.is_empty()) || late.is_some() {
             self.keep(tab_id, Typed::Paste(text, late));
         }
     }

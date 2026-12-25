@@ -577,7 +577,11 @@ pub(crate) fn confirm_stop_all(
 ) {
     // A second press must not undo what the first one set.
     if RESTARTING.with(std::cell::Cell::get) {
-        set_state.update(|h| h.restart_ask = None);
+        // The tabs of the restart that is on its way run on.
+        set_state.update(|h| {
+            h.restart_ask = None;
+            h.tabs_end(false);
+        });
         return;
     }
     crate::apply_details((state, set_state), sessions);
@@ -592,7 +596,10 @@ pub(crate) fn confirm_stop_all(
         stop: sessions.daemon_socket(),
     };
     if !start_as(plan, None) {
-        set_state.update(|h| h.quit_confirmed = false);
+        set_state.update(|h| {
+            h.quit_confirmed = false;
+            h.tabs_end(false);
+        });
     }
 }
 
@@ -607,12 +614,16 @@ pub(crate) fn finish(
     let failed = done.result.as_ref().err().cloned();
     let stopped = done.stopped;
     if answer(done) {
+        // Also after a question whose stop did not come first.
+        let ends = stopped || crate::resume_look::tabs_end_with_window(sessions);
+        shared.1.update(|h| h.tabs_end(ends));
         crate::quit_detach(shared, sessions);
     } else {
         release();
         // Stopped tabs keep their saved ids; else the window is as it was.
         shared.1.update(|h| {
             h.quit_confirmed = stopped;
+            h.tabs_end(stopped);
             h.restart_error = failed;
         });
     }

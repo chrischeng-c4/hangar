@@ -90,6 +90,8 @@ pub(crate) fn open_elsewhere(rusterm: &Rusterm, tab_id: &str) -> Vec<String> {
             [
                 session.claude_session_id.clone(),
                 session.waiting_claude_session_id.clone(),
+                // Seen in it, and the disk has not answered yet.
+                crate::resume_look::own_by_now(session),
             ]
         })
         .flatten()

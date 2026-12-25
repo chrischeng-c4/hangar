@@ -19,6 +19,7 @@ use crate::look::UI_FONT_FAMILY;
 use crate::names::APP;
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Guard, Places, Why};
+use crate::resume_look::Held;
 use crate::sessions::Sessions;
 use crate::start_claude::{resume_line, Click};
 use crate::start_claude_view::reason;
@@ -55,6 +56,9 @@ pub(crate) struct Notice {
     pub dismissed: bool,
     /// "Resume" of the Inspector asked for it: the tab does not keep it.
     pub listed: bool,
+    /// The other conversation that the tab had when the notice came. The
+    /// notice goes when that one runs in the tab.
+    pub own: Option<String>,
 }
 
 impl Notice {
@@ -67,6 +71,7 @@ impl Notice {
             checked: None,
             dismissed: false,
             listed: false,
+            own: None,
         }
     }
 
@@ -277,6 +282,12 @@ pub(crate) struct Told {
     outcome: Outcome,
 }
 
+impl Told {
+    pub(crate) fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+}
+
 impl Press {
     pub(crate) fn new(
         kind: Kind,
@@ -388,7 +399,15 @@ impl Rusterm {
     /// Notes that the tab did not resume `id`.
     pub(crate) fn note(&mut self, tab_id: &str, id: &str, state: State, binding: &Binding) {
         let home = Places::current().home;
-        let notice = Notice::new(id, state, binding, home.as_deref());
+        let mut notice = Notice::new(id, state, binding, home.as_deref());
+        notice.own = match self.notices.get(tab_id).filter(|old| old.id == id) {
+            // Another Claude can run in the tab by now.
+            Some(old) => old.own.clone(),
+            None => {
+                let own = self.tab(tab_id).map(|(_, tab)| &tab.claude_session_id);
+                own.cloned().flatten().filter(|own| own != id)
+            }
+        };
         self.notices.insert(tab_id.to_owned(), notice);
     }
 
@@ -404,7 +423,7 @@ impl Rusterm {
             .flat_map(|desk| &desk.workspaces)
             .flat_map(|workspace| &workspace.sessions)
             .filter(|tab| tab.tab_id != tab_id)
-            .filter_map(|tab| tab.claude_session_id.clone())
+            .filter_map(crate::resume_look::own_by_now)
             .collect();
         Some(Click {
             tab_id: tab_id.to_owned(),
@@ -493,7 +512,16 @@ impl Rusterm {
     }
 
     /// Takes the answer to a press. Only a line that was typed changes the tab.
+    /// While the ids of the tab wait for the disk, the answer waits too.
     pub(crate) fn told(&mut self, told: Told) {
+        let tab_id = told.tab_id.clone();
+        if let Some(Held::Told(told)) = self.hold(&tab_id, Held::Told(told)) {
+            self.is_told(told);
+        }
+    }
+
+    /// The same, for a tab whose ids are decided.
+    pub(crate) fn is_told(&mut self, told: Told) {
         // Also for a tab that was closed: it can come back.
         if let Some(notice) = self.notices.get_mut(&told.tab_id) {
             notice.checking = false;
@@ -524,6 +552,10 @@ impl Rusterm {
             if dropped {
                 self.press_failed(&tab_id);
             }
+            return;
+        }
+        // Its own conversation came up while this one was watched.
+        if kind == Kind::First && tab.runs_its_own() {
             return;
         }
         let known = self.notices.get(&tab_id).filter(|notice| notice.id == id);
@@ -573,6 +605,8 @@ impl Rusterm {
 
     /// The tab resumes the session `end` of the conversation `id`.
     fn resumes(&mut self, tab_id: &str, id: &str, end: String) {
+        let profile = self.tab(tab_id).map(|(desk, _)| desk.profile.id.clone());
+        let signed_in = profile.is_some_and(|profile| self.is_signed_in(&profile));
         let tab = self
             .profiles
             .iter_mut()
@@ -586,6 +620,7 @@ impl Rusterm {
             .flatten()
             .find(|other| *other != id)
             .cloned();
+        tab.resumes_one_of_two(&end, other.as_ref(), signed_in);
         tab.waiting_claude_session_id = Some(other.unwrap_or_else(|| end.clone()));
         tab.claude_session_id = Some(end);
         tab.program = Program::Claude;

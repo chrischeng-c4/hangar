@@ -38,7 +38,7 @@ The box looks the same while Claude works. With vim mode in normal mode it looks
 
 They are one item in the queue of the tab ([window-and-rustermd.md](window-and-rustermd.md)). Keys that the user types meanwhile stay behind it, in their order.
 
-1. Look twice, 150 ms apart, until nothing was typed and the box did not change in between. A key that was typed right before is not on the screen yet: Claude Code needed 3 to 11 ms for it. With a draft: `Ctrl+S`, then look until the box is empty and the stash is there. If it is not, `Ctrl+S` may be bound to something else, and nothing more is typed.
+1. Look twice, 150 ms apart, until nothing was typed, the box did not change in between, and the last keys of the user are in it ([below](#keys-that-are-not-drawn-yet)). With a draft: `Ctrl+S`, then look until the box is empty and the stash is there. If it is not, `Ctrl+S` may be bound to something else, and nothing more is typed.
 2. Paste the message, then look until the box holds **exactly** the message: its whole text apart from blanks and symbols such as emoji, or one `[Pasted text #2 +4 lines]` with its number of lines and nothing else. The screen does not always have all parts of an emoji, so symbols may be missing in the box, but it has none that the message does not have as often. The sign must be `!` only when the message starts with it. So a letter or a paste of the user that came in unseen stops it here. Of a message that is taller than the box only the end is in view, and only that is compared. Then wait 200 ms and look once more: when the box is not the same, when another client typed, or when a question came up, stop. Then Enter. The wait is longer than the 150 ms of step 1. So when a paste of the user with the same number of lines was mistaken for the message, the message itself is in view by then.
 3. The message is sent when the box is empty, when something covers it, or when it holds the draft again and the stash is gone. With a menu open the stash cannot be seen, and then the box must hold the same draft as before. Any other change, such as a new line, is not "sent". When the box is empty and the stash is still there, press `Ctrl+S` once and look again.
 
@@ -47,6 +47,27 @@ A message that ends with `\` gets a blank behind it. Without it the Enter would 
 Each look has a limit of 1.5 s, the one for the draft that comes back 1 s. A whole message took about 0.5 s in the measurement.
 
 **After a stop** Rusterm never deletes text and never presses `Ctrl+S` while the box may still receive the message: that could stash the message and lose the draft. The draft stays stashed, and the answer says so. The user gets it back with `Ctrl+S` once the box is empty; with the message still in it, that key would put the message over the draft.
+
+## Keys that are not drawn yet
+
+Issue [#265](https://github.com/chrischeng-c4/rusterm/issues/265). A key that was typed right before the message is not on the screen yet. Claude Code needed 3 to 11 ms for it, but on a busy Mac it can take longer than any fixed limit. A box that is read too early looks empty, and the message is typed behind the letters. So Rusterm compares the box with what it has written.
+
+The queue of the tab writes all keys of this window, in their order. It remembers the end of the last **run** of text (32 letters at most), whether another key came after it, when the last key was written, and the last 256 letters that were typed before the run. They stay in the memory of the window and are never logged. This costs no request to `rustermd`, and the thread of the window does nothing for it. A program takes its keys in order: when the last run is in the box, everything that was typed before it is done too.
+
+| The last keys | When the box counts as read |
+|---|---|
+| Text, also Chinese or a text that an input method has committed, and a short paste | The text in front of the cursor ends with it. The rows of the box are joined and blanks do not count, so it does not matter where a line is broken. The `!` of the shell mode counts as a letter, also in front of a pasted command. The last letters are enough when at least two of them are different and they were not typed before: in vim `i` and `hello` are one run, and the box shows `hello` |
+| The same, but the box cannot prove it: one letter, or one letter repeated; a text that was typed before too (`abc`, an arrow, `abc`, or a long `hahaha`), because the box may have ended with it already; a blank or an emoji at the end (they are not compared); a paste that is shown as `[Pasted text #1 +4 lines]` or `[Image #1]`, also after ⌘V with a picture, which is an empty paste (#301) | It looks right, and the last key is 1 s old |
+| Every other key: arrows, Escape, Tab, a shortcut, a deletion, Enter, a mouse button (it moves the cursor), a key that answers a question, also one that another tab sends with `--no-enter` | The last key is 1 s old |
+| Reports of the wheel, of a mouse that moves, and of the focus | At once, they do not count |
+
+- **Text that is not in the box** stops the message: nothing is typed. A try that does not find it in two looks, 150 ms apart, leaves the queue. So the keys that the user types meanwhile are held for that long only, once for each sender. For a key that the box cannot prove, a try waits in the queue until the key is 1 s old. It is repeated for 5 s, as every reason that can pass by itself. A Claude Code that does not draw at all ends here, and the sender hears why.
+- **The end of this rule**: text that was written more than 10 s before the message came does not stop it. Not all letters are drawn: in the normal mode of vim they are commands, and `?` in an empty box opens a help. Nothing on the screen tells such a letter from a Claude Code that hangs: an idle one draws nothing for it, and the normal mode of vim has no sign of its own. So the time decides. When the letters are still not there and the message is taller than the box, Enter is not pressed: nobody can see then what stands in front of it. That ends when the last key is 60 s old. A Claude Code that hangs for so long is rare, and without an end one command of vim would stop every tall message from then on. The time counts from when the message came, so one message never outlasts the wait by its own tries.
+- What was seen is not looked for again. So the next message waits only for keys that came after that.
+- Text that an input method still composes, such as Zhuyin before it is committed, is not written to the tab yet, and Rusterm does not look for it. What was committed before is the draft. When the user commits the rest, it waits in the queue like every key and goes behind the draft that is back.
+- `!` in an empty box switches to the shell mode. As long as it is not drawn, it stops the message as every letter does, and then the shell mode does. A later key does not change that, except an Enter behind a command, which ends the mode. So an empty box without the sign stops a message for 10 s after `!`, also when the user has deleted the `!` again. The mode is compared once more before the Enter. Of a message that is taller than the box the sign is out of view, so there the rules above are all that keeps it from running as a command (see the [limits](#limits)).
+- `/` and `@` stand in the box and open a menu. When they are drawn, the rule for the menu holds. After a Tab that completes a word the box has to wait for 1 s, as after every key that is not text.
+- Without a box there is nothing to compare, and the rules above say what happens.
 
 ## Waiting, and the answer
 
@@ -69,36 +90,43 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | The input box cannot be read | yes |
 | A menu is open at the input box, so a stashed draft would not be seen | yes |
 | The input box changes all the time | yes |
+| What the user typed last is not to be seen in the input box yet; wait 10 s and send it again | yes |
 | A line may be half written in this program; Enter or Ctrl+C there ends it | yes |
 | Too much input waits for this tab | yes |
 | The message has no text that can be pasted; keys go with `--no-enter` | no |
 | `Ctrl+S` did not put the draft aside | no |
 | The input box does not hold exactly the message; Enter was not pressed | no |
 | A question came up while the message was typed; Enter was not pressed | no |
-| Something else typed into the tab; Enter was not pressed | no |
+| Something else typed into the tab before the message; Enter was not pressed | no |
+| Something else typed into the tab behind the message; it may have been sent with that | no |
 | The message is still in the input box after Enter | no |
 | The program has ended, or the tab was closed | no |
 | `rustermd` did not answer; the message was not typed | no |
 | The connection was lost while the message was typed; it may have been sent | no |
 
-**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+**A half written line** in Codex or Antigravity: letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
 
 ## Limits
 
 - Claude Code can change how its box looks. Then the box cannot be read, nothing is typed, and the sender is told. The tests use a stand-in and do not notice such a change.
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - For Codex and Antigravity Rusterm knows only the keys that went through this window. After a restart of the window it does not know of an older half written line.
-- When Claude Code takes longer than 150 ms to draw a key of the user, the box is read too early. The exact comparison before the Enter still stops the message, except for one that is taller than the box. A `Ctrl+S` of the user followed by a letter in that time can lose their stash.
+- The box can still be read too early in three cases: when a key that the box cannot prove (the second and third row of the table [above](#keys-that-are-not-drawn-yet)) is drawn more than 1 s late, when text is drawn more than 10 s late, and when another client typed the key, which gets only the 150 ms. The same holds for keys that went through an earlier window. Then the message is typed behind the key. The exact comparison before the Enter still stops it, except for a message that is taller than the box. A `Ctrl+S` of the user in that time can lose their stash.
+- Claude Code reads a picture from the clipboard after ⌘V, and shows `Pasting…` meanwhile. Rusterm does not read that sign. When the picture takes longer than 1 s, the message can be typed before it, and the exact comparison before the Enter stops a message that has the picture in it by then.
+- After 10 s a Claude Code that hangs cannot be told from one that draws nothing for a letter. The message is typed then, and can come behind the letters when it goes on. Enter is not pressed, and the sender is told.
+- When the box ended with the same text, or with the same last two or more letters, before the user typed it again, and that text did not come through this window in the last 256 letters (an old prompt that Up has brought back, or a draft from before a restart of the window), it is taken for the new one. Then the 150 ms are the limit, as before.
+- After a letter that is not drawn, such as a command of vim, a message that comes within 10 s is not sent. The sender is told.
+- A message that is taller than the box can run as a shell command when a `!` is drawn more than 60 s late, when it came from another client or through an earlier window, or when Claude Code did not take the Enter behind the command as its end, for example because it chose a suggestion, and draws that more than 1 s late.
 - Auto-Ask types its text and its Enter through `rustermd`, some milliseconds apart. A key of the user in between is sent with it, as before.
 - A shell that does not mark its prompt (OSC 133) cannot be told from Claude Code that has ended with a result nobody has looked at. The message is not sent then, until the user has looked at the tab and the shell shows a new prompt.
 - When a message stays in the box unsent, the keys that the user typed meanwhile are put behind it. They are not dropped.
-- When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent.
+- When `rustermd` answers late, or other input waits before the message, a try can take longer than the 15 s of the sender. The sender hears of a time-out then, although the message may still be sent: the exit code is 3, "not known".
 - In the default mode a message that ends in a command with only its last letter missing (`please /compac`) is not sent: the letter that is offered looks like a typed one. The sender is told.
 - Two messages that wait for the same tab at the same time can arrive in either order.
 
 ## Tests
 
-`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code.
+`src/input_box.rs` tests the reading with screens like those of the measurement. `src/deliver.rs` tests the steps against a model of the box, with each way to stop. `tests/message_draft.rs` uses the real window, control socket and `rustermd` with a stand-in for Claude Code. `src/last_keys.rs` tests what counts as drawn. In the tests for late letters the stand-in takes the keys only when the test opens a gate, so they do not depend on the speed of the machine. The rule for late keys was not tried on the real Claude Code.
 
 The same code was tried by hand on the real Claude Code 2.1.357 on 2026-12-23, in a test process with its own settings folder and without the API, in both modes of `tui`:
 

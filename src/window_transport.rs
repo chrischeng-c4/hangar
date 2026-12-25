@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use crate::daemon_client::{
 use crate::deliver::{Answer, Message, Why};
 use crate::live::SessionId;
 use crate::names::{CLI, DAEMON};
+use crate::seen;
+use crate::slow_record::{lock, Record, Times};
 use crate::tab_input::{self, Change};
 use crate::terminal::{
     ExitStatus, LogicalLine, Position, ProgramStatus, Prompt, SearchMatch, Snapshot,
@@ -38,10 +40,9 @@ const AGAIN: Duration = Duration::from_millis(250);
 const LATER: Duration = Duration::from_secs(1);
 /// The most that [`News::Details`] wait for another wake of the window.
 const DETAILS_WAIT: Duration = Duration::from_secs(5);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+/// While nobody sees the window, the time from one screen of the tab in view
+/// to the next.
+const UNSEEN_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether an error means that `rustermd` is gone, and not one answer of it.
 pub(crate) fn daemon_gone(error: &io::Error) -> bool {
@@ -117,6 +118,7 @@ struct Mirror {
     /// changed since.
     old: AtomicBool,
     typed: Mutex<Typed>,
+    times: Arc<Times>,
 }
 
 impl Mirror {
@@ -200,6 +202,8 @@ struct Entry {
     /// Its screen was read once. That is done for a hidden tab too, so that
     /// it has one to show.
     read: bool,
+    /// When its screen was last asked for since it was shown.
+    screen_at: Option<Instant>,
     /// The question for its screen is from before it was shown.
     asked_before: bool,
     /// It changed since the last question for its state, or for its screen.
@@ -214,6 +218,16 @@ struct Entry {
     details: bool,
 }
 
+impl Entry {
+    /// What changed while nobody saw it is still marked. The rest is current.
+    fn comes_into_view(&mut self) {
+        if self.screen_due || self.screen_asked {
+            self.mirror.old.store(true, Ordering::Release);
+            self.asked_before = self.screen_asked;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Work {
     tabs: BTreeMap<SessionId, Entry>,
@@ -221,6 +235,8 @@ struct Work {
     last: SessionId,
     /// When the window hears of the details that wait, at the latest.
     details_due: Option<Instant>,
+    /// macOS said that nobody can see the window, and no key came since.
+    unseen: bool,
     stop: bool,
 }
 
@@ -232,10 +248,43 @@ impl Work {
         waiting.next().map(|(&id, _)| id)
     }
 
+    /// How long the screen of this tab still has to wait, when nobody sees it.
+    fn screen_left(&self, tab: &Entry) -> Option<Duration> {
+        let next = tab.screen_at.filter(|_| self.unseen && tab.shown)? + UNSEEN_WAIT;
+        Some(next.saturating_duration_since(Instant::now()))
+    }
+
+    fn screen_waits(&self, tab: &Entry) -> bool {
+        self.screen_left(tab).is_some_and(|left| !left.is_zero())
+    }
+
+    /// The time until the first screen that waits. It can be over by now.
+    fn next_screen(&self) -> Option<Duration> {
+        let due = |tab: &&Entry| tab.screen_due && !tab.screen_asked;
+        let waiting = self.tabs.values().filter(due);
+        waiting.filter_map(|tab| self.screen_left(tab)).min()
+    }
+
+    /// The window is seen, or not. Returns whether that is new: the screens and
+    /// the state of the tab in view then have other readers.
+    fn is_seen(&mut self, seen: bool) -> bool {
+        if self.unseen != seen {
+            return false;
+        }
+        self.unseen = !seen;
+        for tab in self.tabs.values_mut().filter(|tab| seen && tab.shown) {
+            tab.comes_into_view();
+            if tab.details {
+                self.details_due = Some(Instant::now());
+            }
+        }
+        true
+    }
+
     /// The next tab to read, with the mark taken off.
     fn take(&mut self, screens: bool) -> Option<(SessionId, Arc<Mirror>)> {
         if screens {
-            let due = |tab: &Entry| tab.screen_due && !tab.screen_asked;
+            let due = |tab: &Entry| tab.screen_due && !tab.screen_asked && !self.screen_waits(tab);
             let find = |wanted: &dyn Fn(&Entry) -> bool| {
                 let found = self.tabs.iter().find(|(_, tab)| due(tab) && wanted(tab));
                 found.map(|(&id, _)| id)
@@ -243,9 +292,13 @@ impl Work {
             let id = find(&|tab| tab.shown).or_else(|| find(&|tab| !tab.read))?;
             let tab = self.tabs.get_mut(&id)?;
             (tab.screen_due, tab.state_due, tab.screen_asked) = (false, false, true);
+            tab.screen_at = tab.shown.then(Instant::now);
             return Some((id, Arc::clone(&tab.mirror)));
         }
-        let due = |tab: &Entry| !tab.shown && tab.state_due && !tab.state_asked;
+        // The state does not wait for a screen that has to.
+        let due = |tab: &Entry| {
+            (!tab.shown || self.screen_waits(tab)) && tab.state_due && !tab.state_asked
+        };
         let id = self
             .tabs
             .range((Excluded(self.last), Unbounded))
@@ -262,6 +315,8 @@ struct Shared {
     work: Mutex<Work>,
     changed: Condvar,
     asked: AtomicU64,
+    /// The same as in `Work`, for a look without its lock.
+    unseen: AtomicBool,
     /// The last question failed because `rustermd` is gone.
     lost: AtomicBool,
     /// It said that it ends, or its messages ended. It does not come back.
@@ -269,11 +324,15 @@ struct Shared {
 }
 
 impl Shared {
-    fn mark(&self, id: SessionId) -> bool {
+    /// `printed` when `rustermd` says that the program printed.
+    fn mark(&self, id: SessionId, printed: bool) -> bool {
         let mut work = lock(&self.work);
         let Some(tab) = work.tabs.get_mut(&id) else {
             return false;
         };
+        if printed {
+            tab.mirror.times.printed();
+        }
         (tab.state_due, tab.screen_due) = (true, true);
         drop(work);
         self.changed.notify_all();
@@ -282,12 +341,31 @@ impl Shared {
 }
 
 impl Shared {
+    /// macOS or the user says whether the window is seen.
+    fn is_seen(&self, seen: bool) {
+        let mut work = lock(&self.work);
+        let is_new = work.is_seen(seen);
+        self.unseen.store(work.unseen, Ordering::Release);
+        drop(work);
+        if is_new {
+            self.changed.notify_all();
+        }
+    }
+
+    /// The user does something in the window, so it is seen, whatever macOS
+    /// says. A key takes no lock of the readers for that.
+    fn is_used(&self) {
+        if self.unseen.load(Ordering::Acquire) {
+            self.is_seen(true);
+        }
+    }
+
     /// The window hears of the next answer for the tab, also of an equal one.
     fn mark_untold(&self, id: SessionId) {
         if let Some(tab) = lock(&self.work).tabs.get_mut(&id) {
             tab.told = false;
         }
-        self.mark(id);
+        self.mark(id, false);
     }
 
     fn mark_all(&self) {
@@ -307,13 +385,15 @@ struct Input {
 
 impl tab_input::Heard for Input {
     fn starts(&self, writes: u64) {
+        self.mirror.times.put(writes > 0);
         self.mirror.input_starts(writes);
     }
 
     fn ends(&self, typed: bool, look: bool) {
         self.mirror.input_ends(typed);
+        self.mirror.times.done(look);
         if look {
-            self.readers.mark(self.id);
+            self.readers.mark(self.id, false);
         }
     }
 
@@ -458,6 +538,8 @@ impl Listening {
 /// waited for: a question may be on its way.
 pub(crate) struct Readers {
     shared: Arc<Shared>,
+    /// Where a tab says that it was late, for the tabs that come after it.
+    record: OnceLock<Record>,
 }
 
 impl Drop for Readers {
@@ -480,9 +562,17 @@ impl Readers {
                 work: Mutex::default(),
                 changed: Condvar::new(),
                 asked: AtomicU64::new(0),
+                unseen: AtomicBool::new(false),
                 lost: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
             }),
+            record: OnceLock::new(),
+        });
+        let heard = Arc::downgrade(&readers.shared);
+        seen::of_this_window().tell(move |seen| {
+            if let Some(shared) = heard.upgrade() {
+                shared.is_seen(seen);
+            }
         });
         let tell = Arc::new(Tell {
             looked: Box::new(looked),
@@ -499,9 +589,14 @@ impl Readers {
         Ok(readers)
     }
 
-    /// The tab changed. `false` for a tab that is not one of these.
+    pub(crate) fn record_to(&self, record: Record) {
+        let _ = self.record.set(record);
+    }
+
+    /// The program of the tab printed. `false` for a tab that is not one of
+    /// these.
     pub(crate) fn mark(&self, id: SessionId) -> bool {
-        self.shared.mark(id)
+        self.shared.mark(id, true)
     }
 
     /// The tabs with news that the window was not woken for.
@@ -531,10 +626,17 @@ impl Readers {
             due = shown && tab.details;
             // What `Work::take` gives a reader for a shown and a hidden tab.
             reads = if shown { tab.screen_due } else { tab.state_due };
-            // What a hidden tab printed is still marked. The rest is current.
-            if shown && !tab.shown && (tab.screen_due || tab.screen_asked) {
-                tab.mirror.old.store(true, Ordering::Release);
-                tab.asked_before = tab.screen_asked;
+            if shown && !tab.shown {
+                tab.comes_into_view();
+                tab.screen_at = None;
+            }
+            match (tab.shown, shown) {
+                (false, true) => {
+                    let old = tab.mirror.old.load(Ordering::Acquire);
+                    tab.mirror.times.shown(old);
+                }
+                (true, false) => tab.mirror.times.hidden(),
+                _ => {}
             }
             tab.shown = shown;
         }
@@ -567,8 +669,13 @@ fn next(shared: &Shared, screens: bool) -> Option<Result<(SessionId, Arc<Mirror>
         if let Some(next) = work.take(screens) {
             return Some(Ok(next));
         }
-        let left = work.details_due.filter(|_| !screens);
-        work = match left.map(|due| due.saturating_duration_since(Instant::now())) {
+        let left = if screens {
+            work.next_screen()
+        } else {
+            let due = work.details_due;
+            due.map(|due| due.saturating_duration_since(Instant::now()))
+        };
+        work = match left {
             Some(left) => {
                 let woken = shared.changed.wait_timeout(work, left);
                 woken.unwrap_or_else(PoisonError::into_inner).0
@@ -592,13 +699,16 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
         };
         let asked = shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
         let turn = mirror.quiet_turn();
+        let (began, mut other) = (Instant::now(), false);
         let mut found = News::Nothing;
         let answer = client.program_status(id).and_then(|reply| {
             let state = mirror.take_state(asked, turn, reply);
             // Told also when the screen that belongs to it does not come.
             found = state;
             if screens {
-                found = state.max(mirror.take_screen(client.snapshot(id)?));
+                let screen = mirror.take_screen(client.snapshot(id)?);
+                other = screen == News::Change;
+                found = state.max(screen);
             }
             Ok(())
         });
@@ -623,6 +733,7 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
             }
         }
         let mut waits = false;
+        let seen = !work.unseen;
         // Not there: the tab was closed in the meantime.
         if let Some(tab) = work.tabs.get_mut(&id) {
             if screens {
@@ -632,15 +743,18 @@ fn read(shared: &Shared, client: &DaemonClient, screens: bool, tell: &Tell) {
             }
             if screens && answer.is_ok() {
                 tab.read = true;
+                let mut current = false;
                 if std::mem::take(&mut tab.asked_before) {
                     tab.screen_due = true;
                 } else {
                     // From now on the wheel and the pointer do something.
-                    wakes |= mirror.old.swap(false, Ordering::AcqRel);
+                    current = mirror.old.swap(false, Ordering::AcqRel);
+                    wakes |= current;
                 }
+                mirror.times.screen(began, other, current);
             }
             wakes |= answer.is_ok() && !std::mem::replace(&mut tab.told, true);
-            wakes |= found == News::Change || found == News::Details && tab.shown;
+            wakes |= found == News::Change || found == News::Details && tab.shown && seen;
             // Until the window takes them, also with a wake for this tab.
             tab.details |= found == News::Details && !wakes;
             waits = tab.details;
@@ -700,6 +814,7 @@ impl WindowTransport {
                 count: info.user_input_seq,
                 ..Typed::default()
             }),
+            times: Times::new(info.id, readers.record.get().cloned()),
         });
         lock(&readers.shared.work).tabs.insert(
             info.id,
@@ -707,6 +822,7 @@ impl WindowTransport {
                 mirror: Arc::clone(&mirror),
                 shown: false,
                 read: false,
+                screen_at: None,
                 asked_before: false,
                 state_due: true,
                 screen_due: true,
@@ -740,7 +856,7 @@ impl WindowTransport {
         }
         if self.readers.lost() {
             // Asked again, in case it answers now.
-            self.readers.mark(self.id);
+            self.readers.shared.mark(self.id, false);
             return Err(io::ErrorKind::NotConnected.into());
         }
         Ok(())
@@ -783,6 +899,7 @@ impl Drop for WindowTransport {
 
 impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+        self.readers.shared.is_used();
         let status = lock(&self.mirror.state).status.as_ref().map(|s| s.state);
         let change = match status {
             Some(crate::terminal::State::Blocked) => Change::Unmarked(bytes.to_vec()),
@@ -792,6 +909,7 @@ impl SessionTransport for WindowTransport {
     }
 
     fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        self.readers.shared.is_used();
         self.take_input(bytes.len(), Change::Unmarked(bytes.to_vec()))
     }
 
@@ -838,6 +956,7 @@ impl SessionTransport for WindowTransport {
     }
 
     fn scroll(&self, delta_lines: i32) {
+        self.readers.shared.is_used();
         self.put(Change::Scroll(delta_lines));
     }
 
@@ -909,14 +1028,14 @@ impl SessionTransport for WindowTransport {
     /// Asks `rustermd` and waits.
     fn scroll_to_match(&self, query: &str, found: SearchMatch) -> Option<SearchMatch> {
         let now = self.direct.scroll_to_match(query, found);
-        self.readers.mark(self.id);
+        self.readers.shared.mark(self.id, false);
         now
     }
 
     /// Asks `rustermd` and waits.
     fn clear_scrollback(&self) -> bool {
         let cleared = self.direct.clear_scrollback();
-        self.readers.mark(self.id);
+        self.readers.shared.mark(self.id, false);
         cleared
     }
 
@@ -945,6 +1064,10 @@ impl SessionTransport for WindowTransport {
         self.readers.show(self.id, shown);
     }
 
+    fn times(&self) -> Option<&Times> {
+        Some(&self.mirror.times)
+    }
+
     fn sync_state(&self) -> io::Result<()> {
         let asked = self.readers.shared.asked.fetch_add(1, Ordering::AcqRel) + 1;
         let turn = self.mirror.quiet_turn();
@@ -969,6 +1092,7 @@ mod subscription_tests;
 mod tests {
     use super::*;
     use crate::daemon::{DaemonServer, SpawnSessionRequest};
+    use crate::seen::Seen;
     use crate::terminal::SpawnOptions;
 
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -1162,6 +1286,119 @@ mod tests {
         )
     }
 
+    /// The next window of this thread hears of `Seen`.
+    fn covered(name: &str) -> (DaemonServer, Arc<DaemonClient>, WindowTransport, Seen) {
+        let seen = Seen::default();
+        seen::tell_next_window(&seen);
+        let (server, client, readers, tab) = attached(name);
+        tab.set_shown(true);
+        until("the first screen", || {
+            tab.is_current() && is_quiet(&readers, tab.id)
+        });
+        seen.set(false);
+        (server, client, tab, seen)
+    }
+
+    /// The next screen of the tab is due in a minute, so no test here depends
+    /// on how fast the machine is.
+    fn waits_long(tab: &WindowTransport) {
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut work = lock(&tab.readers.shared.work);
+        work.tabs.get_mut(&tab.id).unwrap().screen_at = Some(later);
+    }
+
+    /// Types `text` into the tab, and marks it when `rustermd` has it.
+    fn prints(client: &DaemonClient, tab: &WindowTransport, text: &str) {
+        client.write_user(tab.id, text.as_bytes()).unwrap();
+        until(text, || {
+            let lines = client.tail_lines(tab.id, 3).unwrap();
+            lines.concat().contains(text)
+        });
+        tab.readers.mark(tab.id);
+    }
+
+    /// As in a tab that was just shown: the wheel and the pointer must not act
+    /// on a screen that is a second old.
+    #[test]
+    fn a_window_that_is_seen_again_has_no_current_screen_until_it_is_read() {
+        let (server, client, tab, seen) = covered("seen-again");
+        waits_long(&tab);
+        prints(&client, &tab, "newest");
+        let quiet = || {
+            let work = lock(&tab.readers.shared.work);
+            !work.tabs[&tab.id].state_due && !work.tabs[&tab.id].state_asked
+        };
+        until("its state", quiet);
+        assert!(tab.is_current(), "nobody looks, so nothing changes");
+        assert!(!tab.snapshot().text().contains("newest"), "it did not wait");
+        // No answer can be put in its place while this is held.
+        let screen = lock(&tab.mirror.screen);
+        seen.set(true);
+        assert!(!tab.is_current(), "the old screen counts as current");
+        drop(screen);
+        until("a current screen", || tab.is_current());
+        assert!(tab.snapshot().text().contains("newest"));
+        server.shutdown();
+    }
+
+    /// By a command, for example. The wait was for the time before.
+    #[test]
+    fn a_tab_that_is_shown_in_a_covered_window_is_read_at_once() {
+        let (server, client, tab, _seen) = covered("shown-covered");
+        waits_long(&tab);
+        tab.set_shown(false);
+        prints(&client, &tab, "while-hidden");
+        assert!(!tab.snapshot().text().contains("while-hidden"));
+        tab.set_shown(true);
+        until("its screen", || {
+            tab.snapshot().text().contains("while-hidden")
+        });
+        server.shutdown();
+    }
+
+    /// The state reader can have looked just before. From now on it is the one
+    /// to read the state of the tab in view.
+    #[test]
+    fn a_window_that_is_not_seen_any_more_wakes_the_state_reader() {
+        let (server, _client, tab, seen) = covered("wakes-state");
+        for says in [true, false] {
+            let shared = Arc::clone(&tab.readers.shared);
+            let (tell, waits) = std::sync::mpsc::channel();
+            let waiter = thread::spawn(move || {
+                let work = lock(&shared.work);
+                tell.send(()).unwrap();
+                let end = shared.changed.wait_timeout(work, Duration::from_secs(2));
+                !end.unwrap().1.timed_out()
+            });
+            waits.recv().unwrap();
+            // The waiter gives the lock back only when it waits.
+            drop(lock(&tab.readers.shared.work));
+            seen.set(says);
+            assert!(waiter.join().unwrap(), "seen: {says}");
+        }
+        server.shutdown();
+    }
+
+    /// macOS can be wrong, or its message can be lost.
+    #[test]
+    fn a_key_shows_that_the_window_is_in_use() {
+        let (server, _client, tab, seen) = covered("in-use");
+        let unseen = || lock(&tab.readers.shared.work).unseen;
+        assert!(unseen());
+        tab.write_user(b"a").unwrap();
+        assert!(!unseen(), "a key");
+        // Until macOS says it again.
+        seen.set(false);
+        assert!(unseen());
+        tab.scroll(1);
+        assert!(!unseen(), "the wheel");
+        seen.set(false);
+        // A command types too, and nobody looks.
+        tab.send_control_input("b", false).unwrap();
+        assert!(unseen(), "a command");
+        server.shutdown();
+    }
+
     /// No reader has or gets a question for the tab.
     fn is_quiet(readers: &Readers, id: SessionId) -> bool {
         let work = lock(&readers.shared.work);
@@ -1344,6 +1581,7 @@ mod tests {
             text,
             paste: false,
             call: Default::default(),
+            came: Instant::now(),
             whom: Default::default(),
         }
     }

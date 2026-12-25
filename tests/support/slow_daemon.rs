@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +18,10 @@ use rusterm::daemon::DaemonServer;
 struct Held {
     /// How long each kind of request waits, by its `op`.
     delays: HashMap<String, Duration>,
+    /// Two ends of a connection that nobody uses. It is open for as long as
+    /// the connections of the window are, so a program that has a copy of one
+    /// of them has a copy of these too.
+    witness: Option<(UnixStream, UnixStream)>,
     asked: Vec<(String, Option<u64>)>,
     /// The newest request of each kind that was passed on.
     passed: HashMap<String, serde_json::Value>,
@@ -77,6 +81,7 @@ impl SlowDaemon {
         let server = DaemonServer::start(&direct).expect("daemon");
         let listener = UnixListener::bind(&socket).expect("bind");
         let held = Shared::default();
+        held.0.lock().unwrap().witness = Some(UnixStream::pair().expect("a pair"));
         let (shared, upstream) = (Arc::clone(&held), direct.clone());
         std::thread::spawn(move || {
             for (number, client) in (0..).zip(listener.incoming().flatten()) {
@@ -109,6 +114,13 @@ impl SlowDaemon {
     /// Lets every request through, also those that wait now.
     pub fn release(&self) {
         self.held.0.lock().unwrap().delays.clear();
+        self.held.1.notify_all();
+    }
+
+    /// Lets the requests of one kind through, also those that wait now. The
+    /// other kinds go on waiting.
+    pub fn let_through(&self, op: &str) {
+        self.held.0.lock().unwrap().delays.remove(op);
         self.held.1.notify_all();
     }
 
@@ -165,6 +177,17 @@ impl SlowDaemon {
         while self.held.0.lock().unwrap().open > 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Nor is one of which a program has a copy that another test starts
+        // just now, until that program runs.
+        let next = UnixStream::pair().expect("a pair");
+        let witness = self.held.0.lock().unwrap().witness.replace(next);
+        let (ours, mut copies) = witness.expect("a witness");
+        // macOS takes no limit for a connection that has ended.
+        let limit = Some(super::PATIENCE);
+        copies.set_read_timeout(limit).expect("a limit");
+        drop(ours);
+        let end = copies.read(&mut [0]);
+        assert!(matches!(end, Ok(0)), "a copy is still open: {end:?}");
     }
 
     /// The kinds of all requests that arrived, in their order.
