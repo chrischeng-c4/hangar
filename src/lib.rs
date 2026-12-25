@@ -10,6 +10,10 @@
 use crate::claude_session::ClaudeSessionInfo;
 use crate::names::{APP, CLI, DAEMON};
 use crate::strip::StripController;
+/// `tests/support/home.rs` names the crate as the files in `tests/` do.
+#[cfg(test)]
+extern crate self as rusterm;
+
 mod app_rush;
 pub mod auth;
 use crate::tab_id::TabRef;
@@ -41,6 +45,9 @@ mod git_run;
 mod held_text;
 mod hive;
 mod hive_view;
+#[cfg(test)]
+#[path = "../tests/support/home.rs"]
+mod home;
 mod input;
 mod input_box;
 mod later;
@@ -8062,6 +8069,7 @@ fn rpc_tab_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Alone;
     use surface_app::{Application, Event};
     use surface_app::{KeyPress, Runtime};
 
@@ -8545,7 +8553,7 @@ mod tests {
                 "echo initial; printf '\\033]7501;state=working:app=claude-code\\033\\\\'; echo more; read x",
             ])
             .env("PATH", "/usr/bin:/bin");
-        options.inherit_env = false;
+        options.alone();
         let live = live::Live::start(0, options, Clipboard::memory(), |_| {}).unwrap();
         // Wait until status is reported.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -9325,7 +9333,7 @@ mod tests {
         let mut opts = SpawnOptions::new("/bin/sh", "/")
             .args(["-c", "echo hi; read x"])
             .env("PATH", "/usr/bin:/bin");
-        opts.inherit_env = false;
+        opts.alone();
         let req = daemon::SpawnSessionRequest::from_options("ws-one".into(), opts, true);
         let _s = client.spawn_session(req).unwrap();
 
@@ -9509,7 +9517,7 @@ mod tests {
                 || {
                     let mut opts =
                         SpawnOptions::new("/bin/sh", "/tmp").env("PATH", "/usr/bin:/bin");
-                    opts.inherit_env = false;
+                    opts.alone();
                     Ok(Launch {
                         options: opts,
                         fallback: false,
@@ -9683,22 +9691,29 @@ mod tests {
     /// `claude --resume <id>` is written to the tab exactly once.
     #[test]
     fn claude_id_is_saved_through_a_daemon_stop_and_resumed_once() {
-        saved_stopped_and_resumed_once("hg-e2e-claude", false);
+        saved_stopped_and_resumed_once(
+            "hg-e2e-claude",
+            "44444444-aaaa-4bbb-8ccc-000000000004",
+            false,
+        );
     }
 
     /// As above with a transcript that was written just before the restart:
     /// the window types the resume after it has watched it.
     #[test]
     fn a_conversation_that_was_just_saved_is_resumed_after_the_watch() {
-        saved_stopped_and_resumed_once("hg-e2e-recent", true);
+        saved_stopped_and_resumed_once(
+            "hg-e2e-recent",
+            "44444444-aaaa-4bbb-8ccc-000000000005",
+            true,
+        );
     }
 
-    fn saved_stopped_and_resumed_once(name: &str, recent: bool) {
+    fn saved_stopped_and_resumed_once(name: &str, id: &str, recent: bool) {
         use crate::claude_session;
         use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
 
-        const ID: &str = "44444444-aaaa-4bbb-8ccc-000000000004";
         let base = PathBuf::from(format!("/tmp/{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let claude_dir = base.join("sessions");
@@ -9722,7 +9737,7 @@ mod tests {
             move || {
                 let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
-                opts.inherit_env = false;
+                opts.alone();
                 Ok(crate::Launch {
                     options: opts,
                     fallback: false,
@@ -9768,7 +9783,7 @@ mod tests {
         };
         std::fs::write(
             claude_dir.join(format!("{pid}.json")),
-            format!(r#"{{"sessionId":"{ID}","name":"e2e"}}"#),
+            format!(r#"{{"sessionId":"{id}","name":"e2e"}}"#),
         )
         .unwrap();
         first.wait(
@@ -9777,7 +9792,7 @@ mod tests {
             |_| {
                 // Output makes the window look again: a new prompt is output.
                 let _ = poke.write_user(tab, b"\r");
-                std::fs::read_to_string(&file).is_ok_and(|text| text.contains(ID))
+                std::fs::read_to_string(&file).is_ok_and(|text| text.contains(id))
             },
         );
 
@@ -9789,7 +9804,7 @@ mod tests {
             let _ = first.take_wake(std::time::Duration::from_millis(100));
         }
         assert!(
-            std::fs::read_to_string(&file).unwrap().contains(ID),
+            std::fs::read_to_string(&file).unwrap().contains(id),
             "stopping the daemon cleared the Claude id in workspaces.json"
         );
         drop(first);
@@ -9801,12 +9816,12 @@ mod tests {
             let project = base.join("projects/-p");
             std::fs::create_dir_all(&project).unwrap();
             let said = "{\"type\":\"user\"}\n";
-            std::fs::write(project.join(format!("{ID}.jsonl")), said).unwrap();
+            std::fs::write(project.join(format!("{id}.jsonl")), said).unwrap();
         }
         let restarted = Instant::now();
         let server = daemon::DaemonServer::start(&sock).expect("daemon restart");
         let second = weave_desktop::testing::Harness::open(900., 600., window(&file, &sock, &bin));
-        let resume = format!("--resume {ID}");
+        let resume = format!("--resume {id}");
         let mut second = second;
         second.wait(
             "the resume of the saved Claude session",
@@ -9826,7 +9841,7 @@ mod tests {
             vec![resume.as_str()],
             "claude is not resumed exactly once"
         );
-        assert!(std::fs::read_to_string(&file).unwrap().contains(ID));
+        assert!(std::fs::read_to_string(&file).unwrap().contains(id));
 
         drop(second);
         let _ = DaemonClient::connect(&sock).map(|c| c.shutdown());

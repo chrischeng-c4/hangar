@@ -2,6 +2,9 @@
 //! `auto_nudge`, `sys_metrics`, and GUI view/action paths (`src/view.rs`,
 //! `src/lib.rs`).
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

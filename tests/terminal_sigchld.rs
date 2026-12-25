@@ -1,6 +1,9 @@
 //! Closing a terminal when something else reaps its program. `SIGCHLD` is a
 //! setting of the whole process, so this test has a test binary to itself.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 

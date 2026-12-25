@@ -1879,6 +1879,7 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Alone;
 
     #[test]
     fn parse_picked_path_strips_newlines_and_trailing_slashes() {
@@ -1918,7 +1919,7 @@ mod tests {
                     || {
                         let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                             .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
+                        opts.alone();
                         Ok(Launch {
                             options: opts,
                             fallback: false,
@@ -2040,7 +2041,7 @@ mod tests {
                     || {
                         let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                             .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
+                        opts.alone();
                         Ok(Launch {
                             options: opts,
                             fallback: false,
@@ -2109,7 +2110,7 @@ mod tests {
                         let mut opts = crate::terminal::SpawnOptions::new(&fake_rush, "/tmp")
                             .args(["-c", "echo ok; read x"])
                             .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
+                        opts.alone();
                         Ok(Launch {
                             options: opts,
                             fallback: false,
@@ -2196,7 +2197,7 @@ mod tests {
                     || {
                         let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                             .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
+                        opts.alone();
                         Ok(Launch {
                             options: opts,
                             fallback: false,
@@ -2347,7 +2348,7 @@ mod tests {
                     || {
                         let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                             .env("PATH", "/usr/bin:/bin");
-                        opts.inherit_env = false;
+                        opts.alone();
                         Ok(Launch {
                             options: opts,
                             fallback: false,

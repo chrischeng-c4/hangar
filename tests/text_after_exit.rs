@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -212,6 +213,10 @@ struct Desk {
 
 impl Desk {
     fn open(name: &str, asks: bool) -> Self {
+        // The tests run side by side with one home folder, so each window has
+        // conversations of its own.
+        static DESKS: AtomicUsize = AtomicUsize::new(0);
+        let desk = DESKS.fetch_add(1, Ordering::Relaxed);
         let dir = home().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         if asks {
@@ -221,7 +226,7 @@ impl Desk {
             json!({
                 "tab_id": format!("00000000-0000-4000-8000-{n:012x}"),
                 "folder": home(),
-                "claude_session_id": format!("00000000-0000-4000-9000-{n:012x}"),
+                "claude_session_id": format!("00000000-0000-4000-9{desk:03x}-{n:012x}"),
                 "session_name": format!("tab-{n}"),
             })
         };
