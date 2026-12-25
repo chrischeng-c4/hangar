@@ -512,18 +512,28 @@ fn a_hidden_program_below_one_with_the_old_folder_leaves_it_running() {
 fn a_hidden_program_that_names_the_old_folder_leaves_it_running() {
     let mut daemon = Daemon::start(json!({}));
     let shim = daemon.dir.join("shims/sh");
-    let system = Other::start(
-        Command::new("/bin/sh")
-            .args(["-c", "read line"])
-            .arg(&shim)
-            .alone(),
-    )
-    .started("shims/sh", false);
-    let why = left(stop_one(&daemon.dirs()));
-    assert!(why.contains(&system.0.id().to_string()), "{why}");
-    // The reason says how many could not be asked.
-    assert!(why.contains("hid the environment"), "{why}");
-    daemon.untouched();
+    // Whether macOS hides the environment of its own shell depends on System
+    // Integrity Protection. It never hides the one of a copy.
+    let copy = daemon.dir.join("a-shell");
+    fs::copy("/bin/bash", &copy).unwrap();
+    for (program, shown) in [(Path::new("/bin/sh"), false), (&copy, true)] {
+        let system = Other::start(
+            Command::new(program)
+                .args(["-c", "read line"])
+                .arg(&shim)
+                .alone(),
+        )
+        .started("shims/sh", shown);
+        let fake = Fake {
+            hides: Some(system.0.id()),
+            ..Fake::default()
+        };
+        let why = left(stop_with(&daemon, &fake));
+        assert!(why.contains(&system.0.id().to_string()), "{why}");
+        // The reason says how many could not be asked.
+        assert!(why.contains("hid the environment"), "{why}");
+        daemon.untouched();
+    }
 }
 
 #[test]

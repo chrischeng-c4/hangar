@@ -117,7 +117,10 @@ fn a_tab_has_no_name_of_the_old_app_when_rusterm_was_opened_from_an_old_tab() {
             .unwrap();
         wait_until("the tab did not start", || seen.exists());
         let seen = fs::read_to_string(&seen).unwrap();
-        assert!(seen.contains("RUSTERM_"), "fallback {fallback}: {seen}");
+        // One that Rusterm gives the tab, not one of tests/support/home.rs.
+        let of_the_app =
+            |line: &str| line.starts_with("RUSTERM_") && !line.starts_with("RUSTERM_TEST_");
+        assert!(seen.lines().any(of_the_app), "fallback {fallback}: {seen}");
         for line in seen.lines() {
             assert!(!line.starts_with("HANGAR_"), "fallback {fallback}: {line}");
             assert!(
