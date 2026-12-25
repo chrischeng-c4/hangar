@@ -28,7 +28,7 @@ A build with debug assertions counts the requests that this thread makes, and th
 | Window | 1 | Draws, takes input, reads the mirror of a tab, puts work in queues |
 | Subscription (`rustermd-sub`, exists today) | 1 | Subscribes, at the start and after a break, hears the wakes of `rustermd` and marks the tab as changed |
 | Screen reader | 2 | Fetches the state and the screen of changed tabs that are shown |
-| State reader | 1 | Fetches the state, without the screen, of changed tabs that are hidden |
+| State reader | 1 | Fetches the state, without the screen, of changed tabs that are hidden, or in a [window that nobody sees](#a-window-that-nobody-sees-329) |
 | Tab writer (`tab-input`) | 1 for each tab with work, ends 2 s after its queue is empty | Sends the queue of one tab in order |
 | Layout, Auto-Ask switches | 1 each while there is something to send | Sends the newest value; values in between are skipped |
 | Control worker | 1 for each command that has to wait | `tab read`, `tab send`, `tab open` and so on |
@@ -57,6 +57,39 @@ A hidden tab gets no screens. When it is shown, the window draws its last known 
 Each build of the view says for every tab whether it is shown. A tab for which that is the same as before asks nobody: it takes no lock of the readers and wakes none of them, so the window does not wait for a reader that holds the lock and has lost the CPU (#297). A tab that is shown or hidden takes the lock once, and wakes the readers after it only when it has something to read. What was said last is kept with the tab in the window (`Live`). It lives as long as the entry of the tab at the readers, which a broken subscription does not change; a tab that is attached again gets a new entry and says it again.
 
 The subscription can break while `rustermd` runs: it drops a subscriber that does not read for 2 s, for example on a Mac that slept. The window then subscribes again and marks all tabs. It takes `rustermd` for ended only when it said so, when it cannot be reached, or when another process answers at its socket.
+
+### A window that nobody sees (#329)
+
+The tab in view counts as shown also when the window is covered, minimized or on another Space. Each new screen of it was fetched for nobody, about 11 times in a second while an agent draws its spinner. Measured in an optimized build, window and `rustermd` together: about 3 % of a core for a screen of 143x41 and about 14 % for one of 287x158, most of it to make, send and read the screen. The build and the layout of the view after it were 1 to 1.5 %.
+
+So while macOS says that no part of a window of the app is seen, **the screen of the tab in view is read at most once in a second**. `src/seen.rs` hears it from macOS (`NSApplication.occlusionState`) and tells the readers.
+
+- **The tab goes on to be the shown one.** Nothing else that asks which tab is shown changes: notices, the size, the keyboard, a tab that starts. Hiding the tab instead was rejected: a tab that starts waits for its screen, and would wait until somebody looks.
+- **Its state does not wait for its screen.** The state reader takes it, as for a hidden tab. A change of the state wakes the window at once, so notices, the list of tabs and the hold against App Nap ([app-nap](app-nap.md)) do not wait for the second to pass. The one state reader is shared with all hidden tabs: behind an answer of `rustermd` that is late, the state of the tab in view can be up to about one second later than in a window that is seen, and then comes with its screen. What only the Inspector shows waits, as for a [hidden tab](#frames-without-a-visible-change-234).
+- **`rustermd` does less too.** It announces output once until the screen is read, so a program that prints without a pause costs one screen in a second.
+- **When the window is seen again**, the screen is read at once. Until it is there, the last one is in view, at most a second older than it would have been, and the wheel and the pointer do nothing, as in a tab that was just shown.
+- A screen that was never read, and that of a tab that was just shown, do not wait.
+- **A shell that starts** can have an empty first screen. Its tab then shows "Starting this tab…" for up to a second longer. Keys, `tab send` and the resume line do not wait for the end of that: they go by the shell and by what Claude reports. Only the next group of pinned tabs starts up to a second later, and so does the answer to a held text that its conversation was not resumed.
+- `tab read` and `tab send` ask `rustermd` themselves and never see an old screen.
+- **A key or the wheel in the terminal**, or a click in a program that takes the mouse, shows that the window is in use. The tab is then read at full speed, whatever macOS says. What happens when a message of macOS is wrong or lost is in [app-nap](app-nap.md#when-macos-is-wrong-about-a-hidden-window).
+- Until macOS says something, the window counts as seen. A window without `rustermd` reads its screens as before.
+
+Measured with an agent at work in the tab in view, window and `rustermd` together, one run of 15 s each, in milliseconds of processor time in one second (10 = 1 % of a core):
+
+| Screen | Seen | Not seen |
+|---|---|---|
+| 143x41 | 33 | 7 |
+| 287x158 | 132 | 19 |
+| 143x41, 50 tabs at work | 41 | 14 |
+| 287x158, 50 tabs at work | 163 | 26 |
+
+From the moment that the window is seen again until its newest screen is laid out it took 7 ms (143x41) and 32 ms (287x158) in the middle of 15 tries, and 82 ms at most.
+
+The build and the layout of a hidden window were left as they are. With 10 working tabs they take 0.2 % of a core, with 50 tabs 0.6 %, and the size of a terminal comes from the layout. `tests/wake_cost.rs` has the measurement. The numbers above are from its tests one by one, each in a process of its own, on a busy Mac:
+
+```text
+cargo test --release --test wake_cost -- --ignored --nocapture --test-threads=1 share_in_a_small_window
+```
 
 ### The first answer to the subscription (#322)
 
@@ -467,6 +500,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - New tabs by mouse or key with a `rustermd` that takes 2 s: each action is answered in less than 100 ms, the window thread makes no request, and what is typed right after it arrives in the new tab in order; and each row of the table above (`tests/new_tabs.rs`).
 - The disk is late when a tab starts, with a stand-in for the choice of the shell that waits: the window goes on for a new tab and for each command, the choice is never made on the thread of the window, a tab that was closed does not come back, and an error shows where it did (`tests/start_disk.rs`).
 - Find, Next and Clear with late answers; an answer for an older query is dropped.
+- Nobody sees the window: a tab that prints all the time gets about one screen in a second, its state arrives at once, and the newest screen is there right after the window is seen again (`src/window_transport.rs`, `tests/seen.rs`).
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
 - A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
 - A screen is in the socket completely before anything of it is read, the window takes it in a few reads, readers that stop or leave hold nobody, a screen larger than the buffer arrives complete, and a subscriber that does not read is dropped (`src/daemon_socket_tests.rs`, which also has the measurement `measure_the_way_of_a_screen`).
