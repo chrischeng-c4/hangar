@@ -5,6 +5,7 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::caller::Outcome;
 use crate::control::Call;
 use crate::input;
 use crate::input_box::{self, Content, InputBox};
@@ -180,6 +181,17 @@ impl Answer {
             }
         };
         Some(format!("{}{stashed}", why.text()))
+    }
+
+    /// The same, and whether it can have been sent all the same.
+    pub(crate) fn not_sent(self) -> Option<(String, Outcome)> {
+        let outcome = match self {
+            Self::Not {
+                why: Why::Unknown, ..
+            } => Outcome::Unknown,
+            _ => Outcome::NotDone,
+        };
+        Some((self.reason()?, outcome))
     }
 
     /// What became of the draft of the user.

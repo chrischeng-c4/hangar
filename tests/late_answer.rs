@@ -304,6 +304,23 @@ fn a_window_that_does_not_read_the_request_does_nothing() {
     assert!(ran.err.contains("nothing was done"), "{ran:?}");
 }
 
+#[test]
+fn a_caller_that_cannot_send_says_that_it_waits_too() {
+    let window = StandIn::new(|stream| {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        reader.read_line(&mut line).expect("a request");
+        let mut stream = stream;
+        let _ = stream.write_all(done(json!({"deliveries": []})).as_bytes());
+    });
+    let long = "x".repeat(400_000);
+    let ran = run(&window.0, PATIENT, &["msg", "send", "3", &long]);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.err.matches("has not answered yet").count(), 1);
+    assert_eq!(ran.err.lines().count(), 1);
+}
+
 /// As a window that has too many callers.
 #[test]
 fn a_window_that_refuses_the_connection_is_heard() {
@@ -516,18 +533,32 @@ fn a_tab_whose_shell_is_on_its_way_is_not_known() {
     ran.is_unknown(&["second tab", "`tab list`"]);
 }
 
-/// `rustermd` got the text, and nobody hears its answer.
+/// The connection to `rustermd` breaks while a text is written, and another
+/// client types too. The window counts what was typed, so without the other
+/// client it knows that the text has arrived.
+fn lose_a_write(app: &mut App, tab: u64, args: &'static [&'static str]) -> Ran {
+    let before = app.daemon.asked("write_user", Some(tab));
+    app.daemon.hold(&["write_user"], LONG);
+    app.daemon.cut("write_user", Cut::After);
+    let asked = ask(app, args);
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("write_user", Some(tab)) == before {
+        assert!(Instant::now() < deadline, "nothing is written");
+        app.serve(Duration::from_millis(5));
+    }
+    app.direct.write_user(tab, b"o").expect("write");
+    app.daemon.release();
+    end(app, &asked)
+}
+
 #[test]
 fn a_text_that_may_have_arrived_is_not_known() {
     let mut app = window("lost");
-    app.daemon.cut("write_user", Cut::After);
-    let asked = ask(&app, &["tab", "send", "0", "text"]);
-    end(&mut app, &asked).is_unknown(&["may have arrived"]);
+    let ran = lose_a_write(&mut app, 0, &["tab", "send", "0", "text"]);
+    ran.is_unknown(&["may have arrived"]);
 
     app.settle();
-    app.daemon.cut("write_user", Cut::After);
-    let asked = ask(&app, &["msg", "send", "0", "text", "--json"]);
-    let ran = end(&mut app, &asked);
+    let ran = lose_a_write(&mut app, 0, &["msg", "send", "0", "text", "--json"]);
     assert_eq!(ran.code, 0, "the window has answered: {ran:?}");
     let delivery = &ran.json()["deliveries"][0];
     assert_eq!(delivery["status"], "failed");
@@ -535,11 +566,18 @@ fn a_text_that_may_have_arrived_is_not_known() {
 }
 
 #[test]
+fn a_text_that_has_arrived_is_carried_out_although_the_connection_broke() {
+    let mut app = window("found");
+    app.daemon.cut("write_user", Cut::After);
+    let asked = ask(&app, &["tab", "send", "0", "text"]);
+    assert_eq!(end(&mut app, &asked).code, 0);
+}
+
+#[test]
 fn a_tab_that_is_open_without_its_line_is_not_known() {
     let mut app = window("line-lost");
-    app.daemon.cut("write_user", Cut::After);
-    let asked = ask(&app, &["tab", "open", "--bg", "--cmd", "text"]);
-    end(&mut app, &asked).is_unknown(&["the tab is open as session 1", "--cmd"]);
+    let ran = lose_a_write(&mut app, 1, &["tab", "open", "--bg", "--cmd", "text"]);
+    ran.is_unknown(&["the tab is open as session 1", "--cmd"]);
 }
 
 /// What a client of its own reads.

@@ -1052,7 +1052,7 @@ fn without_an_answer_about_the_tab_nobody_knows() {
         "Left in place",
         place.to_str().unwrap(),
         "branch fix",
-        "a tab may still open",
+        "maybe a tab, without claude",
         "`rusterm tab list`",
     ] {
         assert!(error.contains(part), "no {part}: {error}");

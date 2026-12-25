@@ -100,6 +100,10 @@ An answer can be missing although the command was carried out: the window or the
 
 **Why 60 seconds.** The window gives up after 15 seconds. That answer is written by the thread of the connection and does not need the thread of the window. But on a busy Mac that thread is late too: for 55 ms of work a program that macOS held back needed up to 19 s (#318). The old limit left 2 seconds for it. 60 seconds leave 45, more than twice the longest time seen. It is not longer because the shell tool of an agent often ends a command after 120 seconds, and then nobody reads the text at all. The limit counts from the moment the request is sent, however many pieces the answer comes in.
 
+**While it waits.** After 17 seconds the command writes one line to stderr, `Rusterm has not answered yet, still waiting.`, and never a second one. The window has said by then what goes on, for example that git still works, so the line comes only when the window itself is late. An MCP tool writes no such line, and neither does `tty`, which waits for its user.
+
+**A second try does the work again.** Rusterm does not see that two commands are the same one; a number for that is #362.
+
 **Different versions.** A new command line with an older window knows the case from the text of the error. An older command line with a new window ignores `outcome` and ends with 1, as before.
 
 ## 2. JSON-RPC Method Reference (29 Methods)

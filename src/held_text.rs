@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::caller::Outcome;
 use crate::deliver::{self, For, Message, Watched, Why};
 use crate::live::SessionId;
 use crate::names::CLI;
@@ -450,7 +451,9 @@ impl Rusterm {
         let typed = typist.spawn(move || {
             let answer = type_after(&*to, &message, before.as_ref(), until);
             let answer = match answer {
-                deliver::Answer::Not { why: Why::Gone, .. } => Err(CLOSED.to_owned()),
+                deliver::Answer::Not { why: Why::Gone, .. } => {
+                    Err((CLOSED.to_owned(), Outcome::NotDone))
+                }
                 answer => Ok(Some(answer)),
             };
             tx.send(Told::TextIsDone {

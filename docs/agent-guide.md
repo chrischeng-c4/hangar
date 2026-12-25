@@ -64,7 +64,7 @@ Messages include a sender label. When the user has a draft in the input box of C
 
 ## When you do not know whether a command was carried out
 
-On a busy Mac an answer can be late or missing although the command was carried out. Check the exit code of every command that changes something:
+On a busy Mac an answer can be late or missing although the command was carried out. A command waits up to 60 seconds, and says `still waiting` on stderr once; do not end it earlier. Check the exit code of every command that changes something:
 
 - `0`: carried out. With `--json` stdout has the result. After `msg send`, read the `status` of each delivery as well.
 - `1`: not carried out, and the error says why and what is left. `2`: the command line was wrong.

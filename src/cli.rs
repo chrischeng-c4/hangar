@@ -6,16 +6,14 @@
 //! `main` proceeds to launch the GUI window normally.
 
 use crate::names::{APP, CLI};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use crate::caller::{as_json, Failed, Outcome};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
-
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Only this short, static part of the guide is included at agent startup.
 pub(crate) const AGENT_BRIEF: &str = include_str!("../docs/agent-context.md");
@@ -43,30 +41,17 @@ pub(crate) fn env_default_workspace() -> Option<String> {
 /// Sends a single newline-delimited JSON-RPC request over the Rusterm control
 /// Unix socket and returns the `result` value on success.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let mut stream = crate::peer::connect(socket).map_err(|err| match err.kind() {
-        _ if crate::peer::refused(&err) => err.to_string(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => format!(
-            "{APP} is not running (could not connect to {}). Launch {APP}.app first.",
-            socket.display()
-        ),
-        _ => format!(
-            "{APP} is not running (could not connect to {}: {err}). Launch {APP}.app first.",
-            socket.display()
-        ),
-    })?;
+    request(socket, method, params, &mut || {}).map_err(|failed| failed.to_string())
+}
 
-    // The interactive user can take longer than an ordinary RPC. Closing the
-    // terminal or this connection cancels the request.
-    if method != "tty.run" {
-        stream
-            .set_read_timeout(Some(crate::control::limits().caller))
-            .map_err(|err| format!("Failed to configure socket read timeout: {err}"))?;
-    }
-    stream
-        .set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|err| format!("Failed to configure socket write timeout: {err}"))?;
-
-    let mut params = params;
+/// The same, with what an error says about the command. `waiting` is called
+/// once when the answer takes long.
+pub(crate) fn request(
+    socket: &Path,
+    method: &str,
+    mut params: Value,
+    waiting: &mut dyn FnMut(),
+) -> Result<Value, Failed> {
     if let Some(obj) = params.as_object_mut() {
         // Session scope comes from the client process, not MCP arguments.
         obj.remove("_caller");
@@ -84,50 +69,35 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
             );
         }
     }
-    let payload = json!({
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
-    let mut encoded = serde_json::to_string(&payload)
-        .map_err(|err| format!("Failed to encode control request: {err}"))?;
-    encoded.push('\n');
+    crate::caller::ask(socket, method, params, waiting)
+}
 
-    stream
-        .write_all(encoded.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|err| format!("Failed to write control request to {APP}: {err}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let bytes = reader
-        .read_line(&mut line)
-        .map_err(|err| format!("Failed to read response from {APP}: {err}"))?;
-    if bytes == 0 {
-        return Err(concat!(
-            crate::names::app!(),
-            " closed the control connection before replying."
-        )
-        .to_owned());
-    }
-
-    let response: Value = serde_json::from_str(line.trim())
-        .map_err(|err| format!("Invalid JSON response from {APP}: {err}"))?;
-
-    match response.get("ok").and_then(Value::as_bool) {
-        Some(true) => Ok(response.get("result").cloned().unwrap_or(Value::Null)),
-        Some(false) => {
-            let message = response
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or(concat!("unknown error from ", crate::names::app!()));
-            Err(message.to_owned())
+/// Says once that the command still waits, however many requests it makes.
+fn still_waiting(stderr: &mut impl Write) -> impl FnMut() + '_ {
+    let mut said = false;
+    move || {
+        if !std::mem::replace(&mut said, true) {
+            let _ = writeln!(stderr, "{APP} has not answered yet, still waiting.");
         }
-        None => Err(format!(
-            "Malformed response from {APP} (missing boolean 'ok' field): {}",
-            line.trim()
-        )),
     }
+}
+
+/// Writes the error of a command, and returns its exit code. The object is only
+/// for the case that nobody knows: a script that reads the output of another
+/// error gets nothing, as before #354.
+fn failed(
+    who: &str,
+    failed: &Failed,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    let text = failed.to_string();
+    let _ = writeln!(stderr, "{who}: {text}");
+    if json && failed.outcome == Outcome::Unknown {
+        write_pretty_fallback(&as_json(failed.outcome, &text), stdout);
+    }
+    failed.outcome.exit_code()
 }
 
 /// Which help text to display.
@@ -300,10 +270,10 @@ fn new_work<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> i32 {
-    use crate::new_work::{run, Env, GROUP, VERB};
-    let done = Env::current().and_then(|mut env| {
+    use crate::new_work::{start, Env, GROUP, VERB};
+    let done = Env::current().map_err(Failed::from).and_then(|mut env| {
         env.socket = socket.to_owned();
-        run(request, &env)
+        start(request, &env, &mut still_waiting(stderr))
     });
     match done {
         Ok(done) if json => {
@@ -314,10 +284,7 @@ fn new_work<W: Write, E: Write>(
             let _ = write!(stdout, "{}", done.text());
             0
         }
-        Err(why) => {
-            let _ = writeln!(stderr, "{CLI} {GROUP} {VERB}: {why}");
-            1
-        }
+        Err(why) => failed(&format!("{CLI} {GROUP} {VERB}"), &why, json, stdout, stderr),
     }
 }
 
@@ -2344,7 +2311,9 @@ fn execute_rpc<W: Write, E: Write>(
     stdout: &mut W,
     stderr: &mut E,
 ) -> i32 {
-    match send_request(socket, call.method, call.params.clone()) {
+    let params = call.params.clone();
+    let answer = request(socket, call.method, params, &mut still_waiting(stderr));
+    match answer {
         Ok(result) => {
             if call.json {
                 match serde_json::to_string_pretty(&result) {
@@ -2361,10 +2330,7 @@ fn execute_rpc<W: Write, E: Write>(
             }
             0
         }
-        Err(err) => {
-            let _ = writeln!(stderr, "error: {err}");
-            1
-        }
+        Err(why) => failed("error", &why, call.json, stdout, stderr),
     }
 }
 
@@ -3001,6 +2967,10 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "MESSAGES (immediate terminal input):\n",
             concat!("  ", crate::names::cli!(), " msg send <to> <message> [--json]\n"),
             concat!("  ", crate::names::cli!(), " msg history [--ws <ws>] [--session <id>] [--limit <n>] [--json]\n\n"),
+            "EXIT CODES:\n",
+            "  0  Carried out\n",
+            "  1  Not carried out. 2: the command line is wrong\n",
+            "  3  Not known: look before you try again. --json prints \"outcome\": \"unknown\"\n\n",
             "ENVIRONMENT:\n",
             concat!("  ", crate::names::var_prefix!(), "TAB_ID     Stable UUID of the calling tab\n"),
             concat!("  ", crate::names::var_prefix!(), "SESSION_ID Numeric ID of the calling tab, independent of focus\n"),
@@ -3085,11 +3055,15 @@ fn restart_from_cli_in(
     stderr: &mut impl Write,
 ) -> i32 {
     use crate::restart::{exit_code, outcome, read_marker, State};
-    let reply = match crate::control::send_request(socket, "app.restart", serde_json::json!({})) {
+    let answer = crate::caller::ask(socket, "app.restart", json!({}), &mut still_waiting(stderr));
+    let reply = match answer {
         Ok(reply) => reply,
         Err(err) => {
             let _ = writeln!(stderr, "{CLI} restart: {err}");
-            return 2;
+            return match err.outcome {
+                Outcome::NotDone => 2,
+                Outcome::Unknown => 3,
+            };
         }
     };
     if let Some(tabs) = reply["needs_confirm"].as_u64() {

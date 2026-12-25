@@ -7,6 +7,7 @@
 //! plain data with no signals; [`app`] puts it in one Weave signal, and the
 //! view reads that signal.
 
+use crate::caller::Outcome;
 use crate::claude_session::ClaudeSessionInfo;
 use crate::names::{APP, CLI, DAEMON};
 use crate::strip::StripController;
@@ -18,6 +19,7 @@ pub mod awake;
 #[cfg(test)]
 mod awake_tests;
 mod build_info;
+mod caller;
 mod cells;
 mod claude_scan;
 pub mod claude_session;
@@ -6200,7 +6202,7 @@ fn dispatch_control(
                 "tab.send" | "msg.send" => "nothing was typed",
                 _ => "nothing was done with it yet",
             };
-            call.exists(format!("the shell of the tab is still starting; {nothing}"));
+            call.nothing_yet(format!("the shell of the tab is still starting; {nothing}"));
             return Ok(after_its_shell(tab_id, method, params));
         }
     };
@@ -7745,10 +7747,12 @@ fn rpc_msg_send(
                 .collect();
             all.into_iter()
                 .map(|(to, post)| {
-                    let answer = post.and_then(|post| {
-                        let ended = |_| "the message could not be typed".to_owned();
-                        post.join().map_err(ended)?
-                    });
+                    let answer = post
+                        .map_err(|why| (why, Outcome::NotDone))
+                        .and_then(|post| {
+                            let ended = "the message could not be typed".to_owned();
+                            post.join().map_err(|_| (ended, Outcome::Unknown))?
+                        });
                     (to, delivery(answer))
                 })
                 .collect()
@@ -7790,7 +7794,7 @@ impl Post {
 
     /// Waits until the message is sent or given up. `Ok(None)` when it was
     /// only typed, because the program reports nothing or there is no Enter.
-    fn finish(self, message: &Message) -> Result<Option<deliver::Answer>, String> {
+    fn finish(self, message: &Message) -> Result<Option<deliver::Answer>, (String, Outcome)> {
         let mut begun = false;
         if let Some(fate) = self.fate {
             loop {
@@ -7801,20 +7805,22 @@ impl Post {
                     // Dropped, with the tab or with rustermd.
                     Ok(live::Fate::Done(false)) | Err(_) => {
                         if !begun && message.call.is_gone() {
-                            return Err("the sender did not wait; nothing was typed".to_owned());
+                            let why = "the sender did not wait; nothing was typed";
+                            return Err((why.to_owned(), Outcome::NotDone));
                         }
-                        let what = match begun {
-                            true => "a part of the text may have arrived",
-                            false => "nothing was typed",
+                        let (what, outcome) = match begun {
+                            true => ("a part of the text may have arrived", Outcome::Unknown),
+                            false => ("nothing was typed", Outcome::NotDone),
                         };
-                        return Err(format!(
+                        let why = format!(
                             concat!(
                                 "failed to write to terminal: the tab was closed or ",
                                 crate::names::daemon!(),
                                 " did not answer; {}"
                             ),
                             what
-                        ));
+                        );
+                        return Err((why, outcome));
                     }
                 }
             }
@@ -7831,14 +7837,20 @@ struct Target {
     workspace: String,
 }
 
-fn delivery(answer: Result<Option<deliver::Answer>, String>) -> serde_json::Value {
-    let failed = |why: String| serde_json::json!({ "status": "failed", "reason": why });
+fn delivery(answer: Result<Option<deliver::Answer>, (String, Outcome)>) -> serde_json::Value {
+    let failed = |why: String, outcome| {
+        let mut failed = serde_json::json!({ "status": "failed", "reason": why });
+        if outcome == Outcome::Unknown {
+            failed["outcome"] = serde_json::json!(outcome);
+        }
+        failed
+    };
     let answer = match answer {
         Ok(answer) => answer,
-        Err(why) => return failed(why),
+        Err((why, outcome)) => return failed(why, outcome),
     };
-    if let Some(why) = answer.and_then(deliver::Answer::reason) {
-        return failed(why);
+    if let Some((why, outcome)) = answer.and_then(deliver::Answer::not_sent) {
+        return failed(why, outcome);
     }
     let mut sent = serde_json::json!({ "status": "delivered" });
     if let Some(draft) = answer.and_then(deliver::Answer::draft) {
@@ -8042,14 +8054,21 @@ fn rpc_tab_send(
     let call = call.clone();
     Ok(Reply::Later(Box::new(move |_| {
         let bytes = post.bytes;
-        let answer = post.finish(&Message {
+        let message = Message {
             text,
             paste,
             call,
             whom: deliver::For::Anyone,
-        })?;
-        if let Some(why) = answer.and_then(deliver::Answer::reason) {
-            return Err(format!("not sent: {why}"));
+        };
+        let refused = |(why, outcome): (String, Outcome)| {
+            if outcome == Outcome::Unknown {
+                message.call.is_in_doubt();
+            }
+            why
+        };
+        let answer = post.finish(&message).map_err(refused)?;
+        if let Some(not_sent) = answer.and_then(deliver::Answer::not_sent) {
+            return Err(format!("not sent: {}", refused(not_sent)));
         }
         let mut sent = serde_json::json!({
             "sent": true,

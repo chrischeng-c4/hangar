@@ -10,7 +10,8 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::cli::{send_request, socket_path};
+use crate::caller::{as_json, Failed};
+use crate::cli::{request, socket_path};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
 
@@ -189,18 +190,23 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         Some(_) => {
             return jsonrpc_result(
                 id,
-                tool_error_result("Invalid tool arguments: 'arguments' must be a JSON object."),
+                tool_error_result(
+                    &"Invalid tool arguments: 'arguments' must be a JSON object.".into(),
+                ),
             );
         }
     };
 
     if let Err(validation_err) = validate_tool_args(tool_name, &args_obj) {
-        return jsonrpc_result(id, tool_error_result(&validation_err));
+        return jsonrpc_result(id, tool_error_result(&validation_err.into()));
     }
 
     let result = match pipeline {
-        Some(action) => crate::hive::cli::mcp(action, Value::Object(args_obj)),
-        None => send_request(socket, rpc_method, Value::Object(args_obj)),
+        Some(action) => {
+            crate::hive::cli::mcp(action, Value::Object(args_obj)).map_err(Failed::from)
+        }
+        // The error output of this process has no reader.
+        None => request(socket, rpc_method, Value::Object(args_obj), &mut || {}),
     };
     match result {
         Ok(result) => {
@@ -224,7 +230,7 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
 
 /// The tool that runs `wt new` in this process.
 fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
-    let done = (|| {
+    let done = (|| -> Result<_, Failed> {
         let args = match params.get("arguments") {
             Some(Value::Object(args)) => args,
             _ => return Err("Invalid tool arguments: 'arguments' must be a JSON object.".into()),
@@ -235,7 +241,7 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
         }
         let mut env = crate::new_work::Env::current()?;
         env.socket = socket.to_owned();
-        crate::new_work::run(&request, &env)
+        crate::new_work::start(&request, &env, &mut || {})
     })();
     match done {
         Ok(done) => json!({
@@ -246,7 +252,8 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
     }
 }
 
-fn tool_error_result(message: &str) -> Value {
+fn tool_error_result(failed: &Failed) -> Value {
+    let message = failed.for_tools();
     json!({
         "content": [
             {
@@ -254,6 +261,7 @@ fn tool_error_result(message: &str) -> Value {
                 "text": message
             }
         ],
+        "structuredContent": as_json(failed.outcome, &message),
         "isError": true
     })
 }

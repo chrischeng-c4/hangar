@@ -376,7 +376,17 @@ fn type_then_answer(
     let (Some(cmd), Some((id, live))) = (cmd, live) else {
         return Ok(Reply::Now(answer));
     };
-    let written = live.type_line(format!("{cmd}\r"))?;
+    // The tab stays without its line, so a second try makes a second tab.
+    let without = {
+        let call = call.clone();
+        move |why: &str| {
+            call.is_in_doubt();
+            format!("{why}. But the tab is open as session {id}")
+        }
+    };
+    let written = live
+        .type_line(format!("{cmd}\r"))
+        .map_err(|why| without(&why))?;
     call.exists(format!(
         "the tab is open as session {}, and the line of --cmd is still on its way into it. A \
          second try can make a second tab",
@@ -384,7 +394,9 @@ fn type_then_answer(
     ));
     Ok(Reply::Later(Box::new(move |_| match written.recv() {
         Ok(true) => Ok(answer),
-        _ => Err("failed to write to terminal: the line of --cmd was not typed".to_owned()),
+        _ => Err(without(
+            "failed to write to terminal: nobody knows whether the line of --cmd was typed",
+        )),
     })))
 }
 
@@ -645,10 +657,12 @@ pub(crate) fn workspace_update(
         return rpc_workspace_update(shared, sessions, params).map(with_kinds);
     };
     let mut params = params.clone();
-    call.exists("the workspace was not changed");
+    call.nothing_yet("the workspace was not changed");
     Ok(Reply::Then(Box::new(move |_| {
         params["name"] = discover::real_name(&folder).into();
         Box::new(move |shared, sessions, call| {
+            // Taken away first: a time-out that still had it has set its flag.
+            call.exists("");
             if call.timed_out() {
                 return Err("the caller did not wait; the workspace was not changed".to_owned());
             }

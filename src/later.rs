@@ -87,8 +87,10 @@ pub(crate) fn answer(
                 let _ = reply.send(response(id, work(&gone)));
             });
             if let Err(error) = started {
-                // A text in the queue is not typed after this error.
+                // A text in the queue is not typed after this error. What the
+                // window did before it stays.
                 pending.call.gone.store(true, Ordering::SeqCst);
+                pending.call.is_in_doubt();
                 pending.send(Err(format!("cannot start a thread: {error}")));
             }
         }

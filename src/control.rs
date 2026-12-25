@@ -6,9 +6,10 @@
 //!
 //! - Request:  `{"id":1,"method":"workspace.list","params":{}}\n`
 //! - Response: `{"id":1,"ok":true,"result":{...}}\n`
-//!   or `{"id":1,"ok":false,"error":"..."}\n`
+//!   or `{"id":1,"ok":false,"error":"...","outcome":"not_done"}\n`
 
 use crate::awake::InWork;
+use crate::caller::{self, Outcome};
 use crate::names::APP;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
@@ -42,7 +43,10 @@ pub struct Limits {
 pub const LIMITS: Limits = Limits {
     window: REQUEST_TIMEOUT,
     still_waiting: Duration::from_secs(17),
-    caller: Duration::from_secs(17),
+    // The thread that writes the answer of the window can be late too: 55 ms of
+    // work took up to 19 s in a program that macOS held back (#318). And the
+    // shell of an agent often ends a command after 120 s.
+    caller: Duration::from_secs(60),
 };
 
 thread_local! {
@@ -122,6 +126,9 @@ pub struct ControlResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Of an error: whether the command can have been carried out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
 }
 
 impl ControlResponse {
@@ -131,6 +138,7 @@ impl ControlResponse {
             ok: true,
             result: Some(result),
             error: None,
+            outcome: None,
         }
     }
 
@@ -140,7 +148,13 @@ impl ControlResponse {
             ok: false,
             result: None,
             error: Some(error.into()),
+            outcome: Some(Outcome::NotDone),
         }
+    }
+
+    fn unless_known(mut self, outcome: Outcome) -> Self {
+        self.outcome = self.error.is_some().then_some(outcome);
+        self
     }
 }
 
@@ -155,19 +169,36 @@ pub struct ControlEnvelope {
 }
 
 /// What the caller and the one who carries out its command know of each other.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Call {
     /// The caller went away, or was told that it took too long.
     pub(crate) gone: Arc<AtomicBool>,
     begun: Arc<AtomicBool>,
     /// The caller was told that it took too long, and did not leave by itself.
     told: Arc<AtomicBool>,
-    /// What exists by now, for the error of a time-out.
-    note: Arc<Mutex<String>>,
+    /// What exists by now, for the error of a time-out, and whether that is
+    /// nothing of the command.
+    note: Arc<Mutex<(String, Outcome)>>,
+    /// An error of the command does not say that nothing was done.
+    in_doubt: Arc<AtomicBool>,
     /// Claude Code did not work in the last look before the message was sent.
     pub(crate) idle: Arc<AtomicBool>,
     /// Dropped when nobody has the call any more.
     work: Arc<OnceLock<InWork>>,
+}
+
+impl Default for Call {
+    fn default() -> Self {
+        Self {
+            gone: Arc::default(),
+            begun: Arc::default(),
+            told: Arc::default(),
+            note: Arc::new(Mutex::new((String::new(), Outcome::Unknown))),
+            in_doubt: Arc::default(),
+            idle: Arc::default(),
+            work: Arc::default(),
+        }
+    }
 }
 
 impl Call {
@@ -195,20 +226,47 @@ impl Call {
 
     /// Says what the error of a time-out has to say from now on.
     pub(crate) fn exists(&self, what: impl Into<String>) {
-        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = what.into();
+        self.note(what.into(), Outcome::Unknown);
+    }
+
+    /// The same, while the command has done nothing and will do nothing for a
+    /// caller that was told of the time-out.
+    pub(crate) fn nothing_yet(&self, what: impl Into<String>) {
+        self.note(what.into(), Outcome::NotDone);
+    }
+
+    fn note(&self, what: String, outcome: Outcome) {
+        *self.note.lock().unwrap_or_else(PoisonError::into_inner) = (what, outcome);
+    }
+
+    /// The command ends with an error, and it, or a part of it, can have been
+    /// carried out.
+    pub(crate) fn is_in_doubt(&self) {
+        self.in_doubt.store(true, Ordering::SeqCst);
+    }
+
+    fn outcome(&self) -> Outcome {
+        match self.in_doubt.load(Ordering::SeqCst) {
+            true => Outcome::Unknown,
+            false => Outcome::NotDone,
+        }
     }
 
     /// The error of a time-out. The flag is set first, so whoever reads it
     /// after this makes nothing that the text does not have.
-    fn time_out(&self, left: bool, nothing: &str) -> String {
+    fn time_out(&self, left: bool, nothing: &str) -> (String, Outcome) {
         let begun = self.give_up();
         if !left {
             self.told.store(true, Ordering::SeqCst);
         }
         let note = self.note.lock().unwrap_or_else(PoisonError::into_inner);
-        match note.is_empty() {
-            true => timed_out(begun, nothing),
-            false => format!("timed out waiting for {APP} UI; {note}"),
+        match (note.0.is_empty(), begun) {
+            (true, true) => (timed_out(true, nothing), Outcome::Unknown),
+            (true, false) => (timed_out(false, nothing), Outcome::NotDone),
+            (false, _) => (
+                format!("timed out waiting for {APP} UI; {}", note.0),
+                note.1,
+            ),
         }
     }
 
@@ -590,6 +648,7 @@ fn handle_client(
             "tab.send" | "msg.send" => "nothing was typed",
             _ => "nothing was done",
         };
+        let only_reads = caller::only_reads(&request.method, &request.params);
         let record = HANDED_ON
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -641,7 +700,7 @@ fn handle_client(
         let response = loop {
             let left = end.saturating_duration_since(Instant::now());
             match reply_rx.recv_timeout(left.min(LOOK_FOR_CALLER)) {
-                Ok(resp) => break resp,
+                Ok(resp) => break resp.unless_known(call.outcome()),
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {
                     if peer_closed(&stream) {
                         call.give_up();
@@ -649,7 +708,8 @@ fn handle_client(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    break ControlResponse::err(id, call.time_out(left_us, nothing));
+                    let (error, outcome) = call.time_out(left_us, nothing);
+                    break ControlResponse::err(id, error).unless_known(outcome);
                 }
                 // The window dropped it. The caller may have closed only its
                 // writing side, so it can still read this.
@@ -660,14 +720,20 @@ fn handle_client(
                     );
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break ControlResponse::err(
-                        id,
-                        concat!(crate::names::app!(), " UI is shutting down"),
-                    );
+                    let (what, outcome) = match call.give_up() {
+                        true => ("the command may have been carried out", Outcome::Unknown),
+                        false => (nothing, Outcome::NotDone),
+                    };
+                    let error = format!("{APP} UI is shutting down; {what}");
+                    break ControlResponse::err(id, error).unless_known(outcome);
                 }
             }
         };
 
+        let response = match only_reads {
+            true => response.unless_known(Outcome::NotDone),
+            false => response,
+        };
         if write_response(&stream, &response).is_err() {
             break;
         }
@@ -745,54 +811,7 @@ fn write_response(mut stream: &UnixStream, response: &ControlResponse) -> io::Re
 /// Sends a single RPC request over the Unix socket at `socket` and returns its
 /// `result` payload on success or the error string on failure.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let mut stream = crate::peer::connect(socket).map_err(|err| {
-        if crate::peer::refused(&err) {
-            return err.to_string();
-        }
-        format!(
-            "{APP} is not running (could not connect to {}: {err}). Launch {APP}.app first.",
-            socket.display()
-        )
-    })?;
-    if method != "tty.run" {
-        let _ = stream.set_read_timeout(Some(limits().caller));
-    }
-    let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
-
-    let req = ControlRequest {
-        id: Value::from(1u64),
-        method: method.to_owned(),
-        params,
-    };
-    let mut payload =
-        serde_json::to_vec(&req).map_err(|err| format!("failed to encode request: {err}"))?;
-    payload.push(b'\n');
-    stream
-        .write_all(&payload)
-        .and_then(|()| stream.flush())
-        .map_err(|err| format!("failed to write request to {}: {err}", socket.display()))?;
-
-    let mut reader = BufReader::new(&stream);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|err| format!("failed to read response from {}: {err}", socket.display()))?;
-    if n == 0 {
-        return Err(format!(
-            "control socket {} closed without a response",
-            socket.display()
-        ));
-    }
-
-    let resp: ControlResponse = serde_json::from_str(line.trim())
-        .map_err(|err| format!("invalid response JSON from {APP}: {err}"))?;
-    if resp.ok {
-        Ok(resp.result.unwrap_or(Value::Null))
-    } else {
-        Err(resp
-            .error
-            .unwrap_or_else(|| "unknown control error".to_owned()))
-    }
+    caller::ask(socket, method, params, &mut || {}).map_err(|failed| failed.to_string())
 }
 
 #[cfg(test)]
