@@ -313,20 +313,28 @@ fn a_quit_sends_the_last_layout() {
 }
 
 /// A restart of the window ends it in the middle of a wake. What else came with
-/// this wake is applied after the end has waited.
+/// this wake is applied after the end has waited, and is sent too. That the
+/// window waits for it is in `src/layouts_tests.rs`, with a clock of the test.
 #[test]
-fn what_changes_after_the_wait_of_a_quit_arrives_in_the_same_second() {
+fn what_changes_after_the_wait_of_a_quit_is_sent_too() {
     let mut app = App::open("quit-after");
     app.second_tab();
     app.settle();
-    app.daemon
-        .hold(&["save_layout"], Duration::from_millis(200));
     quit(&mut app);
+    let before = app.daemon.asked("save_layout", None);
     command(&mut app.harness, "[", true);
     // The window goes, and `rustermd` stays.
     drop(app.harness);
-    let layout = app.direct.status().expect("status").layout;
-    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+    let selected = || {
+        let layout = app.direct.status().expect("status").layout;
+        layout.expect("a layout").workspaces[0].selected
+    };
+    let end = Instant::now() + PATIENCE;
+    while selected() != 0 {
+        assert!(Instant::now() < end, "the last layout was not sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.daemon.asked("save_layout", None), before + 1);
 }
 
 /// Both waits of a window that ends, the one of the quit and the one when the
@@ -398,10 +406,10 @@ fn a_layout_that_did_not_arrive_is_sent_again_at_the_quit() {
     assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
 }
 
-/// The new `rustermd` has never seen the layout, also when it is the same as
-/// the one that the old one took.
+/// Another window has stopped `rustermd`, and a new one has started another. The
+/// tabs of this window are not there, and their numbers are used again.
 #[test]
-fn another_rustermd_gets_the_layout_at_the_quit() {
+fn another_rustermd_keeps_its_own_layout() {
     let mut app = App::open("quit-another");
     app.second_tab();
     let end = Instant::now() + PATIENCE;
@@ -410,6 +418,7 @@ fn another_rustermd_gets_the_layout_at_the_quit() {
         app.serve(Duration::from_millis(5));
     }
     app.settle();
+    let layout = app.direct.status().expect("status").layout;
     app.daemon.server.shutdown();
     while app.daemon.direct.exists() || !app.daemon.said_end() {
         assert!(Instant::now() < end, "the old rustermd is still there");
@@ -419,12 +428,43 @@ fn another_rustermd_gets_the_layout_at_the_quit() {
     let another = DaemonServer::start(&app.daemon.direct).expect("another");
     // The threads of the old one are in this process and would still answer.
     app.daemon.end_connections();
+    let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
+    let mut newer = layout.expect("a layout");
+    newer.workspaces[0].name = "of the new window".to_owned();
+    client.save_layout(newer.clone()).expect("saved");
+    let stored = || client.status().expect("status").layout;
+    // A click in the old window.
+    command(&mut app.harness, "[", true);
+    app.settle();
+    assert_eq!(stored().as_ref(), Some(&newer), "after a change");
+    // And its quit, with a change right before it.
+    command(&mut app.harness, "]", true);
     quit(&mut app);
     drop(app.harness);
-    let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
-    let layout = client.status().expect("status").layout;
-    assert_eq!(layout.expect("a layout").workspaces[0].selected, 1);
+    assert_eq!(stored().as_ref(), Some(&newer), "after the quit");
     another.shutdown();
+}
+
+/// The time before the window hears of it: its next connection is one to the
+/// new `rustermd`.
+#[test]
+fn another_rustermd_gets_no_layout_before_the_window_has_noticed_it() {
+    let mut app = App::open("quit-unnoticed");
+    app.second_tab();
+    app.settle();
+    let before = app.direct.status().expect("status").layout;
+    app.daemon.replace();
+    app.daemon.cut("save_layout", Cut::Before);
+    let asked = app.daemon.asked("save_layout", None);
+    command(&mut app.harness, "[", true);
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.asked("save_layout", None) == asked {
+        assert!(Instant::now() < end, "the layout was not sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    quit(&mut app);
+    drop(app.harness);
+    assert_eq!(app.direct.status().expect("status").layout, before);
 }
 
 #[test]

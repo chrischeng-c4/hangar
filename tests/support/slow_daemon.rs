@@ -23,6 +23,8 @@ struct Held {
     passed: HashMap<String, serde_json::Value>,
     /// `rustermd` said to a subscriber that it ends.
     said_end: bool,
+    /// Connections from now on belong to another process.
+    replaced: bool,
     /// The next request of this kind loses its connection.
     cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
@@ -126,6 +128,12 @@ impl SlowDaemon {
         self.held.0.lock().unwrap().said_end
     }
 
+    /// Who connects from now on greets another process. The subscription stays,
+    /// so the window has not noticed it.
+    pub fn replace(&self) {
+        self.held.0.lock().unwrap().replaced = true;
+    }
+
     /// Ends every connection, as a `rustermd` that has gone. A new one works.
     pub fn end_connections(&self) {
         let clients = std::mem::take(&mut self.held.0.lock().unwrap().clients);
@@ -172,7 +180,11 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
     };
     let mut requests = BufReader::new(client.try_clone().expect("clone"));
     let known = client.try_clone().expect("clone");
-    held.0.lock().unwrap().clients.push(known);
+    let replaced = {
+        let mut held = held.0.lock().unwrap();
+        held.clients.push(known);
+        held.replaced
+    };
     let mut answers = BufReader::new(server.try_clone().expect("clone"));
     let (mut to_client, mut to_server) = (client, server);
     let mut line = String::new();
@@ -198,7 +210,13 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         held.0.lock().unwrap().passed.insert(op.clone(), request);
         loop {
             line.clear();
-            if !answers.read_line(&mut line).is_ok_and(|count| count > 0)
+            let heard = answers.read_line(&mut line).is_ok_and(|count| count > 0);
+            if heard && replaced && op == "hello" {
+                let mut hello: serde_json::Value = serde_json::from_str(&line).expect("json");
+                hello["daemon_pid"] = (std::process::id() + 1).into();
+                line = format!("{hello}\n");
+            }
+            if !heard
                 || cut == Some(Cut::After)
                 || to_client.write_all(line.as_bytes()).is_err()
                 || cut == Some(Cut::Behind)
