@@ -3695,4 +3695,19 @@ mod tests {
         assert_eq!(Mac.start(200_001), None);
         assert_eq!(TABLES.with(std::cell::Cell::get), before);
     }
+
+    #[test]
+    fn a_merge_takes_the_effort_of_the_newer_tab() {
+        let tab = |efforts: &str| -> SavedTab {
+            let text =
+                format!(r#"{{"folder":null,"claude_session_id":"x","claude_efforts":{efforts}}}"#);
+            serde_json::from_str(&text).unwrap()
+        };
+        for (newer, level) in [(false, "low"), (true, "max")] {
+            let mut mine = tab(r#"{"x":"low"}"#);
+            merge_tab(&mut mine, &tab(r#"{"x":"max","y":"high"}"#), newer);
+            assert_eq!(mine.claude_efforts["x"], level);
+            assert_eq!(mine.claude_efforts["y"], "high");
+        }
+    }
 }

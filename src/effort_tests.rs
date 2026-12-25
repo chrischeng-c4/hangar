@@ -65,6 +65,11 @@ fn answer(effort: Option<&str>) -> Answer {
     }
 }
 
+thread_local! {
+    /// The answer came after the first look at the conversation.
+    static FRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What the reader found for the tab, and what is kept after it.
 fn noted(app: &mut Rusterm, record: Option<Record>, answer: Option<Answer>) {
     let tab_id = app.workspaces[0].sessions[0].tab_id.clone();
@@ -72,6 +77,7 @@ fn noted(app: &mut Rusterm, record: Option<Record>, answer: Option<Answer>) {
         session_id: ID.to_owned(),
         record,
         answer,
+        fresh: FRESH.get(),
         totals: None,
     };
     app.context = [(tab_id, usage)].into();
@@ -175,4 +181,26 @@ fn tabs_of_every_workspace_are_read_and_only_the_inspected_one_in_full() {
     let ids: Vec<&str> = wants.iter().map(|want| want.session_id.as_str()).collect();
     assert_eq!(ids, [ID, OTHER]);
     assert!(!wants[1].inspected);
+    let shown: Vec<bool> = wants.iter().map(|want| want.shown).collect();
+    assert_eq!(shown, [true, false]);
+}
+
+/// Without a record the file holds the answer from before `/effort` until the
+/// next one comes. That old one fills an empty place and nothing else.
+#[test]
+fn an_answer_that_was_there_before_does_not_change_a_kept_level() {
+    let mut app = running();
+    noted(&mut app, None, Some(answer(Some("high"))));
+    assert_eq!(kept(&app), map(&[(ID, "high")]), "an empty place is filled");
+    app.workspaces[0].sessions[0].efforts = map(&[(ID, "low")]);
+    for old in [answer(Some("high")), answer(None)] {
+        noted(&mut app, None, Some(old));
+        assert_eq!(kept(&app), map(&[(ID, "low")]));
+    }
+    FRESH.set(true);
+    noted(&mut app, None, Some(answer(Some("medium"))));
+    assert_eq!(kept(&app), map(&[(ID, "medium")]));
+    noted(&mut app, None, Some(answer(None)));
+    assert_eq!(kept(&app), map(&[]), "a new answer without one");
+    FRESH.set(false);
 }

@@ -176,6 +176,26 @@ fn a_reopened_tab_does_not_resume_a_conversation_that_is_open() {
 }
 
 #[test]
+fn a_reopened_tab_keeps_the_effort_of_its_conversation() {
+    let mut closed = tab("closed", "y");
+    closed.efforts.insert("y".to_owned(), "max".to_owned());
+    let mut shown = rusterm(vec![tab("a", "x")]);
+    shown.closed_tabs.push(ClosedTab {
+        workspace_name: "home".to_owned(),
+        workspace_folder: None,
+        tab_index: 1,
+        session: closed,
+        closed_at: Instant::now(),
+    });
+    let (_harness, state, sessions) = open(shown);
+    reopen_closed_tab_now(state, &Some(sessions)).unwrap();
+    let kept = state
+        .0
+        .with(|h| h.workspaces[0].sessions[1].efforts.clone());
+    assert_eq!(kept.get("y").map(String::as_str), Some("max"));
+}
+
+#[test]
 fn a_conversation_that_the_user_resumed_by_hand_is_in_the_tab() {
     let info = |id: &str, from: Option<&str>| crate::claude_session::ClaudeSessionInfo {
         id: id.to_owned(),

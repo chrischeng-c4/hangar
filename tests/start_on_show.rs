@@ -602,6 +602,26 @@ fn a_tab_that_still_runs_is_attached_and_the_others_do_not_start() {
     assert_eq!(desk.typed(3), Desk::resumed(3));
 }
 
+/// A window that finds the shell of a tab in `rustermd` keeps what the file
+/// has of the effort.
+#[test]
+fn a_tab_that_is_attached_keeps_its_effort() {
+    let mut state = one_workspace(2, 0);
+    let efforts = json!({ conversation(1): "medium" });
+    state["workspaces"][0]["tabs"][1]["claude_efforts"] = efforts.clone();
+    let mut desk = Desk::open(&state);
+    desk.wait("the resume", |d| d.typed(1).contains("--effort medium"));
+    desk.quit();
+    desk.start_window();
+    // A change, so that the file is written anew.
+    let pin = json!({ "session_id": tab_id(1) });
+    desk.call("tab.pin", pin).unwrap();
+    let saved = desk.quit();
+    let tab = &saved["workspaces"][0]["tabs"][0];
+    assert_eq!(tab["pinned"], true, "{saved}");
+    assert_eq!(tab["claude_efforts"], efforts);
+}
+
 // ----- the first look -------------------------------------------------------------
 
 /// The first look at a tab and a text to one that is not started resume with

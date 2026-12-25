@@ -862,6 +862,9 @@ pub(crate) struct Want {
     pub projects: PathBuf,
     /// The Inspector shows it: only then its conversation file is read.
     pub inspected: bool,
+    /// Its workspace is shown. Of another one only what a resume needs is
+    /// reported.
+    pub shown: bool,
 }
 
 /// What was read for a tab.
@@ -870,6 +873,8 @@ pub(crate) struct Usage {
     pub session_id: String,
     pub record: Option<Record>,
     pub answer: Option<Answer>,
+    /// The answer came after the reader began to read the conversation file.
+    pub fresh: bool,
     pub totals: Option<Totals>,
 }
 
@@ -1044,6 +1049,7 @@ fn work(
                     session_id: want.session_id.clone(),
                     record: data_dir.and_then(|data| read_record(data, &want.tab_id)),
                     answer: None,
+                    fresh: false,
                     totals: None,
                 };
                 if want.inspected {

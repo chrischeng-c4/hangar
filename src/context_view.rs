@@ -200,6 +200,7 @@ pub(crate) fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
                 session_id: session.claude_session_id.clone()?,
                 projects: binding.config(home).join("projects"),
                 inspected: inspected == Some(&session.tab_id),
+                shown: true,
             })
         })
         .collect()
