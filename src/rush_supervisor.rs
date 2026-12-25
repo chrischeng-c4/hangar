@@ -13,6 +13,18 @@ const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// How many waits are shorter than [`COMPARE`]: 2, 4, 8 and 16 s.
 const SHORT_WAITS: u32 = 4;
 
+/// The time. A test puts it ahead with [`AHEAD`] in place of waiting.
+fn now() -> Instant {
+    #[cfg(test)]
+    return Instant::now() + AHEAD.get();
+    #[cfg(not(test))]
+    Instant::now()
+}
+#[cfg(test)]
+thread_local! {
+    static AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 #[derive(Default)]
 pub(super) struct Supervisor {
     pub(super) active_id: String,
@@ -90,7 +102,7 @@ impl Supervisor {
         }
         if self.failed
             || (s.build["build_id"] == self.active_id.as_str()
-                && self.check.is_some_and(|t| t.elapsed() < self.wait))
+                && self.check.is_some_and(|t| now() < t + self.wait))
         {
             return self.state.clone();
         }
@@ -100,7 +112,7 @@ impl Supervisor {
             self.late = 0;
         }
         self.active_id = id.into();
-        self.check = Some(Instant::now());
+        self.check = Some(now());
         match self.check_build(dir, program, s) {
             Ok(state) => {
                 self.state = state.into();
@@ -191,6 +203,10 @@ impl Supervisor {
         Ok(if restored { "Mismatch" } else { "Unavailable" })
     }
 }
+#[cfg(test)]
+#[path = "rush_handover_tests.rs"]
+mod handover_tests;
+
 #[cfg(test)]
 #[test]
 fn legacy_never_shuts_down() {

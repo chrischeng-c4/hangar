@@ -578,7 +578,7 @@ fn open_file(path: &Path) -> io::Result<File> {
 
 /// Whether a daemon holds the lock of `dir`. What cannot be tried counts as
 /// held.
-fn locked(dir: &Path) -> bool {
+pub(crate) fn locked(dir: &Path) -> bool {
     let file = match open_file(&dir.join("daemon.lock")) {
         Ok(file) => file,
         Err(error) => return error.kind() != io::ErrorKind::NotFound,
