@@ -60,7 +60,31 @@ rusterm msg send 12 'Check the API tests and report the failures.' --json
 rusterm msg history --session 12 --limit 5 --json
 ```
 
-Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished. After a time-out, read the error before you try again: with "it may still be carried out" the text can still arrive, and a second try can send it twice.
+Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished.
+
+## When you do not know whether a command was carried out
+
+On a busy Mac an answer can be late or missing although the command was carried out. Check the exit code of every command that changes something:
+
+- `0`: carried out. With `--json` stdout has the result. After `msg send`, read the `status` of each delivery as well.
+- `1`: not carried out, and the error says why and what is left. `2`: the command line was wrong.
+- `3`: **not known.** With `--json` stdout has `{"outcome": "unknown", "error": "..."}`. An MCP tool returns an error with `outcome` `unknown`.
+
+After `3`, never send the same command again at once: it can open a second tab or type a text twice. Wait some seconds, look, and try again only when it is clear that nothing happened.
+
+```sh
+rusterm tab list --json
+rusterm msg history --session 12 --limit 5 --json
+rusterm tab read 12 --lines 20 --json
+```
+
+- After `tab open`, look for the folder in `tab list`. With `--worktree`, git can still be at work: `git worktree list` shows it, and `tab open --reuse` with the same worktree takes the tab that is there.
+- After `msg send`, look for the message in `msg history`. A message that is still on its way is not in it, so look at the tab too.
+- After `tab send`, read the tab. When you still cannot tell, tell your user and do not send it again.
+
+A command that only reads can always be asked again.
+
+## When a message was not sent
 
 Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
 

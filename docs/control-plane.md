@@ -17,7 +17,7 @@ When Rusterm starts a live window, `src/control.rs` (`ControlServer`) binds a ne
   - Removed cleanly on `Drop` only if `(st_dev, st_ino)` matches the socket bound by that process.
 - **Framing & limits**:
   - Newline-delimited JSON: one request per line, one response per line.
-  - Requests are limited to 1 MiB and 32 concurrent client threads. Ordinary requests time out after 15 seconds; the error says whether nothing was done or whether the command may still be carried out. The `rusterm` command and the MCP tools wait 2 seconds longer, so that this error reaches them. Keep the connection open until the answer: what a caller has given up is not begun any more. A caller that closes only its writing side counts as gone too, although it can still read the answer. For `tab.send` and `msg.send` the error says "nothing was typed": a tab without a shell can have been started for them. For `tab.open`, `workspace.create`, `tab.reopen` and the last `tab.close` of a workspace the error names what exists by then (a worktree, a tab), because a second try can make a second tab; see [window-and-rustermd.md](window-and-rustermd.md#commands-that-start-a-shell-or-make-a-worktree). `tty.run` keeps its connection open for the lifetime of the interactive command.
+  - Requests are limited to 1 MiB and 32 concurrent client threads. Ordinary requests time out after 15 seconds; the error says whether nothing was done or whether the command may still be carried out. The `rusterm` command and the MCP tools wait longer than that, 60 seconds in all, so that this error reaches them; see [carried out, not carried out, not known](#carried-out-not-carried-out-not-known). Keep the connection open until the answer: what a caller has given up is not begun any more. A caller that closes only its writing side counts as gone too, although it can still read the answer. For `tab.send` and `msg.send` the error says "nothing was typed": a tab without a shell can have been started for them. For `tab.open`, `workspace.create`, `tab.reopen` and the last `tab.close` of a workspace the error names what exists by then (a worktree, a tab), because a second try can make a second tab; see [window-and-rustermd.md](window-and-rustermd.md#commands-that-start-a-shell-or-make-a-worktree). `tty.run` keeps its connection open for the lifetime of the interactive command.
 - **Auto-injected session environment (`src/sessions.rs`)**:
   Every tab spawned by Rusterm automatically receives:
   - `RUSTERM_PROFILE_ID` identifies the owner. `RUSTERM_AUTH_SOURCE` is `native`, `oauth` or `api_key`. Neither variable contains credentials.
@@ -68,8 +68,39 @@ Success response:
 
 Error response:
 ```json
-{"id":1,"ok":false,"error":"session 99 not found"}
+{"id":1,"ok":false,"error":"session 99 not found","outcome":"not_done"}
 ```
+
+`outcome` is `not_done` or `unknown`, see the next section. It is new (#354): a window from before it does not send it, and an older client does not read it.
+
+### Carried out, not carried out, not known
+
+An answer can be missing although the command was carried out: the window or the Mac is busy, the window ends, or the connection is lost. A caller that takes this for a failure and sends again opens a second tab or types a text twice (#354). So there are three cases, and a script can tell them apart:
+
+| Case | Exit code | `--json`, on stdout | stderr | MCP tool |
+|---|---|---|---|---|
+| Carried out | 0 | the result | nothing | the result, `isError: false` |
+| Not carried out | 1, or 2 for a command line that is wrong | nothing | `error: …` | `isError: true`, `structuredContent.outcome` is `not_done` |
+| Not known | 3 | `{"outcome": "unknown", "error": "…"}` | `error: …`, and how to look | `isError: true`, `structuredContent.outcome` is `unknown` |
+
+`structuredContent` also has the text as `error`. Before #354 the case "not known" was exit code 1 without output on stdout; the rest is as it was.
+
+**Not known** means: look before you send it again. It is one of these:
+
+- There was no answer in time, the connection ended before the answer, or the answer cannot be read.
+- The window says that it took too long and that the command may still be carried out, or what exists by then, such as a worktree or a tab.
+- The window says that a part of the text may have arrived, or that a message may have been sent.
+- `tab open` made the tab, but the line of `--cmd` may not have been typed.
+
+**Not carried out** does not mean that nothing is there. The error says what is left, for example a message that stands in the input box without Enter.
+
+- A command that only reads (`profile list`, `ws list`, `ws discover`, `tab list`, `tab closed`, `tab status`, `tab read`, `tab wait`, `msg history`, and `config auto-nudge` without a value) can always be asked again. Without an answer it ends with 1, and the text says so.
+- `msg send` ends with 0 when the window answered, also when a delivery has the status `failed`, as before. A delivery that may have arrived all the same also has `"outcome": "unknown"`.
+- `wt new` has the same codes ([new-work.md](new-work.md#when-it-returns)). `restart` has its own ([restart-window.md](restart-window.md)). `tty` returns the code of the program, and 125 for each error of its own, also when the connection is lost.
+
+**Why 60 seconds.** The window gives up after 15 seconds. That answer is written by the thread of the connection and does not need the thread of the window. But on a busy Mac that thread is late too: for 55 ms of work a program that macOS held back needed up to 19 s (#318). The old limit left 2 seconds for it. 60 seconds leave 45, more than twice the longest time seen. It is not longer because the shell tool of an agent often ends a command after 120 seconds, and then nobody reads the text at all. The limit counts from the moment the request is sent, however many pieces the answer comes in.
+
+**Different versions.** A new command line with an older window knows the case from the text of the error. An older command line with a new window ignores `outcome` and ends with 1, as before.
 
 ## 2. JSON-RPC Method Reference (29 Methods)
 
@@ -156,7 +187,7 @@ When `tab.open` receives `worktree`:
    - If the local branch exists, runs `git worktree add -- <wt_path> <branch>`.
    - Otherwise runs `git worktree add -b <branch> -- <wt_path> [base]`.
 
-git has 60 s for all its calls in one command, with its hooks and with the wait for another worktree of the same repository. The caller hears after 15 s that git still works. A worktree that git has not finished is refused, see [new-work.md](new-work.md#a-worktree-that-is-not-complete).
+git has 60 s for all its calls in one command, with its hooks and with the wait for another worktree of the same repository. The caller hears after 15 s that git still works; that is the case "not known". A worktree that git has not finished is refused, see [new-work.md](new-work.md#a-worktree-that-is-not-complete).
 
 ### New work (`wt new`)
 
