@@ -52,6 +52,7 @@ Rusterm 透過 Profile 專用的 `claude` 啟動器檢查登入來源，來源�
 - `src/sort.rs`：共用排序模式（`Manual` / `Status` / `Name` / `Recent`）、狀態緊急度排名與零依賴自然數排序 `natural_cmp`。
 - `src/store.rs`：重新啟動後要保留的內容，寫進檔案與讀回。
 - `src/sessions.rs`：每個分頁背後的終端機：開啟、軟關閉（60 秒活體寬限期與背景到期收割）、立即復原、強制關閉、哪一個在畫面上。
+- `src/layouts.rs`：把分頁版面交給 `rustermd` 留給下一個視窗，以及視窗結束時最後一秒的計時。
 - `src/dialog.rs`：「New workspace」、「Workspace settings」、關閉確認與 `⌘⌥T` Quick Tab Picker 對話框。
 - `src/new_workspace.rs`：對話框狀態與非同步資料夾列舉／驗證（在獨立 thread 執行）。
 - `src/discover.rs`：零子行程 workspace 結構探索（`repo` / `group` / `folder`）與 sibling git worktree（Grouped 或 Alongside）建立。

@@ -23,6 +23,7 @@ use crate::daemon::{DaemonLayout, DaemonPush, DaemonRequest, SessionInfo, SpawnS
 use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
+use crate::layouts::{LastWords, Layouts};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
@@ -37,8 +38,6 @@ use crate::{
 
 /// Default grace period during which a closed tab's PTY stays alive for instant revival.
 pub const DEFAULT_UNDO_GRACE: Duration = Duration::from_secs(60);
-/// How long a window that closes waits for a late `rustermd`.
-const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Maximum number of recently closed tabs kept in the reopen stack.
 pub const MAX_CLOSED_TABS: usize = 20;
@@ -117,7 +116,7 @@ fn parse_picked_path(raw: &str) -> Option<PathBuf> {
 /// detaches cleanly without sending SIGHUP.
 impl Drop for Sessions {
     fn drop(&mut self) {
-        self.flush();
+        self.flush_rest();
         let live = if self.daemon.is_some() {
             // Only ordinary tabs can detach. A pending TTY belongs to this
             // window and its waiting control connection.
@@ -142,10 +141,11 @@ impl Drop for Sessions {
 
 const TABS: &str = "the state of the tabs is not in";
 
-/// A `rustermd` that is gone needs neither the layout nor the switches. `lost`
-/// begins the line that says why another one did not get it.
-fn tell(client: &DaemonClient, value: &DaemonRequest, lost: &str) {
-    if let Err(error) = client.tell(value) {
+/// Tells the `rustermd` that is the process `pid`. Another one has other tabs
+/// with the same numbers and is told nothing, and one that is gone needs no
+/// switches. `lost` begins the line that says why the right one did not get it.
+fn tell(client: &DaemonClient, pid: u32, value: &DaemonRequest, lost: &str) {
+    if let Err(error) = client.tell_only(pid, value) {
         if !crate::window_transport::daemon_gone(&error) {
             eprintln!("{CLI}: {lost} {DAEMON}: {error}");
         }
@@ -161,7 +161,7 @@ struct Switches {
 
 impl Switches {
     /// Each one is answered with [`Answer::Switched`].
-    fn new(client: Arc<DaemonClient>, answered: Sender<Answer>) -> Self {
+    fn new(client: Arc<DaemonClient>, pid: u32, answered: Sender<Answer>) -> Self {
         let waiting: Arc<Mutex<Vec<(u64, DaemonRequest)>>> = Arc::default();
         let all = Arc::clone(&waiting);
         let worker = Newest::new(move |()| loop {
@@ -171,7 +171,7 @@ impl Switches {
             }
             let (number, next) = waiting.remove(0);
             drop(waiting);
-            tell(&client, &next, "a telemetry switch did not reach");
+            tell(&client, pid, &next, "a telemetry switch did not reach");
             answered.send(Answer::Switched(number));
         });
         Self { waiting, worker }
@@ -211,7 +211,7 @@ struct DaemonRuntime {
     daemon_pid: u32,
     /// What `rustermd` is told of the tabs. Only the newest counts, and the
     /// thread that draws does not wait for it.
-    layouts: Newest<DaemonLayout>,
+    layouts: Layouts,
     nudges: Newest<(bool, Vec<(SessionId, bool)>)>,
     switches: Switches,
 }
@@ -240,8 +240,8 @@ pub(crate) struct Sessions {
     parked: RefCell<BTreeMap<SessionId, (Tab, Instant)>>,
     /// Closed tabs of which `rustermd` may not have heard yet.
     closing: RefCell<Vec<Rc<Live>>>,
-    /// [`Self::flush`] was called.
-    flushed: Cell<bool>,
+    /// When the wait of [`Self::flush`] is over.
+    pub(crate) last_words: LastWords,
     /// Grace period before a soft-closed tab's PTY is reaped.
     undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
@@ -574,18 +574,17 @@ impl Sessions {
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
-                switches: Switches::new(Arc::clone(&client), answered.clone()),
+                switches: Switches::new(Arc::clone(&client), daemon_pid, answered.clone()),
                 client,
                 readers,
                 _subscription: sub,
                 daemon_pid,
-                layouts: Newest::new(move |layout| {
-                    tell(&layout_client, &DaemonRequest::SaveLayout { layout }, TABS);
-                }),
+                layouts: Layouts::new(layout_client, daemon_pid),
                 nudges: Newest::new(move |(global, sessions)| {
                     let global = Some(global);
                     tell(
                         &nudge_client,
+                        daemon_pid,
                         &DaemonRequest::SetAutoNudge { global, sessions },
                         TABS,
                     );
@@ -612,7 +611,7 @@ impl Sessions {
             tabs: RefCell::default(),
             parked: RefCell::default(),
             closing: RefCell::default(),
-            flushed: Cell::new(false),
+            last_words: LastWords::default(),
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
             launch: Arc::new(launch),
@@ -728,17 +727,20 @@ impl Sessions {
         }
     }
 
-    /// Keeps the layout in `rustermd` for the next window. Returns at once.
+    /// Keeps the layout in `rustermd` for the next window, if it does not have
+    /// it yet. Another `rustermd` does not have these tabs, and keeps its own.
+    /// Returns at once.
     pub fn save_daemon_layout(&self, layout: DaemonLayout) {
-        if let Some(daemon) = &self.daemon {
+        if let Some(daemon) = self.daemon.as_ref().filter(|d| !d.readers.ended()) {
             daemon.layouts.ask(layout);
         }
     }
 
     /// Syncs the resolved per-session Auto-Ask enabled state to `rustermd`.
+    /// Another one has other tabs with these numbers, and Auto-Ask types.
     /// Returns at once.
     pub fn sync_auto_nudge(&self, global: bool, sessions: Vec<(SessionId, bool)>) {
-        if let Some(daemon) = &self.daemon {
+        if let Some(daemon) = self.daemon.as_ref().filter(|d| !d.readers.ended()) {
             daemon.nudges.ask((global, sessions));
         }
     }
@@ -874,15 +876,19 @@ impl Sessions {
             .count()
     }
 
-    /// The window is about to end: waits once until `rustermd` has what was
-    /// typed, the tabs that were closed and the last layout, for
-    /// [`LAST_WORDS`] at the most.
+    /// The window is about to end: waits until `rustermd` has what was typed,
+    /// the tabs that were closed and the last layout, for [`LastWords`] at the
+    /// most.
     pub(crate) fn flush(&self) {
+        self.last_words.begin(Instant::now());
+        self.flush_rest();
+    }
+
+    /// Waits for what came after [`Self::flush`], but only until the time of
+    /// that wait is over. Without one it waits as long as that.
+    pub(crate) fn flush_rest(&self) {
         let Some(daemon) = &self.daemon else { return };
-        if self.flushed.replace(true) {
-            return;
-        }
-        let end = Instant::now() + LAST_WORDS;
+        let end = self.last_words.end(Instant::now());
         for live in self.all_live().iter().chain(&self.all_parked_live()) {
             live.transport().flush(end);
         }

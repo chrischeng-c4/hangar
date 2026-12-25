@@ -162,7 +162,12 @@ fn answering() -> (RpcConn, Sender<Vec<u8>>) {
     });
     let writer = here.try_clone().unwrap();
     let reader = BufReader::new(here);
-    (RpcConn { reader, writer }, answers)
+    let conn = RpcConn {
+        reader,
+        writer,
+        pid: None,
+    };
+    (conn, answers)
 }
 
 /// Asks as the queue of a tab does, and gives up at the time limit.

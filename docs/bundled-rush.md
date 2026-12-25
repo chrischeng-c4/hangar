@@ -43,7 +43,7 @@
 
 1. 目前的副本是另一個 commit：上一版就是它（包含 A → B → A）。
 2. 目前的副本是同一個 commit、不同簽章：沿用它的上一版。
-3. 還沒有上一版：取 `~/.local/bin/rush` 或 `~/.local/bin/rush.previous` 中，回報的 commit 與新版不同的那一個。無法回報 commit 的檔案不採用。上次複製中斷時也走這一步。
+3. 還沒有上一版：取 `~/.local/bin/rush` 或 `~/.local/bin/rush.previous` 中，回報的 commit 與新版不同的那一個。無法回報 commit 的檔案不採用。依序詢問，輪到的那一個沒有及時回答時，這次不寫 `rush.previous`，也不改用較舊的那一個，下次啟動再問一次（#338）。上次複製中斷時也走這一步。
 
 找不到相符的上一版時，面板顯示 Restart required，舊 daemon 照常工作，不會停止或失敗。
 

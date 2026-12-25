@@ -6,7 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{rush_bridge, terminal};
+use crate::rush_bridge::{self, TelemetrySnapshot};
+use crate::terminal;
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub(crate) struct Version<'a> {
@@ -59,19 +60,73 @@ pub(crate) fn components(rush: Option<&str>) -> [(&'static str, Version<'_>); 3]
     ]
 }
 
-/// Use the same shell resolution as new tabs. Never run a login fallback,
-/// another shell or the rush-agent shim (its argument would be a command).
-pub(crate) fn rush_version() -> Option<String> {
-    let shell = terminal::default_shell().ok()?;
-    if shell.fallback
-        || !shell.program.is_absolute()
-        || !rush_bridge::is_rush_program(&shell.program)
-        || shell.program.ends_with("rush-agent")
-    {
-        return None;
+/// What Settings knows of the Rush that new tabs run.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum Rush {
+    /// It was not asked, or did not answer in time. This says nothing about it.
+    #[default]
+    NoAnswer,
+    /// It is being asked.
+    Asking,
+    /// Its version, or `None` when there is no Rush that says one.
+    Says(Option<String>),
+}
+
+impl Rush {
+    /// What stands in the place of its version.
+    pub(crate) fn version(&self) -> Option<&str> {
+        match self {
+            Self::NoAnswer => None,
+            Self::Asking => Some("Checking…"),
+            Self::Says(version) => version.as_deref(),
+        }
     }
 
-    probe(&shell.program)
+    /// Only an answer can say this.
+    fn is_other_than(&self, commit: &str) -> bool {
+        let Self::Says(version) = self else {
+            return false;
+        };
+        let found = version.as_deref().and_then(|v| v.split_once('@'));
+        found.is_none_or(|(_, found)| found != commit)
+    }
+}
+
+/// The state of the Rush daemon in Settings. `expected` is the commit that the
+/// app was built for.
+pub(crate) fn rush_state<'a>(
+    daemon: Option<&'a TelemetrySnapshot>,
+    rush: &Rush,
+    expected: Option<&str>,
+) -> &'a str {
+    match daemon {
+        None => "Unavailable",
+        Some(daemon) if daemon.sync_state.is_empty() => {
+            concat!("Restart required · ", crate::names::daemon!())
+        }
+        Some(_) if expected.is_some_and(|commit| rush.is_other_than(commit)) => "Mismatch",
+        Some(daemon) => &daemon.sync_state,
+    }
+}
+
+/// Asks the Rush that new tabs run.
+pub(crate) fn rush() -> Rush {
+    rush_program().map_or(Rush::Says(None), |program| ask_rush(&program))
+}
+
+fn ask_rush(program: &std::path::Path) -> Rush {
+    ask(program).map_or_else(|Late| Rush::NoAnswer, Rush::Says)
+}
+
+/// Use the same shell resolution as new tabs. Never run a login fallback,
+/// another shell or the rush-agent shim (its argument would be a command).
+fn rush_program() -> Option<std::path::PathBuf> {
+    let shell = terminal::default_shell().ok()?;
+    let runs = !shell.fallback
+        && shell.program.is_absolute()
+        && rush_bridge::is_rush_program(&shell.program)
+        && !shell.program.ends_with("rush-agent");
+    runs.then_some(shell.program)
 }
 /// A program did not answer in time. This says nothing about its version.
 #[derive(Debug, PartialEq, Eq)]
@@ -130,6 +185,7 @@ fn version_of(line: &str) -> Option<String> {
 }
 /// The commit that the rush at `path` reports, with `-dirty` when it was built
 /// from changed files.
+#[cfg(test)]
 pub(crate) fn revision(path: &std::path::Path) -> Option<String> {
     ask_revision(path).ok().flatten()
 }
@@ -231,7 +287,7 @@ pub(crate) fn rush_for_query_with(
 /// [`SKIP_RUSH_ENV`]; the installed-build probe always does.
 pub(crate) fn rush_for_query() -> Option<String> {
     let skip = std::env::var_os(SKIP_RUSH_ENV).is_some_and(|v| !v.is_empty());
-    rush_for_query_with(skip, rush_version)
+    rush_for_query_with(skip, || probe(&rush_program()?))
 }
 
 /// The JSON of `rusterm --version --json`: the build and the rustermd protocol.
@@ -374,7 +430,12 @@ mod revision_tests {
              echo '{{\"version\":\"0.9.0\",\"git_sha\":\"{commit}\",\"dirty\":false}}'\n\
              else\n  echo 'rush 0.9.0'\nfi\n{after}\n"
         );
-        std::fs::write(&path, script).unwrap();
+        // Another program writes it. A file that this process has open for
+        // writing can be open in a program of another test too, and is not run.
+        let text = dir.join("text");
+        std::fs::write(&text, script).unwrap();
+        let copied = Command::new("/bin/cp").arg(&text).arg(&path).status();
+        assert!(copied.unwrap().success());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -397,6 +458,57 @@ mod revision_tests {
         let path = rush("stuck", "exec sleep 5", "");
         assert_eq!(ask_revision(&path), Err(Late));
         assert_eq!(ask_revision(&path.with_extension("gone")), Ok(None));
+    }
+
+    /// The state in Settings for an app that was built for the commit `c` * 40,
+    /// and whose daemon was found to be of that commit.
+    fn shown(rush: &Rush) -> String {
+        let daemon = TelemetrySnapshot {
+            sync_state: "Synced".into(),
+            ..Default::default()
+        };
+        rush_state(Some(&daemon), rush, Some(&"c".repeat(40))).to_owned()
+    }
+
+    #[test]
+    fn settings_shows_the_known_state_for_a_rush_that_is_late_twice() {
+        // It never answers, so the second question is late too.
+        let late = ask_rush(&rush("late-twice", "exec sleep 5", ""));
+        assert_eq!(shown(&late), "Synced");
+        assert_eq!(late.version(), None, "the line of Rush says unavailable");
+    }
+
+    #[test]
+    fn settings_shows_the_known_state_while_rush_is_asked_and_when_nobody_asked() {
+        assert_eq!(shown(&Rush::Asking), "Synced");
+        assert_eq!(shown(&Rush::default()), "Synced");
+        assert_eq!(Rush::Asking.version(), Some("Checking…"));
+    }
+
+    #[test]
+    fn settings_shows_a_mismatch_for_a_rush_that_is_not_the_expected_one() {
+        TEST_LIMIT.set(Some(Duration::from_secs(60)));
+        let path = rush("in-time", "", "");
+        assert_eq!(shown(&ask_rush(&path)), "Synced");
+        let gone = ask_rush(&path.with_extension("gone"));
+        assert_eq!(shown(&gone), "Mismatch", "there is no rush");
+        for version in ["0.9.0".to_owned(), format!("0.9.0@{}", "d".repeat(40))] {
+            assert_eq!(shown(&Rush::Says(Some(version))), "Mismatch");
+        }
+    }
+
+    #[test]
+    fn settings_shows_a_daemon_that_is_not_there_or_too_old_before_the_rush() {
+        let commit = "c".repeat(40);
+        let state = |daemon| rush_state(daemon, &Rush::Says(None), Some(&commit)).to_owned();
+        assert_eq!(state(None), "Unavailable");
+        let old = TelemetrySnapshot::default();
+        assert_eq!(state(Some(&old)), "Restart required · rustermd");
+        // An app that was built for no commit compares nothing.
+        let mut daemon = old;
+        daemon.sync_state = "Update pending".into();
+        let shown = rush_state(Some(&daemon), &Rush::Says(None), None);
+        assert_eq!(shown, "Update pending");
     }
 
     /// Any program that the app starts at the same moment on another thread can

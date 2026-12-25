@@ -705,7 +705,7 @@ fn the_copies_of_the_app_hand_the_daemon_over_and_back() {
         let bytes = fs::read(stand_in(&dir, name)).unwrap();
         let commit = name.repeat(40);
         let bin = dir.join("bin");
-        crate::app_rush::install_bytes(&bytes, &bin, &commit, None, &revision).unwrap()
+        crate::app_rush::install_bytes(&bytes, &bin, &commit, None, &ask_revision).unwrap()
     };
     let status = || fetch_status(&runtime).unwrap();
     assert!(start(&runtime, &copy("a"), &"a".repeat(40), false));
