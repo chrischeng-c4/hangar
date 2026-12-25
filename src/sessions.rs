@@ -19,9 +19,7 @@ use crate::claude_scan::{shells_of, ScanLoop, ScanOutcome, Shells};
 use crate::claude_tab;
 use crate::control::ControlServer;
 use crate::copies::Copies;
-use crate::daemon::{
-    DaemonLayout, DaemonPush, DaemonRequest, DaemonStatus, SessionInfo, SpawnSessionRequest,
-};
+use crate::daemon::{DaemonLayout, DaemonPush, DaemonRequest, SessionInfo, SpawnSessionRequest};
 use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
@@ -513,7 +511,8 @@ impl Sessions {
         telemetry: Sender<TelemetrySnapshot>,
         sys_metrics_tx: Sender<SystemMetrics>,
         before_read: BeforeRead,
-        daemon_client: Option<Arc<DaemonClient>>,
+        // With the process that it is.
+        daemon_client: Option<(Arc<DaemonClient>, u32)>,
     ) -> Self {
         // As [`Self::home`], for the threads.
         let home = std::env::var_os("HOME")
@@ -565,12 +564,7 @@ impl Sessions {
         // when the window is not woken for them.
         let looking = Arc::<OnceLock<Weak<ScanLoop>>>::default();
         let looked = Arc::clone(&looking);
-        let daemon = daemon_client.and_then(|client| {
-            let daemon_pid = client
-                .hello(crate::daemon::DAEMON_PROTOCOL_VERSION)
-                .ok()
-                .map(|h| h.daemon_pid)
-                .unwrap_or(0);
+        let daemon = daemon_client.and_then(|(client, daemon_pid)| {
             let read_woken = woken.clone();
             let look = move || {
                 if let Some(scan) = looked.get().and_then(Weak::upgrade) {
@@ -585,7 +579,7 @@ impl Sessions {
             let sub_woken = woken.clone();
             let sub_telemetry = telemetry.clone();
             let sub_notices = Arc::clone(&auto_nudge_notices);
-            let sub = Listener::start(&client, &readers, move |push| match push {
+            let sub = Listener::start(&client, &readers, daemon_pid, move |push| match push {
                 DaemonPush::Wake { session_id } => {
                     // The window hears of it when the tab has been read.
                     if !sub_readers.mark(session_id) {
@@ -758,9 +752,6 @@ impl Sessions {
     /// its settings. The answer comes as [`Answer::Checkout`].
     pub(crate) fn find_checkout(&self, folder: PathBuf) {
         self.checkouts.ask(folder);
-    }
-    pub fn daemon_status(&self) -> Option<DaemonStatus> {
-        self.daemon.as_ref()?.client.status().ok()
     }
 
     /// The first layout of a window, before its first frame. It waits, so
@@ -2028,7 +2019,7 @@ mod tests {
                     telem_tx,
                     sys_tx,
                     Arc::new(|_, _| {}),
-                    Some(Arc::new(client)),
+                    Some((Arc::new(client), std::process::id())),
                 );
                 let tab = crate::tab_id::new();
                 let record = Record::from_status(br#"{"session_id":"s"}"#, 0).unwrap();
@@ -2098,7 +2089,7 @@ mod tests {
                     telem_tx,
                     sys_tx,
                     before_read,
-                    Some(Arc::new(client)),
+                    Some((Arc::new(client), std::process::id())),
                 );
 
                 // Open a session, verify controls & reveal_node (no queue attached).
@@ -2113,6 +2104,12 @@ mod tests {
                 sessions.sync_auto_nudge(true, vec![(id, true)]);
 
                 // Trigger DaemonPush::AutoNudgeFired from daemon -> arrives in Sessions notice map.
+                // It is lost until the window has subscribed.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !state_in.has_subscriber() {
+                    assert!(Instant::now() < deadline, "no subscription");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 state_in.notify_auto_nudge_fired(id, "test_reason".into(), 500);
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let mut got_notice = None;
@@ -2248,7 +2245,7 @@ mod tests {
                     telem_tx,
                     sys_tx,
                     Arc::clone(&before_read),
-                    Some(Arc::new(client)),
+                    Some((Arc::new(client), std::process::id())),
                 );
                 sessions.set_claude_sessions_dir(claude_dir.clone());
 
@@ -2342,7 +2339,7 @@ mod tests {
                     t2,
                     s2,
                     before_read,
-                    Some(Arc::new(again_client)),
+                    Some((Arc::new(again_client), std::process::id())),
                 );
                 again.set_claude_sessions_dir(claude_dir.clone());
                 let _attached = again.attach_existing(info);
@@ -2399,7 +2396,7 @@ mod tests {
                     telem_tx,
                     sys_tx,
                     before_read,
-                    Some(Arc::new(client)),
+                    Some((Arc::new(client), std::process::id())),
                 );
                 sessions.set_claude_sessions_dir(claude_dir.clone());
                 let id = sessions

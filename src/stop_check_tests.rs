@@ -201,7 +201,7 @@ fn open_connected(tag: &str, refuses: bool) -> (Harness, Shared, Rc<Sessions>, A
                             "protocol_version":crate::daemon::DAEMON_PROTOCOL_VERSION,
                             "daemon_pid":1,"uptime_secs":1,"session_count":0})
                     } else if line.contains("\"subscribe\"") {
-                        // Without it the window does not take it for rustermd.
+                        // Without it the window asks again each second.
                         serde_json::json!({"kind":"ok"})
                     } else if line.contains("\"shutdown\"") {
                         count.fetch_add(1, Ordering::SeqCst);
@@ -240,7 +240,7 @@ fn open_connected(tag: &str, refuses: bool) -> (Harness, Shared, Rc<Sessions>, A
                     telemetry,
                     sys,
                     Arc::new(|_, _| {}),
-                    Some(client),
+                    Some((client, 1)),
                 ));
                 let state = signal(asked(Stop::Quit, Check::Clean, None));
                 let (answer, answers) = cx.channel();
