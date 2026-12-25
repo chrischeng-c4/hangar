@@ -99,6 +99,13 @@ impl SlowDaemon {
         self.held.1.notify_all();
     }
 
+    /// Lets the requests of one kind through, also those that wait now. The
+    /// other kinds go on waiting.
+    pub fn let_through(&self, op: &str) {
+        self.held.0.lock().unwrap().delays.remove(op);
+        self.held.1.notify_all();
+    }
+
     /// Tells the window something, as `rustermd` does to a subscriber.
     pub fn push(&self, value: &serde_json::Value) {
         let line = format!("{value}\n");

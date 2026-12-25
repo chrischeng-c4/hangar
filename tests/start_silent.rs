@@ -76,12 +76,18 @@ fn with_a_tab(tag: &str) -> (SlowDaemon, DaemonClient) {
     let direct = DaemonClient::connect(&daemon.direct).unwrap();
     let tab = SpawnSessionRequest::from_options("w".into(), shell(), false);
     direct.spawn_session(tab).unwrap();
+    printed(&direct, "ready");
+    (daemon, direct)
+}
+
+/// Waits until the tab has printed `text`, whatever the window knows.
+#[track_caller]
+fn printed(direct: &DaemonClient, text: &str) {
     let end = Instant::now() + PATIENCE;
-    while !direct.tail_lines(0, 20).unwrap().concat().contains("ready") {
-        assert!(Instant::now() < end, "the tab does not get ready");
+    while !direct.tail_lines(0, 20).unwrap().concat().contains(text) {
+        assert!(Instant::now() < end, "the tab does not print {text}");
         std::thread::sleep(Duration::from_millis(10));
     }
-    (daemon, direct)
 }
 
 #[track_caller]
@@ -146,20 +152,25 @@ fn the_saved_tabs_stay_as_they_are_when_the_status_does_not_come() {
 #[test]
 fn a_second_greeting_that_fails_changes_nothing() {
     let (daemon, direct) = with_a_tab("second");
-    daemon.hold(&["status"], Duration::from_secs(8));
+    daemon.hold(&["status"], FROZEN);
     let (mut harness, launched) = std::thread::scope(|scope| {
         scope.spawn(|| {
             let end = Instant::now() + PATIENCE;
             while daemon.asked("status", None) == 0 && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // The second greeting waits too, so the third one is late.
+            daemon.hold(&["hello"], FROZEN);
             daemon.cut("hello", Cut::Before);
-            daemon.release();
+            daemon.let_through("status");
         });
         open(&daemon.socket)
     });
     wait(&mut harness, "the tab", |h| grid(h, 0).contains("ready"));
     direct.write_user(0, b"later\r").unwrap();
+    printed(&direct, "got-later");
+    // The answer to a new size has the screen, without a subscription.
+    harness.resize(1100., 700.);
     wait(&mut harness, "its news", |h| {
         grid(h, 0).contains("got-later")
     });
