@@ -3258,6 +3258,13 @@ fn window(
         let (notice_tx, noticed) = cx.channel();
         rusterm.notice_tx = Some(notice_tx);
         let (look_tx, looks) = cx.channel::<()>();
+        let again = look_tx.clone();
+        match wake::Limiter::new(resume_look::LOOK_AGAIN, move || {
+            again.send(());
+        }) {
+            Ok(clock) => rusterm.looks.clock = Some(Box::new(move || clock.request())),
+            Err(error) => eprintln!("{CLI}: no clock for the transcripts: {error}"),
+        }
         rusterm.looks.desk = Some(resume_look::Desk::reading(
             resume_look::Question::read,
             move || {
@@ -3300,7 +3307,7 @@ fn window(
         let look_sessions = Rc::clone(&sessions);
         cx.receive(looks, move |()| {
             redraws::arrived("transcripts");
-            resume_look::looked((state, set_state), &look_sessions);
+            resume_look::woken((state, set_state), &look_sessions);
         });
         let start_sessions = Rc::clone(&sessions);
         cx.receive(starts, move |told| {
@@ -3649,7 +3656,6 @@ fn window(
             redraws::arrived("system metrics");
             reap_sessions.reap_expired_parked(Instant::now());
             reap_sessions.take_details().into_iter().for_each(&*heard);
-            resume_look::give_up_late((state, set_state), &reap_sessions);
             set_state.update(|rusterm| {
                 rusterm.sys_metrics = Some(snapshot);
                 hive_view::refresh_if_open(rusterm);

@@ -25,6 +25,8 @@ use crate::{resolved_claude, Rusterm, Session, Shared, SortOrder};
 pub(crate) const MOST: usize = 32;
 /// How long one of them waits.
 pub(crate) const LONGEST: Duration = Duration::from_secs(60);
+/// How soon the window looks again while a change waits.
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// How long a window that ends waits. It is the second in which `rustermd`
 /// gets the last words too (`Sessions::flush`), not one more.
 pub(crate) const AT_THE_END: Duration = Duration::from_secs(1);
@@ -329,9 +331,17 @@ impl Looks {
         match &self.desk {
             Some(desk) => {
                 (desk.ask)(question);
+                self.look_again();
                 None
             }
             None => Some(question.read()),
+        }
+    }
+
+    /// Nothing else may happen in the window until the time of a change is over.
+    fn look_again(&self) {
+        if let Some(clock) = &self.clock {
+            clock();
         }
     }
 
@@ -954,6 +964,15 @@ impl Rusterm {
         all.any(|tab| !tab.changes.is_empty())
     }
 
+    /// Whether any tab waits for the disk, also a closed one.
+    fn waits_for_disk(&self) -> bool {
+        self.profiles.iter().any(|p| {
+            let mut open = p.workspaces.iter().flat_map(|w| &w.sessions);
+            let mut closed = p.closed_tabs.iter().map(|closed| &closed.session);
+            open.any(|tab| !tab.changes.is_empty()) || closed.any(|tab| !tab.changes.is_empty())
+        })
+    }
+
     /// How many changes of the tab wait for the disk.
     #[cfg(test)]
     pub(crate) fn waiting_changes(&self, tab_id: &str) -> usize {
@@ -1041,10 +1060,16 @@ pub(crate) fn looked(shared: Shared, sessions: &Rc<Sessions>) {
 /// A wake of the looks: the disk has answered, or it is time to look again.
 pub(crate) fn woken(shared: Shared, sessions: &Rc<Sessions>) {
     looked(shared, sessions);
+    give_up_late(shared, sessions);
+    shared.0.with(|h| {
+        if h.waits_for_disk() {
+            h.looks.look_again();
+        }
+    });
 }
 
 /// Decides what has waited too long, and what can go on.
-pub(crate) fn give_up_late(shared: Shared, sessions: &Rc<Sessions>) {
+fn give_up_late(shared: Shared, sessions: &Rc<Sessions>) {
     let now = Instant::now();
     if shared.0.with(|h| h.has_late_looks(now)) {
         crate::while_starting(shared, sessions, |h| {

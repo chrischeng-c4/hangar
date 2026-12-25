@@ -499,7 +499,7 @@ impl Rusterm {
             .flat_map(|desk| &desk.workspaces)
             .flat_map(|ws| &ws.sessions)
             .filter(|other| other.tab_id != tab.tab_id)
-            .filter_map(|other| other.claude_session_id.clone())
+            .filter_map(crate::resume_look::own_by_now)
             .collect();
         self.watch_for_writers(vec![Pending {
             tab_id: start.tab_id.clone(),
