@@ -211,17 +211,16 @@ fn sigterm_waits_for_the_programs() {
 }
 
 /// The path belongs to somebody else by then, for example to a newer `rustermd`.
+/// There is no tab, so the stop is quick and nothing else ends the wait.
 #[test]
 fn sigterm_ends_rustermd_without_its_socket_file() {
     let mut daemon = Daemon::start();
-    let (_, pid) = daemon.open(STUBBORN);
     fs::remove_file(&daemon.socket).unwrap();
     let other = UnixListener::bind(&daemon.socket).unwrap();
     other.set_nonblocking(true).unwrap();
     // SAFETY: the child of this test.
     unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
     daemon.wait_for_end();
-    assert_gone(&[pid]);
     assert!(other.accept().is_err(), "the other one was called");
 }
 
@@ -429,6 +428,7 @@ fn measure_an_idle_rustermd() {
 }
 
 /// The processor time of this process so far, and how often it was woken.
+#[allow(deprecated)] // The clock of macOS in `libc`; the other crate is not used here.
 fn used(pid: libc::pid_t) -> (Duration, u64) {
     // SAFETY: a structure of numbers, for which zeros are valid.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
@@ -438,10 +438,7 @@ fn used(pid: libc::pid_t) -> (Duration, u64) {
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
     // SAFETY: `base` is valid for the call.
-    #[allow(deprecated)]
-    unsafe {
-        libc::mach_timebase_info(&mut base)
-    };
+    unsafe { libc::mach_timebase_info(&mut base) };
     let ticks = info.ri_user_time + info.ri_system_time;
     let time = Duration::from_nanos(ticks * u64::from(base.numer) / u64::from(base.denom));
     (time, info.ri_interrupt_wkups + info.ri_pkg_idle_wkups)
