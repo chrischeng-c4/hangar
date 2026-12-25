@@ -23,6 +23,8 @@ It tells macOS that it is at work (`NSProcessInfo.beginActivityWithOptions`), an
 
 It does not matter whether the window is seen: an app in front is not held back anyway, and the activity gives it nothing more.
 
+The activity makes the threads quick again, also those that work for nobody. What a hidden window leaves out is in [window-and-rustermd](window-and-rustermd.md#a-window-that-nobody-sees-329).
+
 ## The options
 
 `NSActivityUserInitiatedAllowingIdleSystemSleep` together with `NSActivityLatencyCritical`. Measured on macOS 27.2, hidden window, busy Mac:
