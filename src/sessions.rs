@@ -916,7 +916,11 @@ impl Sessions {
     pub(crate) fn flush_rest(&self) {
         let Some(daemon) = &self.daemon else { return };
         let end = self.last_words.end(Instant::now());
-        for (tab, _) in std::mem::take(&mut *self.parked.borrow_mut()).into_values() {
+        // They ended with their `rustermd`, and another one has other tabs with
+        // these numbers.
+        let ended = daemon.readers.ended();
+        let closed = std::mem::take(&mut *self.parked.borrow_mut());
+        for (tab, _) in closed.into_values().filter(|_| !ended) {
             if let Tab::Running { live, .. } = tab {
                 self.end(live);
             }
