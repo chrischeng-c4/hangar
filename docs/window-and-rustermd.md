@@ -95,7 +95,7 @@ The process id of the subscription comes from this answer too, so the window nev
 | The first `save_layout`, asked twice when the first fails | 20 s |
 | Sum | about 52 s, or 62 s with a start |
 
-A `rustermd` that does not answer at all gives the message after about 21 s, and one that freezes after the greeting after 10 s. One that freezes after the status holds the picture back for 20 s, and then the window has its tabs. The subscription is not in this sum any more.
+A `rustermd` that does not answer at all gives the message after about 21 s, and one that freezes after the greeting after 10 s. One that freezes after the status holds the picture back for 20 s, and then the window has its tabs. The subscription is not in this sum any more. A picture before the answers is #352.
 
 ### What a screen that is late does
 
