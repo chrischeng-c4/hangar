@@ -609,6 +609,12 @@ impl Readers {
             .collect()
     }
 
+    /// The `rustermd` that has these tabs has ended. One that answers now is
+    /// another one.
+    pub(crate) fn ended(&self) -> bool {
+        self.shared.ended.load(Ordering::Acquire)
+    }
+
     pub(crate) fn lost(&self) -> bool {
         self.shared.ended.load(Ordering::Acquire) || self.shared.lost.load(Ordering::Acquire)
     }

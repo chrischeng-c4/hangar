@@ -27,9 +27,10 @@ pub(crate) const MOST: usize = 32;
 pub(crate) const LONGEST: Duration = Duration::from_secs(60);
 /// How soon the window looks again while a change waits.
 pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(5);
-/// How long a window that ends waits. It is the second in which `rustermd`
-/// gets the last words too (`Sessions::flush`), not one more.
-pub(crate) const AT_THE_END: Duration = Duration::from_secs(1);
+/// How long a window that ends waits. It is a part of the second in which
+/// `rustermd` gets the last words too (`Sessions::flush`), not one more. The
+/// layout with these answers has the rest of it.
+pub(crate) const AT_THE_END: Duration = Duration::from_millis(900);
 
 /// The sessions in which each conversation went on, itself first.
 pub(crate) type Chains = HashMap<String, Vec<String>>;

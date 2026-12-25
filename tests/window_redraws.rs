@@ -340,23 +340,18 @@ fn a_quit_saves_the_newest_report_of_a_hidden_tab() {
     // The reader has it, and the window has not heard of it.
     is_read(&app, 0);
     assert_eq!(tabs_heard(&before), 0, "{}", since(&before));
+    app.daemon
+        .hold(&["save_layout"], Duration::from_millis(300));
     let runtime = app.harness.runtime_mut();
     assert!(!runtime.request_close().expect("a question"));
     app.harness.draw();
     let runtime = app.harness.runtime_mut();
     runtime.activate("quit-detach").expect("a press");
-    // The layout is sent after the press, on a thread of its own. The window is
-    // not served any more, so only the quit can have taken the report.
-    let end = Instant::now() + PATIENCE;
-    loop {
-        let layout = app.direct.status().expect("status").layout;
-        let saved = format!("{:?}", layout.expect("a layout").snapshot);
-        if saved.contains("\"last\"") {
-            break;
-        }
-        assert!(Instant::now() < end, "{saved}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // The window is not served any more, so only the quit can have taken the
+    // report. The app ends now, so the layout has to be there already.
+    let layout = app.direct.status().expect("status").layout;
+    let saved = format!("{:?}", layout.expect("a layout").snapshot);
+    assert!(saved.contains("\"last\""), "{saved}");
 }
 
 /// The look at the Claude session of a tab hung on the wakes of the window.

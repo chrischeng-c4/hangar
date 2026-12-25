@@ -190,6 +190,31 @@ fn older_news_do_not_change_what_was_pressed() {
     assert!(says(&app.harness, "/ 9 active"));
 }
 
+/// The next connection is one to another `rustermd`. It has other tabs with the
+/// same numbers. The panel does not wait for an answer that never comes.
+#[test]
+fn another_rustermd_gets_no_telemetry_switch() {
+    let mut app = telemetry("switch-another");
+    press(&mut app, "sys-capsule");
+    hear(&mut app, 70_001, 4, false);
+    app.settle();
+    let before = switches(&app);
+    app.daemon.replace();
+    press(&mut app, "gate-inc");
+    press(&mut app, "telemetry-debug-toggle");
+    assert!(says(&app.harness, "/ 5 active"));
+    let deadline = Instant::now() + PATIENCE;
+    for calls in 70_002.. {
+        hear(&mut app, calls, 4, false);
+        if says(&app.harness, "/ 4 active") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the panel still waits");
+        app.serve(Duration::from_millis(20));
+    }
+    assert_eq!(switches(&app), before);
+}
+
 #[test]
 fn a_quit_sends_the_last_switch() {
     let mut app = telemetry("quit-switch");

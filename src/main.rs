@@ -147,14 +147,12 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             }
             let _auto_nudge = attach_auto_nudge(server.state().clone(), AutoNudgeConfig::default());
             let state = server.state().clone();
-            let watch_socket = socket.clone();
             let _watcher = std::thread::Builder::new()
                 .name("rustermd-signal".into())
                 .spawn(move || {
                     while !state.is_shutting_down() {
                         if DAEMON_STOP_SIGNAL.load(Ordering::SeqCst) {
                             state.shutdown();
-                            let _ = std::os::unix::net::UnixStream::connect(&watch_socket);
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(50));

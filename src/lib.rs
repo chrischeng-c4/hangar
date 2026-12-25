@@ -54,6 +54,7 @@ mod input;
 mod input_box;
 mod last_keys;
 mod later;
+mod layouts;
 use later::Reply;
 use quick_tabs::{
     close_quick_tab_picker, create_quick_tab_worktree, open_quick_tab_picker,
@@ -1231,9 +1232,9 @@ pub struct Rusterm {
     /// Whether the App Settings dialog (`⌘,`) is open.
     pub app_settings_open: bool,
     /// The result is transient. Sample windows never launch a version probe.
-    rush_version: Option<String>,
+    rush_version: build_info::Rush,
     rush_query: u64,
-    rush_results: Option<weave_desktop::Sender<(u64, Option<String>)>>,
+    rush_results: Option<weave_desktop::Sender<(u64, build_info::Rush)>>,
     /// What waits for its transcript to be watched, without a window thread.
     pub(crate) pending_resume: Vec<resume_once::Pending>,
     /// The tabs that start, and those that wait for it.
@@ -1370,7 +1371,7 @@ impl Rusterm {
 
             close_confirm: None,
             app_settings_open: false,
-            rush_version: None,
+            rush_version: Default::default(),
             rush_query: 0,
             rush_results: None,
             pending_resume: Vec::new(),
@@ -3601,15 +3602,9 @@ fn window(
                 }
             });
             let layout_sessions = Rc::clone(&sessions);
-            let last_layout = std::cell::RefCell::new(None::<DaemonLayout>);
             effect(move || {
                 let _part = part(concat!("layout for ", crate::names::daemon!()));
-                let next = state.with(Rusterm::daemon_layout);
-                let mut last = last_layout.borrow_mut();
-                if last.as_ref() != Some(&next) {
-                    *last = Some(next.clone());
-                    layout_sessions.save_daemon_layout(next);
-                }
+                layout_sessions.save_daemon_layout(state.with(Rusterm::daemon_layout));
             });
         }
         if let Some(saver) = saver {
@@ -4045,7 +4040,8 @@ pub(crate) fn close_quit_dialog((_, set_state): Shared, sessions: &Rc<Sessions>)
 pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
     apply_details(state, sessions);
     // The tabs run on in rustermd, and get what was typed last. The disk has
-    // the same time to say which conversations they have.
+    // the same time to say which conversations they have, less a little for the
+    // layout with them.
     let end = Instant::now() + resume_look::AT_THE_END;
     sessions.flush();
     resume_look::last_answers(state, sessions, end);
@@ -4058,6 +4054,10 @@ pub(crate) fn quit_detach(state: Shared, sessions: &Rc<Sessions>) {
             rusterm.tabs_end(true);
         }
     });
+    // The effect that sends the layout runs only after this.
+    sessions.save_daemon_layout(state.0.with(Rusterm::daemon_layout));
+    // Not `flush`, which would begin another second.
+    sessions.flush_rest();
     end_window(state, sessions);
 }
 
@@ -5150,10 +5150,9 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
                     rusterm.rush_version = std::thread::Builder::new()
                         .name("rush version".into())
                         .spawn(move || {
-                            results.send((query, build_info::rush_version()));
+                            results.send((query, build_info::rush()));
                         })
-                        .ok()
-                        .map(|_| "Checking…".into());
+                        .map_or_else(|_| Default::default(), |_| build_info::Rush::Asking);
                 }
             }
         });

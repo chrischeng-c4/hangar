@@ -38,7 +38,21 @@ Two screen readers, so that the tab the user switches to is fetched also while t
 
 **Who owns a connection.** `DaemonClient` keeps a small pool. A request takes an idle connection or opens one, uses it alone, and puts it back after a complete answer. So two threads never wait for each other's answer. After an error or a timeout a connection is closed and never used again: a late answer on it could be taken for the answer to the next question. At most four idle connections are kept. An idle tab costs no thread and no connection. At most 24 writers have a request on its way at the same time; the others wait for their turn. One pair of threads and connections for each tab was rejected: a window with 137 tabs would need more files than the 256 that macOS gives an app ([open-files](open-files.md)).
 
-`rustermd` serves each connection on a thread of its own and does not change. The fix works with a `rustermd` that already runs, so no tab has to stop for it. The protocol stays as it is.
+`rustermd` serves each connection on a thread of its own and does not change for this. The fix works with a `rustermd` that already runs, so no tab has to stop for it. The protocol stays as it is.
+
+### How `rustermd` waits for a connection (#367)
+
+Every new connection begins here: the subscription, the status at the start of the window, the queue of a tab that has work again after a pause, and each `rusterm` command that asks `rustermd` itself. Before, `rustermd` looked for one every 15 ms, so each waited for up to 15 ms, and `rustermd` woke up 66 times in a second also when nobody was there.
+
+Now it sleeps until macOS says that somebody connects, or until it is told to stop. The control socket of the window does the same.
+
+- **A stop wakes it, whoever asks for it**: the request `shutdown`, SIGTERM and SIGINT, or the end of the server in a test. All of them go through `DaemonState::shutdown`, and that writes to a pair of sockets which the loop listens to. It does not need the path of the socket. Before, a stop connected to that path, and when the file was gone or belonged to another `rustermd` by then, the wake went nowhere or to the wrong one.
+- **An error that stays**, such as no more open files, does not keep the thread busy: it waits 100 ms (`ACCEPT_PAUSE`) before it tries again. Each try without a free file costs one waiting connection, so about 10 in a second: macOS closes it, and the one that asked sees the end of the connection and can try again. The others stay in the queue of the socket meanwhile, and those that are left when files are free again are served.
+- **At the end `rustermd` removes the socket file only when it is still its own.** It remembers the file that it made. Before, it removed whatever was at the path, and a newer `rustermd` with its tabs could not be reached any more.
+- The start with the file of an earlier `rustermd` and the check of the user on the other end are as they were.
+- **Two threads still look at fixed times**, every 50 ms each: one for SIGTERM and SIGINT (`rustermd-signal`), one for the time limit of a stop (`rustermd-stop-limit`). They hold up no connection, but an idle `rustermd` still wakes about 40 times in a second for them.
+
+This is in `rustermd` alone, so the user has it after the next start of `rustermd`.
 
 ## Screens (part 1, first pull request)
 
@@ -409,6 +423,14 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 
 `rustermd` keeps the layout of the tabs for the next window. The window sends all of it with each change of tab and each change of the status of an agent, so with many agents this is the most frequent request. Each of the two has a place for one value that waits. A newer value takes the place of the one before, and the next is sent only after the answer for the last one, however long that takes. So an older value never replaces a newer one.
 
+A layout that is the same as the last one is not sent again. The last one counts only while it is sure that `rustermd` has it: when it could not be sent, the same layout is sent once more, with the next change of the window or at its end.
+
+**Only the `rustermd` that has the tabs of the window gets its layout.** After a stop another one can run at the same socket, with the tabs of another window, and their numbers start again from 0. A layout of the old window there would take the place of the newer one: closed tabs would come back, names and pins would get lost, and a tab could be shown with the shell of another. So a window that knows that its `rustermd` has ended sends no layout any more, also not at its end. It hears of that from `rustermd` itself, or within about a second from the greeting. For the time before, each connection is asked once, with the greeting, which process it belongs to, and the layout is sent only on one that belongs to the right process. A connection stays with its process, so nothing can change between the question and the layout.
+
+The same is true for the Auto-Ask switches and those of the telemetry panel: they name the tabs by number too, and Auto-Ask types into a tab. An old window must not turn it on in a tab of the new one. A switch of the telemetry panel that is not sent for this reason counts as answered, so the panel goes on with the news of `rustermd`.
+
+Two windows on the same `rustermd` still share one place for the layout, and the last one that is sent counts.
+
 The switches also name the tabs that were closed with ⌘W and whose shell still runs, as off: nobody sees such a tab, so nothing may be typed into it. Without that, "off" for a tab that is closed right after it could be skipped, because the newest value no longer had the tab. A tab that is opened again gets its own switch back.
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
@@ -480,6 +502,14 @@ Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach th
 
 Closing the window does not stop `rustermd`. The input in the queues, the last layout and the end of tabs that were just closed are still sent, for at most one second in all. After that the window ends and the rest is lost; the last keys before a quit then get lost only when `rustermd` is late by more than that. The readers hold nothing that has to be saved. In the same second the window takes the answers about [the conversations of its tabs](#the-conversation-of-a-tab-298).
 
+**What the end itself changes is sent before the wait (#341).** A quit takes the newest reports of the hidden tabs, which no wake has brought yet, and the layout has their titles. An effect sends the layout, and effects run only after the whole press of a button. So the quit sends the layout itself, and waits then.
+
+The order is: what was typed and the end of the closed tabs; then the answers of the disk, for which the window waits until 0.9 s are over; then all that the quit changes in its own state; then the layout with all of it, which has the rest of the second. When `rustermd` or the disk needs the whole time, the layout is sent and not waited for.
+
+**What changes after the wait has the rest of the same second.** A restart of the window ends it in the middle of a wake, and what else came with this wake (a status, a folder, a control command) is applied after the wait. So the window waits a second time when it goes, but only until the second is over that began with the first wait. The two together never take longer than one. A quit that is called off starts no second, and each end that comes has a full one.
+
+Not in the last layout: news of a tab that is still on its way to the window when the button is pressed. The next window reads the folder, the status and the end of each tab from `rustermd`, and looks for the Claude conversations again.
+
 ## Tests
 
 A stand-in passes each request on to a real `rustermd` in the test, and the test sets how long each kind of request is held. No test makes real load.
@@ -490,7 +520,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The connection ends before, during and after a write: each byte arrives once.
 - A tab is closed while a write waits: the rest is not written, and nothing hangs. The same for a tab that is closed with ⌘W and opened again.
 - A write of which nobody knows whether it arrived: what waits behind it is not typed.
-- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit.
+- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive is sent again. Another `rustermd` at the same socket keeps its own layout and Auto-Ask switches, also when the window has not noticed it yet (`tests/window_waits.rs`), and the switches of the telemetry panel (`tests/small_waits.rs`). The end of the waits is checked with a clock of the test (`src/layouts.rs`).
 - The wheel and the pointer on the old screen of a program that ended type nothing.
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.
@@ -505,6 +535,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Nobody sees the window: a tab that prints all the time gets about one screen in a second, its state arrives at once, and the newest screen is there right after the window is seen again (`src/window_transport.rs`, `tests/seen.rs`).
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
 - A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
+- `rustermd` does not look for connections while nobody connects, never looks in vain, waits after an error that stays, and a stop ends the loop without the socket file and leaves another `rustermd` at that path alone (`src/daemon_accept_tests.rs`, `tests/daemon_stop.rs`).
 - A screen is in the socket completely before anything of it is read, the window takes it in a few reads, readers that stop or leave hold nobody, a screen larger than the buffer arrives complete, and a subscriber that does not read is dropped (`src/daemon_socket_tests.rs`, which also has the measurement `measure_the_way_of_a_screen`).
 - The lock of the readers is held: a build that shows and hides no tab does not wait. A tab without news wakes no reader when it is shown. After a broken subscription, and after it was attached again, the shown tab gets its screens (`src/window_transport.rs`).
 - The wakes are held for 100 ms and for 1 s: commands are done once and in their order, a program that ended is shown as ended, a quit does not wait, and a key right after a change of tab goes to the new tab (`tests/held_redraws.rs`).
