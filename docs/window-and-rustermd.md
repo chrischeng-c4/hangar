@@ -141,7 +141,7 @@ A screen of 200x60 is an answer of about 900 KB. macOS gives a Unix socket a sen
 - **When macOS refuses the size**, the connection goes on with 8 KB, as before. It does that when the other end has closed already. A size over the limit of the system (`kern.ipc.maxsockbuf`, 8 MB) is no error: macOS takes the limit.
 - **The subscription keeps the 8 KB.** Its messages are small except for the telemetry, and `rustermd` drops a subscriber that does not read for 2 s. With a large buffer it would notice that only tens of thousands of messages later.
 
-**Other large messages.** All answers of `rustermd` on such a connection have the 2 MB, so a long copy, the matches of a search and the status with its layout go in one piece too. These stay in pieces of 8 KB, and each is still written with one call:
+**Other large messages.** All answers of `rustermd` on such a connection have the 2 MB, so a long copy, the matches of a search and the status with its layout go in one piece too, up to that size. These stay in pieces of 8 KB, and each is still written with one call:
 
 | Message | Size with 130 tabs (estimated from its fields) | Who waits for it |
 |---|---|---|
@@ -154,7 +154,7 @@ The requests of the window keep the small buffer for a reason: the queue of a ta
 
 What is sent does not change, and the protocol version stays 2. An older window reads the answer in pieces of 8 KB, but does not have to wait for each of them. A window with this change and an older `rustermd` work as before.
 
-**A reader that stops in the middle of an answer.** Before, the thread of its connection slept in the write for up to 15 s and then closed the connection. Now the write is done, the thread waits for the next question as on every idle connection, and it ends when the reader closes its end. Other connections and tabs never waited for it, before or after.
+**A reader that stops in the middle of an answer.** Before, the thread of its connection slept in the write for up to 15 s and then closed the connection. Now the write of an answer up to 2 MB is done, the thread waits for the next question as on every idle connection, and it ends when the reader closes its end. A larger answer waits as before. Other connections and tabs never waited for it, before or after.
 
 **Memory.** The size is a limit and not an allocation: a connection with nothing on its way costs nothing more. What waits in the kernel is what a reader has not taken yet, and `rustermd` had that in its own memory before. A window has at most 26 questions for a screen on their way (2 readers, 24 queues). If all of them stopped at once, 23 MB would wait for screens of 200x60, and 52 MB is the most. The Mac of the measurement allows 512 MB for all sockets together (`kern.ipc.nmbclusters`).
 

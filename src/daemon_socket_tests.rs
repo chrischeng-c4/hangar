@@ -179,6 +179,34 @@ fn the_window_takes_a_screen_that_is_there_in_a_few_reads() {
     );
 }
 
+/// The other way round: a `rustermd` whose socket has the 8 KB of macOS.
+#[test]
+fn a_screen_of_an_older_rustermd_arrives_in_its_small_pieces() {
+    let socket = PathBuf::from(format!("/tmp/hg-socket-old-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let screen = colourful(200, 60);
+    let answer = screen_line(screen.clone()) + "\n";
+    let old = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_write_timeout(Some(PATIENCE)).unwrap();
+        let mut question = String::new();
+        BufReader::new(&stream).read_line(&mut question).unwrap();
+        (&stream).write_all(answer.as_bytes()).unwrap();
+        question
+    });
+    let mut conn = RpcConn::connect(&socket).unwrap();
+    let DaemonResponse::Snapshot { snapshot } = conn.call(&ASK).unwrap() else {
+        panic!("not a screen");
+    };
+    assert!(snapshot == screen);
+    assert_eq!(
+        old.join().unwrap().trim(),
+        serde_json::to_string(&ASK).unwrap()
+    );
+    let _ = fs::remove_file(&socket);
+}
+
 /// More than the buffer holds, read by a window that takes 8 KB at a time and
 /// begins late.
 #[test]
@@ -203,6 +231,8 @@ fn a_very_large_screen_arrives_complete_also_at_an_older_window() {
 /// As many as one window can have: two readers and the queues of the tabs.
 #[test]
 fn readers_that_stop_or_leave_hold_neither_rustermd_nor_other_tabs() {
+    // Four files for each connection, beside the other tests.
+    crate::open_files::raise().unwrap();
     let real = Real::start("stopped");
     let id = real.tab(&plain(200, 60));
     let other = real.tab(&plain(80, 24));
@@ -233,7 +263,6 @@ fn readers_that_stop_or_leave_hold_neither_rustermd_nor_other_tabs() {
         drop(real.asked(id));
     }
     assert_eq!(real.answer(id), answer);
-    // `Real` stops rustermd at the end and waits for it.
 }
 
 /// The messages of a subscription are small. A window that does not read them
@@ -263,8 +292,8 @@ fn a_subscriber_that_does_not_read_is_still_dropped() {
 }
 
 /// Where the time of a reader of the window goes, for each screen: the question
-/// for the state, the wait for the first byte of the screen (`rustermd` makes and
-/// writes it), the way through the socket, reading the JSON, and comparing it
+/// for the state, the wait for the first byte of the screen (`rustermd` makes it
+/// and begins to write it), the way through the socket, reading the JSON, and comparing it
 /// with the last screen. "Changed" types a letter first, so that `rustermd` has
 /// to make the screen anew. To compare two versions, run their test programs in
 /// turns; the load is printed beside the numbers.
@@ -286,6 +315,7 @@ fn measure_the_way_of_a_screen() {
             let mut last = real.client.snapshot(id).unwrap();
             let mut times: [Times; 6] = Default::default();
             let mut pieces = Vec::new();
+            let mut equal = 0;
             for round in 0..ROUNDS {
                 if changed {
                     // A new line before the terminal takes no more letters.
@@ -305,7 +335,7 @@ fn measure_the_way_of_a_screen() {
                 let through = Instant::now();
                 let screen = straight(std::str::from_utf8(&line).unwrap().trim());
                 let read = Instant::now();
-                black_box(screen == last);
+                equal += usize::from(black_box(screen == last));
                 let compared = Instant::now();
 
                 pieces.push(reads);
@@ -323,7 +353,7 @@ fn measure_the_way_of_a_screen() {
             }
             pieces.sort_unstable();
             println!(
-                "{name}, {}: {} bytes, {} reads (median), load {load_before:.0} to {:.0}",
+                "{name}, {}: {equal} of {ROUNDS} equal, {} bytes, {} reads (median), load {load_before:.0} to {:.0}",
                 if changed { "changed" } else { "the same" },
                 screen_line(last).len(),
                 pieces[ROUNDS / 2],
