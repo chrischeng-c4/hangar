@@ -69,11 +69,13 @@ pub(super) struct Supervisor {
     /// The commit that was late, how many times, and when the last try ended.
     tries: Option<(String, usize, Instant)>,
 }
-/// Asks the daemon to do `op`, and returns its yes or no. Without an answer
-/// (`None`) it can have done it.
+/// Asks the daemon to do `op`, and returns its yes or no. Without an answer, or
+/// with one that breaks off (`None`), it can have done it.
 fn ask(dir: &Path, op: &str, pid: u32) -> Option<bool> {
     match rpc_roundtrip(dir, &json!({"op":op,"pid":pid})) {
-        Ok(line) => Some(serde_json::from_str::<Value>(&line).is_ok_and(|v| v["ok"] == true)),
+        Ok(line) => serde_json::from_str::<Value>(&line)
+            .ok()
+            .map(|v| v["ok"] == true),
         // Nobody was there to take it.
         Err(err) => matches!(
             err.kind(),
@@ -209,8 +211,10 @@ impl Handover {
                 // SAFETY: signal 0 only asks whether the process is there.
                 let there = unsafe { libc::kill(self.old_pid as libc::pid_t, 0) } == 0
                     || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-                // Its number can have gone to another process.
-                *free = (!locked(dir)).then(|| free.unwrap_or_else(Instant::now));
+                // Its number can have gone to another process. Without the lock
+                // file nobody knows, and then it can be the old one.
+                *free = (dir.join("daemon.lock").exists() && !locked(dir))
+                    .then(|| free.unwrap_or_else(Instant::now));
                 if there && free.is_none_or(|t| t.elapsed() < FREE) {
                     // One that says yes to this was not told to stop, or did not agree.
                     let goes_on = !*sure && rpc(dir, "cancel_upgrade", self.old_pid);
