@@ -66,7 +66,7 @@ Messages include a sender label. When the user has a draft in the input box of C
 
 On a busy Mac an answer can be late or missing although the command was carried out. A command waits up to 60 seconds, and says `still waiting` on stderr once; do not end it earlier. Check the exit code of every command that changes something:
 
-- `0`: carried out. With `--json` stdout has the result. After `msg send`, read the `status` of each delivery as well.
+- `0`: carried out. With `--json` stdout has the result. After `msg send`, read the `status` of each delivery as well. `tab send` to a tab that only starts also ends with 0 and has `"starting": true`: the text follows when Claude is ready, and it can still be dropped later. `msg history` has it then, as `failed`.
 - `1`: not carried out, and the error says why and what is left. `2`: the command line was wrong.
 - `3`: **not known.** With `--json` stdout has `{"outcome": "unknown", "error": "..."}`. An MCP tool returns an error with `outcome` `unknown`.
 
@@ -86,7 +86,7 @@ A command that only reads can always be asked again.
 
 ## When a message was not sent
 
-Check each delivery. `failed` means that the message was not submitted, and `reason` says why. `tab send` gives the reason as an error.
+Check each delivery. `failed` means that the message was not submitted, and `reason` says why. With `"outcome": "unknown"` beside it nobody knows: look at the tab, as above. `tab send` gives the reason as an error.
 
 - A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
 - The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.

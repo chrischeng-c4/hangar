@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::caller::{Failed, Outcome};
-use crate::cli::{request as ask, send_request, AGENT_BRIEF};
+use crate::caller::{Failed, Outcome, Patience};
+use crate::cli::{request as ask, AGENT_BRIEF};
 use crate::discover::{self, WorktreeLayout};
 use crate::git_run::{self, Limit};
 use crate::names::{var, CLI};
@@ -498,7 +498,9 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
             if !alive(pid) {
                 return Err(format!("{agent} ended right after it started."));
             }
-            let shown = send_request(&env.socket, "tab.status", json!({"session_id": session}));
+            let left = deadline.saturating_duration_since(Instant::now());
+            let params = json!({"session_id": session});
+            let shown = ask(&env.socket, "tab.status", params, &mut Patience::of(left));
             if shown.is_ok_and(|tab| tab["program"] == agent) || since.elapsed() >= env.settle {
                 return Ok(());
             }
@@ -517,18 +519,17 @@ fn wait_for_agent(env: &Env, launch: &Launch, session: u64, agent: &str) -> Resu
 }
 
 pub fn run(request: &Request, env: &Env) -> Result<Started, String> {
-    start(request, env, &mut || {}).map_err(|failed| failed.to_string())
+    start(request, env, &mut Patience::default()).map_err(|failed| failed.to_string())
 }
 
-/// The same, with what an error says about the tab. `waiting` is called when
-/// an answer takes long.
+/// The same, with what an error says about the tab.
 pub(crate) fn start(
     request: &Request,
     env: &Env,
-    waiting: &mut dyn FnMut(),
+    patience: &mut Patience,
 ) -> Result<Started, Failed> {
     let checked = check(request)?;
-    let workspaces = ask(&env.socket, "workspace.list", json!({}), waiting)?;
+    let workspaces = ask(&env.socket, "workspace.list", json!({}), patience)?;
     let workspace = workspace(&workspaces, request.workspace.as_deref())?;
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
@@ -547,7 +548,7 @@ pub(crate) fn start(
     if has_branch(env, &repo, &branch) {
         return Err(in_repo(format!("the branch {branch} already exists.")).into());
     }
-    let tabs = ask(&env.socket, "tab.list", json!({}), waiting);
+    let tabs = ask(&env.socket, "tab.list", json!({}), patience);
     let tabs = tabs.map_err(|failed| failed.explained(in_repo))?;
     let session_name = session_name(&tabs, &workspace.name, request);
     let mut args = vec![format!("--name={session_name}")];
@@ -573,7 +574,7 @@ pub(crate) fn start(
         if request.background {
             params["focus"] = json!(false);
         }
-        let opened = ask(&env.socket, "tab.open", params, waiting)?;
+        let opened = ask(&env.socket, "tab.open", params, patience)?;
         let session_id = opened["session_id"]
             .as_u64()
             .ok_or("the app opened no tab")?;

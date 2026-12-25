@@ -9,7 +9,7 @@
 //!   or `{"id":1,"ok":false,"error":"...","outcome":"not_done"}\n`
 
 use crate::awake::InWork;
-use crate::caller::{self, Outcome};
+use crate::caller::{self, Outcome, Patience};
 use crate::names::APP;
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
@@ -653,6 +653,11 @@ fn handle_client(
             }
         };
 
+        // Both sides can have been held back for longer than the caller waits.
+        if caller_is_gone(&stream) {
+            break;
+        }
+
         let id = request.id.clone();
         let (reply_tx, reply_rx) = mpsc::sync_channel::<ControlResponse>(1);
         let tty_client = (request.method == "tty.run").then(|| Arc::new(AtomicBool::new(false)));
@@ -763,6 +768,22 @@ fn timed_out(begun: bool, nothing: &str) -> String {
     format!("timed out waiting for {APP} UI; {what}")
 }
 
+/// Whether nobody can read an answer any more. A caller that has closed only
+/// its writing side still can.
+fn caller_is_gone(stream: &UnixStream) -> bool {
+    // SAFETY: the stream owns the fd, and no byte is read from the pointer. A
+    // write of nothing sends nothing, and it says whether one is possible.
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            std::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
+            0,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    sent < 0 && io::Error::last_os_error().kind() == ErrorKind::BrokenPipe
+}
+
 fn peer_closed(stream: &UnixStream) -> bool {
     let mut byte = 0u8;
     // SAFETY: the stream owns the fd and byte is writable for exactly one
@@ -826,7 +847,8 @@ fn write_response(mut stream: &UnixStream, response: &ControlResponse) -> io::Re
 /// Sends a single RPC request over the Unix socket at `socket` and returns its
 /// `result` payload on success or the error string on failure.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    caller::ask(socket, method, params, &mut || {}).map_err(|failed| failed.to_string())
+    caller::ask(socket, method, params, &mut Patience::default())
+        .map_err(|failed| failed.to_string())
 }
 
 #[cfg(test)]

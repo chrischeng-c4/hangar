@@ -194,7 +194,7 @@ impl Answer {
     pub(crate) fn not_sent(self) -> Option<(String, Outcome)> {
         let outcome = match self {
             Self::Not {
-                why: Why::Unknown | Why::StillThere,
+                why: Why::Unknown | Why::StillThere | Why::TypedBehind,
                 ..
             } => Outcome::Unknown,
             _ => Outcome::NotDone,
@@ -475,11 +475,13 @@ fn attempt(
         now = tab.look()?;
     }
     let there = input_box::read(&now.screen);
+    // First: an Enter of the others can have sent it. Behind this nobody else
+    // has typed, so without the Enter below it is certain that it is not sent.
+    if now.typed != writes {
+        return Ok(Err(Why::TypedBehind));
+    }
     if asks(&now) {
         return Ok(Err(Why::QuestionCame));
-    }
-    if now.typed != writes {
-        return Ok(Err(Why::OtherInput));
     }
     let Some(there) = there.filter(|b| holds(b, &text)) else {
         return Ok(Err(Why::NotShown));

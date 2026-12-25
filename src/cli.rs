@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::caller::{as_json, Failed, Outcome};
+use crate::caller::{as_json, Failed, Outcome, Patience};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
 
@@ -41,16 +41,15 @@ pub(crate) fn env_default_workspace() -> Option<String> {
 /// Sends a single newline-delimited JSON-RPC request over the Rusterm control
 /// Unix socket and returns the `result` value on success.
 pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    request(socket, method, params, &mut || {}).map_err(|failed| failed.to_string())
+    request(socket, method, params, &mut Patience::default()).map_err(|failed| failed.to_string())
 }
 
-/// The same, with what an error says about the command. `waiting` is called
-/// once when the answer takes long.
+/// The same, with what an error says about the command.
 pub(crate) fn request(
     socket: &Path,
     method: &str,
     mut params: Value,
-    waiting: &mut dyn FnMut(),
+    patience: &mut Patience,
 ) -> Result<Value, Failed> {
     if let Some(obj) = params.as_object_mut() {
         // Session scope comes from the client process, not MCP arguments.
@@ -69,17 +68,16 @@ pub(crate) fn request(
             );
         }
     }
-    crate::caller::ask(socket, method, params, waiting)
+    crate::caller::ask(socket, method, params, patience)
 }
 
-/// Says once that the command still waits, however many requests it makes.
-fn still_waiting(stderr: &mut impl Write) -> impl FnMut() + '_ {
-    let mut said = false;
-    move || {
-        if !std::mem::replace(&mut said, true) {
-            let _ = writeln!(stderr, "{APP} has not answered yet, still waiting.");
-        }
-    }
+/// [`request`] for a command that a person or a script started: it says once
+/// on `stderr` that it still waits.
+fn ask_and_say<T>(stderr: &mut impl Write, ask: impl FnOnce(&mut Patience) -> T) -> T {
+    let mut waiting = || {
+        let _ = writeln!(stderr, "{APP} has not answered yet, still waiting.");
+    };
+    ask(&mut Patience::of_a_command(&mut waiting))
 }
 
 /// Writes the error of a command, and returns its exit code. The object is only
@@ -273,7 +271,7 @@ fn new_work<W: Write, E: Write>(
     use crate::new_work::{start, Env, GROUP, VERB};
     let done = Env::current().map_err(Failed::from).and_then(|mut env| {
         env.socket = socket.to_owned();
-        start(request, &env, &mut still_waiting(stderr))
+        ask_and_say(stderr, |patience| start(request, &env, patience))
     });
     match done {
         Ok(done) if json => {
@@ -2312,7 +2310,9 @@ fn execute_rpc<W: Write, E: Write>(
     stderr: &mut E,
 ) -> i32 {
     let params = call.params.clone();
-    let answer = request(socket, call.method, params, &mut still_waiting(stderr));
+    let answer = ask_and_say(stderr, |patience| {
+        request(socket, call.method, params, patience)
+    });
     match answer {
         Ok(result) => {
             if call.json {
@@ -2970,7 +2970,10 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "EXIT CODES:\n",
             "  0  Carried out\n",
             "  1  Not carried out. 2: the command line is wrong\n",
-            "  3  Not known: look before you try again. --json prints \"outcome\": \"unknown\"\n\n",
+            "  3  Not known: look before you try again. --json prints \"outcome\": \"unknown\"\n",
+            "  'tty' passes on the code of its program, and uses 125 for its own errors.\n",
+            "  'restart': 0 restarted, 1 waits for a yes in the window, 2 not started, 3 failed or\n",
+            "  not known. 'pipeline' ends with 1 for each error, also when it is not known.\n\n",
             "ENVIRONMENT:\n",
             concat!("  ", crate::names::var_prefix!(), "TAB_ID     Stable UUID of the calling tab\n"),
             concat!("  ", crate::names::var_prefix!(), "SESSION_ID Numeric ID of the calling tab, independent of focus\n"),
@@ -3055,7 +3058,9 @@ fn restart_from_cli_in(
     stderr: &mut impl Write,
 ) -> i32 {
     use crate::restart::{exit_code, outcome, read_marker, State};
-    let answer = crate::caller::ask(socket, "app.restart", json!({}), &mut still_waiting(stderr));
+    let answer = ask_and_say(stderr, |patience| {
+        crate::caller::ask(socket, "app.restart", json!({}), patience)
+    });
     let reply = match answer {
         Ok(reply) => reply,
         Err(err) => {

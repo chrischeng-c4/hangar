@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::caller::{as_json, Failed};
+use crate::caller::{as_json, Failed, Patience};
 use crate::cli::{request, socket_path};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
@@ -207,8 +207,10 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
             Ok(result) => Ok(result),
             Err(why) => return jsonrpc_result(id, tool_error(&why)),
         },
-        // The error output of this process has no reader.
-        None => request(socket, rpc_method, Value::Object(args_obj), &mut || {}),
+        None => {
+            let mut patience = Patience::of_a_tool();
+            request(socket, rpc_method, Value::Object(args_obj), &mut patience)
+        }
     };
     match result {
         Ok(result) => {
@@ -243,7 +245,7 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
         }
         let mut env = crate::new_work::Env::current()?;
         env.socket = socket.to_owned();
-        crate::new_work::start(&request, &env, &mut || {})
+        crate::new_work::start(&request, &env, &mut Patience::of_a_tool())
     })();
     match done {
         Ok(done) => json!({

@@ -89,7 +89,7 @@ An answer can be missing although the command was carried out: the window or the
 
 - There was no answer in time, the connection ended before the answer, or the answer cannot be read.
 - The window says that it took too long and that the command may still be carried out, or what exists by then, such as a worktree or a tab.
-- The window says that a part of the text may have arrived, or that a message may have been sent. That includes a message that is still in the input box after Enter: Claude Code can take the Enter later.
+- The window says that a part of the text may have arrived, or that a message may have been sent. That includes a message that is still in the input box after Enter: Claude Code can take the Enter later. It includes a message behind which another client typed, too: an Enter there sends both. Without other input and without the Enter of Rusterm it is certain that a message was not sent, also when a question came up or the box does not hold exactly the message.
 - `tab open` made the tab, but the line of `--cmd` was not typed, or may not have been.
 - The window could not start the thread that finishes the command.
 
@@ -97,15 +97,17 @@ An answer can be missing although the command was carried out: the window or the
 
 - A command that only reads (`profile list`, `ws list`, `ws discover`, `tab list`, `tab closed`, `tab status`, `tab read`, `tab wait`, `msg history`, and `config auto-nudge` without a value) can always be asked again. Without an answer it ends with 1, and the text says so.
 - `msg send` ends with 0 when the window answered, also when a delivery has the status `failed`, as before. A delivery that may have arrived all the same also has `"outcome": "unknown"`.
-- `wt new` has the same codes ([new-work.md](new-work.md#when-it-returns)). `restart` has its own ([restart-window.md](restart-window.md)). `tty` returns the code of the program, and 125 for each error of its own, also when the connection is lost.
+- `wt new` has the same codes ([new-work.md](new-work.md#when-it-returns)). `restart` has its own ([restart-window.md](restart-window.md)). `pipeline` ends with 1 for each error, also when it is not known. `tty` returns the code of the program, and 125 for each error of its own, also when the connection is lost.
 
-**Why 60 seconds.** The window gives up after 15 seconds. That answer is written by the thread of the connection and does not need the thread of the window. But on a busy Mac that thread is late too: for 55 ms of work a program that macOS held back needed up to 19 s (#318). The old limit left 2 seconds for it. 60 seconds leave 45, more than twice the longest time seen. It is not longer because the shell tool of an agent often ends a command after 120 seconds, and then nobody reads the text at all. The limit counts from the moment the request is sent, however many pieces the answer comes in.
+**Why 60 seconds.** The window gives up after 15 seconds. That answer is written by the thread of the connection and does not need the thread of the window. But on a busy Mac that thread is late too: for 55 ms of work a program that macOS held back needed up to 19 s (#318). The old limit left 2 seconds for it. 60 seconds leave 45, more than twice the longest time seen. It is not longer because the shell tool of an agent often ends a command after 120 seconds, and then nobody reads the text at all. The limit counts from the moment the request is sent, however many pieces the answer comes in. `wt new` asks the window three times and has one limit for all three; what git needs in between does not count.
+
+**An MCP tool waits 45 seconds**, because some clients give up on a tool after 60 seconds, and then nobody hears "not known". That leaves 30 seconds for the answer of the window, still more than the longest time seen.
 
 **While it waits.** After 17 seconds the command writes one line to stderr, `Rusterm has not answered yet, still waiting.`, and never a second one. The window has said by then what goes on, for example that git still works, so the line comes only when the window itself is late. An MCP tool writes no such line, and neither does `tty`, which waits for its user.
 
 **A second try does the work again.** Rusterm does not see that two commands are the same one; a number for that is #362.
 
-**Different versions.** A new command line with an older window knows the case from the text of the error. An older command line with a new window ignores `outcome` and ends with 1, as before.
+**Different versions.** A new command line with an older window knows the case from the text of the error. Some of those texts are the same for a text that was typed and one that was not; then it says "not known". An older command line with a new window ignores `outcome` and ends with 1, as before.
 
 ## 2. JSON-RPC Method Reference (29 Methods)
 

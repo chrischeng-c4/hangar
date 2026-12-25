@@ -35,16 +35,22 @@ impl Outcome {
     /// What an error of a window says that has no field for it (before #354).
     fn of_an_older_window(error: &str) -> Self {
         let nothing = ["nothing was done", "nothing was typed"];
-        let late = error.starts_with("timed out waiting for ")
-            && !nothing.iter().any(|said| error.ends_with(said));
+        let certain = nothing.iter().any(|said| error.ends_with(said));
         let doubt = [
+            "timed out waiting for ",
             "UI is shutting down",
-            "may have arrived",
+            // It had begun.
+            "cannot start a thread",
+            // Also when the text was written and the answer to it was lost.
+            "failed to write to terminal:",
+            "did not answer, so the message was not typed",
             "may have been sent",
             "still in the input box after Enter",
-            "the line of --cmd was not typed",
+            // Also behind the message, perhaps with an Enter.
+            "something else typed into the tab",
+            "a question came up while the message was typed",
         ];
-        match late || doubt.iter().any(|said| error.contains(said)) {
+        match !certain && doubt.iter().any(|said| error.contains(said)) {
             true => Self::Unknown,
             false => Self::NotDone,
         }
@@ -215,14 +221,57 @@ impl Asked {
     }
 }
 
-/// Sends one request to the window at `socket` and waits for its answer.
-/// `waiting` is called once when that takes long, but not for `tty.run`, which
-/// takes as long as its user needs.
+/// How long a command waits for the window, over all of its requests. What it
+/// does between them does not count.
+pub(crate) struct Patience<'a> {
+    limit: Duration,
+    used: Duration,
+    /// When the function is to be called. Taken when it was.
+    say: Option<(Duration, &'a mut dyn FnMut())>,
+}
+
+impl Default for Patience<'_> {
+    fn default() -> Self {
+        Self {
+            limit: crate::control::limits().caller,
+            used: Duration::ZERO,
+            say: None,
+        }
+    }
+}
+
+impl<'a> Patience<'a> {
+    /// `waiting` is called once when the answers take long.
+    pub(crate) fn of_a_command(waiting: &'a mut dyn FnMut()) -> Self {
+        Self {
+            say: Some((crate::control::limits().still_waiting, waiting)),
+            ..Self::default()
+        }
+    }
+
+    /// The error output of an MCP server has no reader.
+    pub(crate) fn of_a_tool() -> Self {
+        Self {
+            limit: crate::control::limits().tool,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn of(limit: Duration) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+}
+
+/// Sends one request to the window at `socket` and waits for its answer. Only
+/// `tty.run` waits without a limit, as long as its user needs.
 pub(crate) fn ask(
     socket: &Path,
     method: &str,
     params: Value,
-    waiting: &mut dyn FnMut(),
+    patience: &mut Patience,
 ) -> Result<Value, Failed> {
     let asked = Asked {
         only_reads: only_reads(method, &params),
@@ -239,14 +288,14 @@ pub(crate) fn ask(
             socket.display()
         ),
     })?;
-    let limits = crate::control::limits();
-    let start = Instant::now();
-    // A terminal waits for its user, but not to be asked for.
+    let limit = patience.limit;
     let ordinary = method != "tty.run";
+    if !ordinary {
+        patience.say = None;
+    }
     let mut waits = Waits {
-        end: start + limits.caller,
-        say: ordinary.then(|| start + limits.still_waiting),
-        waiting,
+        start: Instant::now(),
+        patience,
     };
 
     let mut request = json!({ "id": 1, "method": method, "params": params }).to_string();
@@ -266,7 +315,7 @@ pub(crate) fn ask(
         return Err(format!("{APP} did not take the request; nothing was done").into());
     }
     Err(asked.lost(match lost {
-        Lost::Late => format!("{APP} did not answer in {} s", limits.caller.as_secs_f32()),
+        Lost::Late => format!("{APP} did not answer in {} s", limit.as_secs_f32()),
         Lost::Ended => format!("{APP} closed the connection before it answered"),
     }))
 }
@@ -281,32 +330,42 @@ fn is_late(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
-/// How long the caller waits.
-struct Waits<'a> {
-    end: Instant,
-    /// When `waiting` is to be called. Taken when it was.
-    say: Option<Instant>,
-    waiting: &'a mut dyn FnMut(),
+/// One request, and the patience that it uses up.
+struct Waits<'a, 'b> {
+    start: Instant,
+    patience: &'a mut Patience<'b>,
 }
 
-impl Waits<'_> {
+impl Waits<'_, '_> {
+    fn used(&self) -> Duration {
+        self.patience.used + self.start.elapsed()
+    }
+
     /// Until there is something to do. A limit of zero would be an error.
     fn next(&self) -> Option<Duration> {
-        let next = self.say.map_or(self.end, |say| say.min(self.end));
-        let left = next.saturating_duration_since(Instant::now());
+        let limit = self.patience.limit;
+        let say = self.patience.say.as_ref().map(|(at, _)| *at);
+        let left = say.map_or(limit, |say| say.min(limit));
+        let left = left.saturating_sub(self.used());
         Some(left.max(Duration::from_millis(1)))
     }
 
     /// Called when nothing has come or gone. Whether the time is over.
     fn is_over(&mut self) -> bool {
-        let now = Instant::now();
-        if now >= self.end {
+        let used = self.used();
+        if used >= self.patience.limit {
             return true;
         }
-        if self.say.take_if(|say| now >= *say).is_some() {
-            (self.waiting)();
+        if let Some((_, waiting)) = self.patience.say.take_if(|(at, _)| used >= *at) {
+            waiting();
         }
         false
+    }
+}
+
+impl Drop for Waits<'_, '_> {
+    fn drop(&mut self) {
+        self.patience.used = self.used();
     }
 }
 
@@ -375,6 +434,40 @@ mod tests {
         for (sent, nothing) in [(0, true), (8, true), (9, false), (10, false)] {
             assert_eq!(was_not_whole(sent, 10), nothing, "{sent}");
         }
+    }
+
+    /// `wt new` asks three times.
+    #[test]
+    fn the_requests_of_one_command_have_one_limit_and_one_line() {
+        let socket = format!("/tmp/rt-caller-{}.sock", std::process::id());
+        let socket = Path::new(&socket);
+        let _ = std::fs::remove_file(socket);
+        // It takes the requests and never answers.
+        let window = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        let mut said = 0;
+        let mut waiting = || said += 1;
+        let limit = Duration::from_millis(200);
+        let mut patience = Patience {
+            limit,
+            used: Duration::ZERO,
+            say: Some((Duration::from_millis(50), &mut waiting)),
+        };
+        let first = ask(socket, "tab.list", json!({}), &mut patience);
+        assert!(first.is_err() && patience.used >= limit);
+        let used = patience.used;
+        let waits = Waits {
+            start: Instant::now(),
+            patience: &mut patience,
+        };
+        // The next one has no time of its own.
+        assert_eq!(waits.next(), Some(Duration::from_millis(1)));
+        drop(waits);
+        let second = ask(socket, "tab.open", json!({}), &mut patience).unwrap_err();
+        assert_eq!(second.outcome, Outcome::Unknown);
+        assert!(patience.used > used);
+        assert_eq!(said, 1);
+        drop(window);
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]

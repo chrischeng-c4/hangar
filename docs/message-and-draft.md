@@ -75,7 +75,8 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `Ctrl+S` did not put the draft aside | no |
 | The input box does not hold exactly the message; Enter was not pressed | no |
 | A question came up while the message was typed; Enter was not pressed | no |
-| Something else typed into the tab; Enter was not pressed | no |
+| Something else typed into the tab before the message; Enter was not pressed | no |
+| Something else typed into the tab behind the message; it may have been sent with that | no |
 | The message is still in the input box after Enter | no |
 | The program has ended, or the tab was closed | no |
 | `rustermd` did not answer; the message was not typed | no |
