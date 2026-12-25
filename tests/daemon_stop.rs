@@ -7,6 +7,7 @@
 mod home;
 
 use std::fs;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,13 +115,17 @@ impl Daemon {
 
     /// Waits until `rustermd` has ended and its socket is gone.
     fn wait_for_end(&mut self) {
+        self.wait_for_the_process();
+        assert!(!self.socket.exists(), "the socket is left");
+    }
+
+    fn wait_for_the_process(&mut self) {
         let deadline = Instant::now() + PATIENCE;
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "rustermd did not end");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(self.child.wait().unwrap().success());
-        assert!(!self.socket.exists(), "the socket is left");
     }
 }
 
@@ -211,6 +216,22 @@ fn sigterm_waits_for_the_programs() {
     unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
     daemon.wait_for_end();
     assert_gone(&[pid]);
+}
+
+/// The path belongs to somebody else by then, for example to a newer `rustermd`.
+/// There is no tab, so the stop is quick and nothing else ends the wait.
+#[test]
+fn sigterm_ends_rustermd_without_its_socket_file() {
+    let mut daemon = Daemon::start();
+    fs::remove_file(&daemon.socket).unwrap();
+    let other = UnixListener::bind(&daemon.socket).unwrap();
+    other.set_nonblocking(true).unwrap();
+    // SAFETY: the child of this test.
+    unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
+    daemon.wait_for_the_process();
+    assert!(other.accept().is_err(), "the other one was called");
+    let reached = UnixStream::connect(&daemon.socket).and_then(|_| other.accept());
+    assert!(reached.is_ok(), "its socket file is gone");
 }
 
 #[test]
@@ -370,4 +391,65 @@ fn a_second_rustermd_cannot_start_while_the_first_stops() {
     daemon.wait_for_end();
     assert_eq!(daemon.saved(0), "complete\n");
     assert_gone(&[pid]);
+}
+
+/// What an idle `rustermd` costs in a minute, and how long a new connection
+/// takes until its first answer, and until the status after it.
+///
+/// cargo test --release --test daemon_stop measure_an_idle -- --ignored --nocapture
+#[test]
+#[ignore = "a measurement"]
+fn measure_an_idle_rustermd() {
+    const ROUNDS: usize = 300;
+    let daemon = Daemon::start();
+    let pid = daemon.child.id() as libc::pid_t;
+    std::thread::sleep(Duration::from_secs(1));
+    let (before, since) = (used(pid), Instant::now());
+    std::thread::sleep(Duration::from_secs(60));
+    let (after, seconds) = (used(pid), since.elapsed().as_secs_f64());
+    println!(
+        "idle for {seconds:.1} s: {:.1} ms of the processor, {:.1} wakes in a second",
+        (after.0 - before.0).as_secs_f64() * 1e3,
+        (after.1 - before.1) as f64 / seconds
+    );
+
+    let mut times = [Vec::new(), Vec::new()];
+    for round in 0..ROUNDS {
+        // Not in step with anything that `rustermd` does at fixed times.
+        std::thread::sleep(Duration::from_micros(
+            3_000 + (round as u64 * 7_919) % 17_000,
+        ));
+        let start = Instant::now();
+        let client = DaemonClient::connect(&daemon.socket).unwrap();
+        times[0].push(start.elapsed());
+        client.status().unwrap();
+        times[1].push(start.elapsed());
+    }
+    for (name, times) in ["first answer", "with a status"].iter().zip(&mut times) {
+        times.sort_unstable();
+        let at = |part: usize| times[ROUNDS * part / 100].as_secs_f64() * 1e3;
+        println!(
+            "{name}: median {:.2} ms, 90 % {:.2}, 99 % {:.2}",
+            at(50),
+            at(90),
+            at(99)
+        );
+    }
+}
+
+/// The processor time of this process so far, and how often it was woken.
+#[allow(deprecated)] // The clock of macOS in `libc`; the other crate is not used here.
+fn used(pid: libc::pid_t) -> (Duration, u64) {
+    // SAFETY: a structure of numbers, for which zeros are valid.
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let place: *mut libc::rusage_info_v2 = &mut info;
+    // SAFETY: `place` has room for the version that is asked for.
+    let result = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, place.cast()) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: `base` is valid for the call.
+    unsafe { libc::mach_timebase_info(&mut base) };
+    let ticks = info.ri_user_time + info.ri_system_time;
+    let time = Duration::from_nanos(ticks * u64::from(base.numer) / u64::from(base.denom));
+    (time, info.ri_interrupt_wkups + info.ri_pkg_idle_wkups)
 }

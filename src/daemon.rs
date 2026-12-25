@@ -21,7 +21,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,10 @@ const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// itself, each piece waits until the reader and this end had the processor. It
 /// is a limit and takes no memory by itself.
 const ANSWER_ROOM: libc::c_int = 2 * 1024 * 1024;
+/// How long the accept loop leaves its socket alone after an error, such as no
+/// more open files. macOS drops one waiting connection at each such try, so the
+/// others are kept longer this way.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Resolves the PTY daemon UDS socket path using `override_env` when non-empty,
 /// falling back to `/tmp/rusterm-pty-<euid>.sock`.
@@ -614,6 +618,9 @@ pub struct DaemonState {
     rush: Mutex<Option<RushBridge>>,
     latest_telemetry: Mutex<Option<TelemetrySnapshot>>,
     shutting_down: AtomicBool,
+    /// One for each accept loop on this state. It listens at the other end, and
+    /// hears there that a stop has begun.
+    accepting: Mutex<Vec<UnixStream>>,
     /// Held while the sessions are ended, so that every caller of
     /// [`DaemonState::shutdown`] returns only after they are gone. The value
     /// says whether `ShuttingDown` was emitted.
@@ -647,6 +654,7 @@ impl DaemonState {
             rush: Mutex::new(None),
             latest_telemetry: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+            accepting: Mutex::new(Vec::new()),
             stopping: Mutex::new(false),
             opening: RwLock::new(()),
             closing: Mutex::new(Vec::new()),
@@ -1174,6 +1182,10 @@ impl DaemonState {
     /// the process ends when the accept loop returns.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        for end in std::mem::take(&mut *self.accept_loops()) {
+            // It fails only when that loop is gone.
+            let _ = (&end).write_all(&[1]);
+        }
         // A caller that panicked leaves the rest to the next one.
         let mut announced = self.stopping.lock().unwrap_or_else(PoisonError::into_inner);
         self.hive.shutdown();
@@ -1215,6 +1227,20 @@ impl DaemonState {
         if announce {
             self.emit_event(DaemonEvent::ShuttingDown);
         }
+    }
+
+    fn accept_loops(&self) -> MutexGuard<'_, Vec<UnixStream>> {
+        self.accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Something can be read here as soon as a stop has begun. A stop that began
+    /// before this call is seen only with [`DaemonState::is_shutting_down`].
+    fn stop_signal(&self) -> io::Result<UnixStream> {
+        let (here, there) = UnixStream::pair()?;
+        self.accept_loops().push(here);
+        Ok(there)
     }
 
     #[cfg(test)]
@@ -1305,7 +1331,9 @@ impl DaemonServer {
             Err(err) => return Err(err),
         }
 
+        let stop = state.stop_signal()?;
         let listener = UnixListener::bind(&socket_path)?;
+        let bound = file_at(&socket_path);
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let _ = state.hive_socket.set(socket_path.clone());
@@ -1320,7 +1348,11 @@ impl DaemonServer {
         let accept_thread = thread::Builder::new()
             .name("rustermd-accept".into())
             .spawn(move || {
-                accept_loop(listener, server_state, server_path);
+                accept_loop(listener, stop, server_state, &server_path);
+                // Another `rustermd` may have the path by now.
+                if file_at(&server_path) == bound {
+                    let _ = fs::remove_file(&server_path);
+                }
             })?;
 
         Ok(Self {
@@ -1338,10 +1370,9 @@ impl DaemonServer {
         &self.socket_path
     }
 
-    /// Requests a clean shutdown of the daemon and wakes the accept loop.
+    /// Requests a clean shutdown of the daemon, which ends the accept loop.
     pub fn shutdown(&self) {
         self.state.shutdown();
-        wake_accept_loop(&self.socket_path);
     }
 
     /// Blocks until the daemon accept loop exits, all sessions are reaped, and
@@ -1357,54 +1388,89 @@ impl Drop for DaemonServer {
     fn drop(&mut self) {
         if let Some(handle) = self.accept_thread.take() {
             self.state.shutdown();
-            wake_accept_loop(&self.socket_path);
             let _ = handle.join();
         }
     }
 }
 
-fn wake_accept_loop(socket_path: &Path) {
-    let _ = UnixStream::connect(socket_path);
+/// Which file is at this path. A new one with the same name is another one.
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    let found = fs::symlink_metadata(path).ok()?;
+    Some((found.dev(), found.ino()))
 }
 
-fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, socket_path: PathBuf) {
+/// Where the connections come from. The tests put a stand-in here that counts how
+/// often [`accept_loop`] looks.
+trait Door: AsRawFd + Sized {
+    fn take(&self) -> io::Result<UnixStream>;
+
+    fn wait(&self, stop: &UnixStream) -> io::Result<()> {
+        wait_for_someone(self, stop)
+    }
+}
+
+impl Door for UnixListener {
+    fn take(&self) -> io::Result<UnixStream> {
+        self.accept().map(|(stream, _)| stream)
+    }
+}
+
+/// Sleeps until somebody connects or something is there at `stop`.
+fn wait_for_someone(door: &impl Door, stop: &UnixStream) -> io::Result<()> {
+    let mut ends = [door.as_raw_fd(), stop.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: `ends` holds two entries, and both descriptors stay open.
+    match unsafe { libc::poll(ends.as_mut_ptr(), 2, -1) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Serves each connection on a thread of its own until a stop begins, which it
+/// hears at `stop`. `door` must not block. See `docs/window-and-rustermd.md`.
+fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socket_path: &Path) {
     while !state.is_shutting_down() {
-        match listener.accept() {
-            Ok((stream, _)) => {
+        match door.wait(&stop) {
+            Ok(()) => {}
+            // A signal.
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            // No memory in the kernel, for example. It would say so again at once.
+            Err(_) => {
+                thread::sleep(ACCEPT_PAUSE);
+                continue;
+            }
+        }
+        match door.take() {
+            Ok(stream) => {
                 let _ = stream.set_nonblocking(false);
                 if state.is_shutting_down() {
                     break;
                 }
                 // Only a program of this user gets to the tabs.
                 let own = crate::peer::own_uid();
-                if crate::peer::check_peer(&stream, &socket_path, own).is_err() {
+                if crate::peer::check_peer(&stream, socket_path, own).is_err() {
                     continue;
                 }
                 let conn_state = Arc::clone(&state);
-                let conn_path = socket_path.clone();
                 let _ = thread::Builder::new()
                     .name("rustermd-conn".into())
                     .spawn(move || {
-                        handle_connection(stream, conn_state, conn_path);
+                        handle_connection(stream, conn_state);
                     });
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if state.is_shutting_down() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
+            // It was the stop, and nobody has connected.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            // It would be there again at once, and this thread would only turn.
+            Err(_) => thread::sleep(ACCEPT_PAUSE),
         }
     }
     state.shutdown();
-    let _ = fs::remove_file(&socket_path);
 }
 
-fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: PathBuf) {
+fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
     let Ok(writer_stream) = stream.try_clone() else {
@@ -1471,7 +1537,6 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>, socket_path: P
         }
         if is_shutdown {
             state.shutdown();
-            wake_accept_loop(&socket_path);
             return;
         }
     }
@@ -1854,6 +1919,10 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
 }
 
 #[cfg(test)]
+#[path = "daemon_accept_tests.rs"]
+mod accept_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::home::Alone;
@@ -1989,9 +2058,8 @@ mod tests {
         // `handle_connection` skips blank lines, handles malformed JSON, and serves valid RPCs.
         let (srv_stream, mut cli_stream) = UnixStream::pair().unwrap();
         let state_bg = Arc::clone(&state);
-        let sock_dummy = PathBuf::from("/tmp/hg-dm-unused.sock");
         let conn_thread = thread::spawn(move || {
-            handle_connection(srv_stream, state_bg, sock_dummy);
+            handle_connection(srv_stream, state_bg);
         });
         cli_stream.write_all(b"\n   \n").unwrap();
         let status_req = serde_json::to_string(&DaemonRequest::Status).unwrap();
