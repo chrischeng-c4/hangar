@@ -85,6 +85,21 @@ So the answer to the question for a screen, and only that one, is read straight 
 
 `src/daemon_answer_tests.rs` counts the allocations, compares every kind of answer and thousands of broken lines with the reading in two steps, and has the measurement (`measure_the_answer_with_a_screen`, not part of the suite).
 
+### How the answer with a screen gets through the socket (#353)
+
+A screen of 200x60 is an answer of about 900 KB. macOS gives a Unix socket a send buffer of 8 KB. So `rustermd` wrote 8 KB and slept, the reader woke, took 8 KB and slept, 109 times for one screen, and on a busy Mac each change of thread waits for the processor. The answer was always made completely and written with one call, and no lock of a tab is held while it is written: the rounds came from the buffer alone.
+
+- **`rustermd` asks for a send buffer of 2 MB (`ANSWER_ROOM`) before the first answer of a connection.** Then macOS takes a whole answer at once, up to a screen of about 27,000 cells, and `rustermd` is done with it before the reader begins. A larger answer still goes in a few pieces. Only the buffer of the sender counts: a larger receive buffer in the window changed nothing, so the window cannot correct this for an older `rustermd`.
+- **The window reads up to 256 KB at a time (`READ_SIZE`)**, so it takes such an answer with 4 or 5 calls and not with 109. Each connection keeps this memory, and at most four idle ones are kept.
+- **When macOS refuses the size**, the connection goes on with 8 KB, as before. It does that when the other end has closed already. A size over the limit of the system (`kern.ipc.maxsockbuf`, 8 MB) is no error: macOS takes the limit.
+- **The subscription keeps the 8 KB.** Its messages are small, and `rustermd` drops a subscriber that does not read for 2 s. With a large buffer it would notice that only tens of thousands of messages later.
+
+What is sent does not change, and the protocol version stays 2. An older window reads the answer in pieces of 8 KB, but does not have to wait for each of them. A window with this change and an older `rustermd` work as before.
+
+**A reader that stops in the middle of an answer.** Before, the thread of its connection slept in the write for up to 15 s and then closed the connection. Now the write is done, the thread waits for the next question as on every idle connection, and it ends when the reader closes its end. Other connections and tabs never waited for it, before or after.
+
+**Memory.** The size is a limit and not an allocation: a connection with nothing on its way costs nothing more. What waits in the kernel is what a reader has not taken yet, and `rustermd` had that in its own memory before. A window has at most 26 questions for a screen on their way (2 readers, 24 queues). If all of them stopped at once, 23 MB would wait for screens of 200x60, and 52 MB is the most. macOS has 512 MB for this.
+
 ## Keys (part 2, first pull request)
 
 Each tab has one queue for everything that changes it: keys, pastes, mouse reports, text of control commands, size, scrolling, clearing, the acknowledgement, and the checked line of the resume guard. One writer sends them one after the other and waits for each answer. So the order is the order in which the window took them, across all these kinds.
