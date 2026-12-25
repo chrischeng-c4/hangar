@@ -1367,10 +1367,22 @@ fn wake_accept_loop(socket_path: &Path) {
     let _ = UnixStream::connect(socket_path);
 }
 
-fn accept_loop(listener: UnixListener, state: Arc<DaemonState>, socket_path: PathBuf) {
+/// Where the connections come from. The tests put a stand-in here that counts how
+/// often [`accept_loop`] looks.
+trait Door: AsRawFd {
+    fn take(&self) -> io::Result<UnixStream>;
+}
+
+impl Door for UnixListener {
+    fn take(&self) -> io::Result<UnixStream> {
+        self.accept().map(|(stream, _)| stream)
+    }
+}
+
+fn accept_loop(door: impl Door, state: Arc<DaemonState>, socket_path: PathBuf) {
     while !state.is_shutting_down() {
-        match listener.accept() {
-            Ok((stream, _)) => {
+        match door.take() {
+            Ok(stream) => {
                 let _ = stream.set_nonblocking(false);
                 if state.is_shutting_down() {
                     break;
@@ -1852,6 +1864,10 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
     writer.write_all(&payload)?;
     writer.flush()
 }
+
+#[cfg(test)]
+#[path = "daemon_accept_tests.rs"]
+mod accept_tests;
 
 #[cfg(test)]
 mod tests {
