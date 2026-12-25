@@ -388,7 +388,8 @@ impl DaemonRequest {
     /// Serde reads an enum with a tag into a buffer first, which is an
     /// allocation or more for each cell of a screen. So a screen is read
     /// straight into its type (#314). Every other line, a broken one too, is
-    /// read as the enum, which alone says what it means.
+    /// read as the enum, which alone says what it means. A screen counts only
+    /// when its size is right, in whichever way it was read.
     pub(crate) fn read_answer(&self, line: &str) -> serde_json::Result<DaemonResponse> {
         if matches!(self, Self::Snapshot { .. }) {
             if let Ok(ScreenAnswer {
@@ -396,10 +397,23 @@ impl DaemonRequest {
                 snapshot,
             }) = serde_json::from_str(line)
             {
-                return Ok(DaemonResponse::Snapshot { snapshot });
+                return DaemonResponse::Snapshot { snapshot }.checked();
             }
         }
-        serde_json::from_str(line)
+        serde_json::from_str::<DaemonResponse>(line)?.checked()
+    }
+}
+
+impl DaemonResponse {
+    /// See [`Snapshot::checked`]. Every other answer stays as it is.
+    pub(crate) fn checked(self) -> serde_json::Result<Self> {
+        match self {
+            Self::Snapshot { snapshot } => snapshot
+                .checked()
+                .map(|snapshot| Self::Snapshot { snapshot })
+                .map_err(serde::de::Error::custom),
+            other => Ok(other),
+        }
     }
 }
 

@@ -124,6 +124,12 @@ So the answer to the question for a screen, and only that one, is read straight 
 - Both ways to ask do this: the readers of the window, and the queue of a tab that looks before it types.
 - Fields that this version does not know are skipped, as before. One difference: what is inside such a field is not looked at any more. Before, a number like `1e999`, half of a surrogate pair or a very deep nesting (128 levels, counted from the start of the line) in there made the whole answer an error. `rustermd` never writes these.
 
+**The size of a screen is checked when it is read**, in one place for all who ask (`Snapshot::checked`). The rest of the app finds a cell by its row and column and relies on this.
+
+- A screen without rows or columns, or whose cells are not `columns * rows`, is refused as a whole. The question fails like one with a broken answer, and the tab keeps its last screen until a good one comes.
+- Of any other screen only what does not fit is left out: a link outside the screen, or the place of the cursor. A view further up than the history counts as one at its top.
+- Without the place of the cursor the input box of Claude cannot be read, so a text for it waits or is given back, and Enter is not pressed.
+
 `src/daemon_answer_tests.rs` counts the allocations, compares every kind of answer and thousands of broken lines with the reading in two steps, and has the measurement (`measure_the_answer_with_a_screen`, not part of the suite).
 
 ## Keys (part 2, first pull request)
