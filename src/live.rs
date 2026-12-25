@@ -4067,7 +4067,7 @@ mod tests {
         let file = folder.join("slow.jsonl");
         let record = crate::slow_record::Record::with(file.clone(), || false, || false).unwrap();
         let mut options = SpawnOptions::new("/bin/cat", "/");
-        options.inherit_env = false;
+        options.alone();
         let times = Times::new(7, Some(record.clone()));
         let held = Arc::new(Held {
             inner: InProcessTransport::new(Terminal::spawn(options, || {}).unwrap()),
