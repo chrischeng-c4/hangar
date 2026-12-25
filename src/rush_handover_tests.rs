@@ -174,6 +174,20 @@ fn an_old_daemon_that_ends_late_is_waited_for() {
     assert_eq!(handover.serves(), "b");
 }
 
+/// The number of a process that ended can go to another one, which lives on.
+#[test]
+fn an_old_daemon_whose_number_went_to_another_process_has_ended() {
+    let handover = Handover::new("number", &[]);
+    let mut other = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+    let number = other.id().to_string();
+    fs::write(handover.run.join("other-pid-a"), number).unwrap();
+    handover.until(&mut Supervisor::default(), "Synced");
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(handover.starts(), "a plain, b candidate");
+}
+
 /// The daemon removes `daemon.pid` a moment before it gives its locks back.
 #[test]
 fn the_new_daemon_starts_only_when_the_locks_are_free() {
@@ -273,6 +287,63 @@ fn an_old_daemon_that_is_prepared_and_does_not_say_so_is_let_go() {
     let pid = handover.old.daemon_pid;
     let ends = rpc(&handover.run, "shutdown_for_upgrade", pid);
     assert!(!ends, "the daemon still waits for the update");
+}
+
+/// A no to `activate` says nothing about the Rush. It has no work, so it is
+/// stopped, and tried again later.
+#[test]
+fn a_new_daemon_that_refuses_to_become_active_is_only_late() {
+    let handover = Handover::new("refuses", &["refuse-active-b"]);
+    let mut supervisor = Supervisor::default();
+    handover.until_held(&mut supervisor, "refuse-active-b");
+    no_hurry();
+    handover.until(&mut supervisor, "Update pending");
+    handover.comes("the old daemon never came back", |h| {
+        h.poll(&mut supervisor);
+        h.serves() == "a"
+    });
+    assert_eq!(handover.record(), None);
+    handover.unset("refuse-active-b");
+    AHEAD.set(Duration::from_secs(61));
+    handover.until(&mut supervisor, "Synced");
+    let starts = "a plain, b candidate, a plain, b candidate";
+    assert_eq!(handover.starts(), starts);
+}
+
+/// It ends with 0 when nobody wants it, but it was not wanted because of what
+/// it said about itself.
+#[test]
+fn a_new_daemon_that_is_broken_and_gives_up_by_itself_has_failed() {
+    let handover = Handover::new("gives-up", &["bad-state-b"]);
+    let mut supervisor = Supervisor::default();
+    // Nobody stops it: the time of a step is never over.
+    HELD.set(Some(handover.root.join("never")));
+    handover.until(&mut supervisor, "Mismatch");
+    assert!(handover.record().unwrap().contains(", reason="));
+    assert_eq!(handover.starts(), "a plain, b candidate, a plain");
+}
+
+/// The old one can take long to end. What was wanted then is no longer there,
+/// and this says nothing about it.
+#[test]
+fn a_rush_that_is_installed_during_a_handover_gets_one_of_its_own() {
+    let handover = Handover::new("installed", &["slow-end-a"]);
+    let mut supervisor = Supervisor::default();
+    handover.until_held(&mut supervisor, "slow-end-a");
+    no_hurry();
+    fs::remove_file(&handover.program).unwrap();
+    symlink(stand_in(&handover.root, "c"), &handover.program).unwrap();
+    fs::write(handover.program.with_extension("sha"), "c".repeat(40)).unwrap();
+    handover.set("idle-c");
+    handover.unset("slow-end-a");
+    handover.comes("the old daemon never came back", |h| {
+        h.poll(&mut supervisor);
+        h.serves() == "a"
+    });
+    AHEAD.set(Duration::from_secs(61));
+    handover.until(&mut supervisor, "Synced");
+    assert_eq!(handover.record(), None);
+    assert_eq!(handover.starts(), "a plain, a plain, c candidate");
 }
 
 /// The new Rush is broken, so this stays, also when the old one is slow to

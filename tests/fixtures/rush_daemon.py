@@ -18,6 +18,8 @@ file `held-<what>-<x>`, so a test need not guess how fast the stand-in is:
     bad-state       its state is not in order
     mute-<op>       it does what `<op>` asks and never answers
     drop-<op>       it neither does it nor answers
+    refuse-active   it says no to `activate` and stays a candidate
+    other-pid       it gives the number in this file as its own
     mute-active     after `activate` it answers nothing, not even that
 
 `starts.log` gets a line for each start: the letter, and `candidate` or `plain`.
@@ -45,6 +47,11 @@ ends_at = time.monotonic() + 300
 
 def told(what):
     return (root / f"{what}-{build_id[0]}").exists()
+
+
+def number():
+    other = root / f"other-pid-{build_id[0]}"
+    return int(other.read_text()) if other.exists() else pid
 
 
 def held(what):
@@ -109,7 +116,7 @@ with socket.socket(socket.AF_UNIX) as server:
         ends = False
         reply = {"ok": True}
         if op == "status":
-            reply.update(daemon_pid=pid, state_ok=not told("bad-state"), candidate=candidate,
+            reply.update(daemon_pid=number(), state_ok=not told("bad-state"), candidate=candidate,
                          gate_limit=int(gatefile.read_text()) if gatefile.exists() else 1,
                          build={"build_id": build_id, "protocol_version": 2,
                                 "state_schema_version": 1})
@@ -117,7 +124,7 @@ with socket.socket(socket.AF_UNIX) as server:
             gatefile.write_text(str(request["limit"]))
         elif op == "cancel_upgrade":
             prepared = False
-        elif request.get("pid") != pid:
+        elif request.get("pid") != number():
             reply["ok"] = False
         elif op == "prepare_upgrade":
             prepared = not busy
@@ -126,6 +133,9 @@ with socket.socket(socket.AF_UNIX) as server:
             late = root / "late-when-prepared"
             if prepared and late.exists():
                 Path(late.read_text()).touch()
+        elif op == "activate" and told("refuse-active"):
+            held("refuse-active")
+            reply["ok"] = False
         elif op == "activate" and candidate:
             candidate = False
             activated = True
