@@ -23,6 +23,7 @@ use crate::daemon::{DaemonLayout, DaemonPush, DaemonRequest, SessionInfo, SpawnS
 use crate::daemon_client::DaemonClient;
 use crate::discover;
 use crate::later::{OnWindow, Waiting};
+use crate::layouts::{LastWords, Layouts};
 use crate::live::{Live, SessionId};
 use crate::new_workspace::{self, Answer, ListQuery, Newest, Start};
 use crate::quick_tabs::Look;
@@ -37,8 +38,6 @@ use crate::{
 
 /// Default grace period during which a closed tab's PTY stays alive for instant revival.
 pub const DEFAULT_UNDO_GRACE: Duration = Duration::from_secs(60);
-/// How long a window that closes waits for a late `rustermd`.
-const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// Maximum number of recently closed tabs kept in the reopen stack.
 pub const MAX_CLOSED_TABS: usize = 20;
@@ -143,47 +142,11 @@ impl Drop for Sessions {
 const TABS: &str = "the state of the tabs is not in";
 
 /// A `rustermd` that is gone needs neither the layout nor the switches. `lost`
-/// begins the line that says why another one did not get it. Returns whether
-/// it was taken.
-fn tell(client: &DaemonClient, value: &DaemonRequest, lost: &str) -> bool {
-    let told = client.tell(value);
-    if let Err(error) = &told {
-        if !crate::window_transport::daemon_gone(error) {
+/// begins the line that says why another one did not get it.
+fn tell(client: &DaemonClient, value: &DaemonRequest, lost: &str) {
+    if let Err(error) = client.tell(value) {
+        if !crate::window_transport::daemon_gone(&error) {
             eprintln!("{CLI}: {lost} {DAEMON}: {error}");
-        }
-    }
-    told.is_ok()
-}
-
-/// The layout for the next window. One that `rustermd` has is not sent again.
-struct Layouts {
-    /// The one that was sent last, unless that failed, and whether `rustermd`
-    /// was gone then: what it had before counts no more.
-    last: Arc<Mutex<Option<(bool, DaemonLayout)>>>,
-    worker: Newest<DaemonLayout>,
-}
-
-impl Layouts {
-    fn new(client: Arc<DaemonClient>) -> Self {
-        let last = Arc::<Mutex<Option<(bool, DaemonLayout)>>>::default();
-        let sent = Arc::clone(&last);
-        let worker = Newest::new(move |layout: DaemonLayout| {
-            let request = DaemonRequest::SaveLayout {
-                layout: layout.clone(),
-            };
-            if !tell(&client, &request, TABS) {
-                lock(&sent).take_if(|(_, last)| *last == layout);
-            }
-        });
-        Self { last, worker }
-    }
-
-    fn ask(&self, layout: DaemonLayout, gone: bool) {
-        let next = (gone, layout);
-        let mut last = lock(&self.last);
-        if last.as_ref() != Some(&next) {
-            self.worker.ask(next.1.clone());
-            *last = Some(next);
         }
     }
 }
@@ -277,7 +240,7 @@ pub(crate) struct Sessions {
     /// Closed tabs of which `rustermd` may not have heard yet.
     closing: RefCell<Vec<Rc<Live>>>,
     /// When the wait of [`Self::flush`] is over.
-    last_words: Cell<Option<Instant>>,
+    pub(crate) last_words: LastWords,
     /// Grace period before a soft-closed tab's PTY is reaped.
     undo_grace: Cell<Duration>,
     next: Cell<SessionId>,
@@ -646,7 +609,7 @@ impl Sessions {
             tabs: RefCell::default(),
             parked: RefCell::default(),
             closing: RefCell::default(),
-            last_words: Cell::new(None),
+            last_words: LastWords::default(),
             undo_grace: Cell::new(DEFAULT_UNDO_GRACE),
             next: Cell::new(0),
             launch: Arc::new(launch),
@@ -910,10 +873,10 @@ impl Sessions {
     }
 
     /// The window is about to end: waits until `rustermd` has what was typed,
-    /// the tabs that were closed and the last layout, for [`LAST_WORDS`] at the
+    /// the tabs that were closed and the last layout, for [`LastWords`] at the
     /// most.
     pub(crate) fn flush(&self) {
-        self.last_words.set(Some(Instant::now() + LAST_WORDS));
+        self.last_words.begin(Instant::now());
         self.flush_rest();
     }
 
@@ -921,15 +884,14 @@ impl Sessions {
     /// that wait is over. Without one it waits as long as that.
     pub(crate) fn flush_rest(&self) {
         let Some(daemon) = &self.daemon else { return };
-        let end = self.last_words.get();
-        let end = end.unwrap_or_else(|| Instant::now() + LAST_WORDS);
+        let end = self.last_words.end(Instant::now());
         for live in self.all_live().iter().chain(&self.all_parked_live()) {
             live.transport().flush(end);
         }
         for live in self.closing.take() {
             live.transport().flush(end);
         }
-        daemon.layouts.worker.flush(end);
+        daemon.layouts.flush(end);
         daemon.nudges.flush(end);
         daemon.switches.worker.flush(end);
     }

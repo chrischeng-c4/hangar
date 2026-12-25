@@ -44,6 +44,7 @@ mod hive_view;
 mod input;
 mod input_box;
 mod later;
+mod layouts;
 use later::Reply;
 use quick_tabs::{
     close_quick_tab_picker, create_quick_tab_worktree, open_quick_tab_picker,
