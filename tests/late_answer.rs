@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rusterm::control::{use_limits, Limits};
 use serde_json::{json, Value};
-use support::slow_app::{empty_home, App};
+use support::slow_app::{empty_home, wait, App};
 use support::slow_daemon::Cut;
 use support::PATIENCE;
 
@@ -374,6 +374,14 @@ fn the_texts_of_an_older_window_are_known() {
                 .to_owned(),
             3,
         ),
+        (
+            "not sent: the message is still in the input box after Enter".to_owned(),
+            3,
+        ),
+        (
+            "failed to write to terminal: the line of --cmd was not typed".to_owned(),
+            3,
+        ),
     ] {
         let window = StandIn::says(refused(&error, None));
         let ran = run(&window.0, PROMPT, &["tab", "send", "3", "text"]);
@@ -481,10 +489,14 @@ fn window(tag: &str) -> App {
 
 type Asked = mpsc::Receiver<Ran>;
 
-fn ask(app: &App, args: &'static [&'static str]) -> Asked {
+fn ask(app: &App, args: &[&str]) -> Asked {
     let (send, answer) = mpsc::channel();
     let control = app.control.clone();
-    std::thread::spawn(move || send.send(run(&control, PROMPT, args)));
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    std::thread::spawn(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        send.send(run(&control, PROMPT, &args))
+    });
     answer
 }
 
@@ -536,7 +548,7 @@ fn a_tab_whose_shell_is_on_its_way_is_not_known() {
 /// The connection to `rustermd` breaks while a text is written, and another
 /// client types too. The window counts what was typed, so without the other
 /// client it knows that the text has arrived.
-fn lose_a_write(app: &mut App, tab: u64, args: &'static [&'static str]) -> Ran {
+fn lose_a_write(app: &mut App, tab: u64, args: &[&str]) -> Ran {
     let before = app.daemon.asked("write_user", Some(tab));
     app.daemon.hold(&["write_user"], LONG);
     app.daemon.cut("write_user", Cut::After);
@@ -578,6 +590,61 @@ fn a_tab_that_is_open_without_its_line_is_not_known() {
     let mut app = window("line-lost");
     let ran = lose_a_write(&mut app, 1, &["tab", "open", "--bg", "--cmd", "text"]);
     ran.is_unknown(&["the tab is open as session 1", "--cmd"]);
+}
+
+/// The line is refused at once, and the tab was there before.
+#[test]
+fn a_line_that_a_used_tab_does_not_take_is_not_carried_out() {
+    let mut app = window("reuse-ended");
+    app.direct.write_user(0, b"\x04").expect("the end of input");
+    wait(&mut app.harness, "the ended shell", |h| {
+        h.runtime().dom().by_id("start-again").is_some()
+    });
+    app.settle();
+    let list = app.ask("tab.list");
+    let path = list["tabs"][0]["path"].as_str().expect("a folder");
+    let asked = ask(
+        &app,
+        &[
+            "tab", "open", "--bg", "--reuse", "--cwd", path, "--cmd", "text",
+        ],
+    );
+    let ran = end(&mut app, &asked);
+    ran.is_not_done();
+    assert!(ran.err.contains("failed to write"), "{ran:?}");
+}
+
+/// The second try finds the worktree, and the first one names it.
+#[test]
+fn a_worktree_without_a_tab_is_named() {
+    let folder = std::env::temp_dir().join(format!("rt-late-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("repo")).unwrap();
+    let folder = std::fs::canonicalize(folder).unwrap();
+    let repo = folder.join("repo");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.invalid"],
+        &["commit", "-q", "--allow-empty", "-m", "one"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        git.arg("-C").arg(&repo).args(args);
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        assert!(git.status().expect("git").success(), "{args:?}");
+    }
+    let mut app = window("worktree-left");
+    use_limits(PROMPT);
+    for _ in 0..2 {
+        app.daemon.cut("spawn_session", Cut::Before);
+    }
+    let params = json!({"cwd": repo, "worktree": "side", "focus": false});
+    let asked = app.begin("tab.open", params);
+    let error = app.end(&asked).expect_err("no shell");
+    let place = folder.join("repo-wt/side");
+    assert!(place.join(".git").exists(), "{error}");
+    assert!(error.contains(place.to_str().unwrap()), "{error}");
+    assert!(error.contains("branch side"), "{error}");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// What a client of its own reads.

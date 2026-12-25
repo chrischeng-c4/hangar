@@ -1359,7 +1359,11 @@ mod tests {
             claude.ignores_enter = true;
             let mut tab = Model::new(claude);
             let why = Why::StillThere;
-            assert_eq!(tab.send("hi"), Answer::Not { why, stashed });
+            let answer = tab.send("hi");
+            assert_eq!(answer, Answer::Not { why, stashed });
+            // Claude Code can still take it.
+            let (_, outcome) = answer.not_sent().expect("a reason");
+            assert_eq!(outcome, Outcome::Unknown);
             assert_eq!(tab.claude.draft(), "hi");
             assert_eq!(tab.writes.last().map(Vec::as_slice), Some(&b"\r"[..]));
             assert!(tab.writes.len() <= 3, "{:?}", tab.writes);
@@ -1410,6 +1414,13 @@ mod tests {
         let mut tab = codex("idle");
         assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+
+        // A text that is on its way, or its Enter, can have arrived.
+        for writes in [0, 1] {
+            let mut tab = codex("idle");
+            tab.broken_after = Some(writes);
+            assert_eq!(tab.send("hi"), not(Why::Unknown), "{writes}");
+        }
 
         let mut tab = codex("idle");
         tab.half = true;
