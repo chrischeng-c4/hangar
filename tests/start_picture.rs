@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::old_install::MacProcesses;
+use serde_json::json;
 use support::slow_app::{empty_home, ECHO};
 use support::slow_daemon::SlowDaemon;
 use support::start_host::Host;
@@ -268,6 +269,35 @@ fn a_stop_that_has_begun_is_told_after_the_wait() {
     assert_eq!(first, "", "the stop was waited for before the picture");
     assert_eq!(launched, 0);
     assert!(!socket.exists(), "a rustermd was started");
+}
+
+/// The terminals of closed tabs end before there are tabs (#291). The window
+/// shows the page meanwhile, and waits for them no longer than before.
+#[test]
+fn closed_tabs_that_end_late_do_not_hold_the_window() {
+    let (daemon, direct) = with_a_tab("closed");
+    let id = "00000000-0000-4000-8000-000000000002";
+    let options = sh(ECHO).env("RUSTERM_TAB_ID", id);
+    let closed = SpawnSessionRequest::from_options("w".into(), options, false);
+    let closed = direct.spawn_session(closed).unwrap().id;
+    let named = json!([{ "tab_id": id, "live": closed }]);
+    let layout = json!({ "snapshot": { "closed_tabs": named }, "selected": 0, "workspaces": [] });
+    direct
+        .save_layout(serde_json::from_value(layout).unwrap())
+        .unwrap();
+    daemon.hold(&["close_session"], HELD);
+    let before = requests_of_this_thread();
+    // It takes more than the time in which the window says nothing.
+    let mut host = waiting(&daemon);
+    assert_eq!(daemon.asked("close_session", Some(closed)), 1);
+    host.wait("tab", |h| h.grid(0).contains("ready"));
+    assert!(
+        host.start.elapsed() < HELD / 9,
+        "{:?}",
+        host.start.elapsed()
+    );
+    assert_eq!(requests_of_this_thread(), before);
+    assert_eq!(host.launched.load(Ordering::SeqCst), 0);
 }
 
 #[test]
