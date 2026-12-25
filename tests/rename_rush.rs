@@ -2,6 +2,9 @@
 //! import by rush 0.7.1 say what sections 1.3 and 4.5 of `docs/rename.md`
 //! say.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::Path;
 

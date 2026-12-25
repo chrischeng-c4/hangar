@@ -1,4 +1,5 @@
 use super::*;
+use crate::home::Alone;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -511,18 +512,28 @@ fn a_hidden_program_below_one_with_the_old_folder_leaves_it_running() {
 fn a_hidden_program_that_names_the_old_folder_leaves_it_running() {
     let mut daemon = Daemon::start(json!({}));
     let shim = daemon.dir.join("shims/sh");
-    let system = Other::start(
-        Command::new("/bin/sh")
-            .args(["-c", "read line"])
-            .arg(&shim)
-            .env_clear(),
-    )
-    .started("shims/sh", false);
-    let why = left(stop_one(&daemon.dirs()));
-    assert!(why.contains(&system.0.id().to_string()), "{why}");
-    // The reason says how many could not be asked.
-    assert!(why.contains("hid the environment"), "{why}");
-    daemon.untouched();
+    // Whether macOS hides the environment of its own shell depends on System
+    // Integrity Protection. It never hides the one of a copy.
+    let copy = daemon.dir.join("a-shell");
+    fs::copy("/bin/bash", &copy).unwrap();
+    for (program, shown) in [(Path::new("/bin/sh"), false), (&copy, true)] {
+        let system = Other::start(
+            Command::new(program)
+                .args(["-c", "read line"])
+                .arg(&shim)
+                .alone(),
+        )
+        .started("shims/sh", shown);
+        let fake = Fake {
+            hides: Some(system.0.id()),
+            ..Fake::default()
+        };
+        let why = left(stop_with(&daemon, &fake));
+        assert!(why.contains(&system.0.id().to_string()), "{why}");
+        // The reason says how many could not be asked.
+        assert!(why.contains("hid the environment"), "{why}");
+        daemon.untouched();
+    }
 }
 
 #[test]
@@ -1072,7 +1083,7 @@ fn real_old_rush_is_stopped_and_its_state_imported() {
         Command::new(&old)
             .args(["--daemon", "--dir"])
             .arg(&dirs.daemon)
-            .env_clear()
+            .alone()
             .env("HOME", &places.home),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1232,7 +1243,7 @@ fn the_arguments_that_the_kernel_gives_are_read_as_they_are() {
                 Command::new(&program)
                     .arg0(first)
                     .arg("60")
-                    .env_clear()
+                    .alone()
                     .env("RUSH_DAEMON_DIR", &dir),
             )
             .started("60", true);

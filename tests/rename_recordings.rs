@@ -3,6 +3,9 @@
 //! `docs/rename.md` says. A change of the table or a new recording that says
 //! something else fails here.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::Path;
 

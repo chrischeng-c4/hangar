@@ -4,10 +4,14 @@
 //! only the processes that work in the trial folder, so that the app of the
 //! user is no part of it.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::move_in::{After, Env, Machine, Mover, Screen, Window};
 use rusterm::move_view::{begin, Begin, Outside};
 use rusterm::names;
@@ -129,7 +133,7 @@ fn window(case: &Path, seconds: u64) {
             .env("PATH", &bin)
             .env("PS1", "$ ")
             .env("STANDIN_LOG", &log);
-        options.inherit_env = false;
+        options.alone();
         Ok(Launch {
             options,
             fallback: false,

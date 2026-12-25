@@ -1,6 +1,9 @@
 //! The prompt of a tab of `rustermd` (#75): the daemon checks and writes, on a
 //! socket of its own. An older daemon is a stub.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;

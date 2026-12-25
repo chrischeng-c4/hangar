@@ -815,6 +815,7 @@ fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Alone;
 
     #[test]
     fn heuristic_classifier_positive_cases() {
@@ -1039,7 +1040,7 @@ mod tests {
         assert_eq!(handle.nudge_count(999), 0);
         daemon.set_auto_nudge(Some(false), vec![(1, true)]);
         let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp").args(["-c", "read x"]);
-        opts.inherit_env = false;
+        opts.alone();
         let spawned = daemon
             .spawn_session(crate::daemon::SpawnSessionRequest::from_options(
                 "ws".into(),

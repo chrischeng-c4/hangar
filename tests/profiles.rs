@@ -1,3 +1,6 @@
+#[path = "support/home.rs"]
+mod home;
+
 use rusterm::{
     profiles::{AuthSource, Binding},
     AutoNudgeSource, FeatureFlag, Program, Rusterm, Session, Status, Workspace,

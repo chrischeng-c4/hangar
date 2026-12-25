@@ -5,10 +5,14 @@
 //! These tests have a file of their own: the load they make would slow the
 //! other terminal tests, and Cargo runs one test file at a time.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::Duration;
 
+use home::Alone;
 use rusterm::terminal::{ExitStatus, Snapshot, SpawnOptions, State, Terminal};
 
 /// Far above what one run needs, so a loaded machine does not fail it.
@@ -44,7 +48,7 @@ fn every_time(
                 scope.spawn(|| {
                     while started.fetch_add(1, Ordering::Relaxed) < runs {
                         let mut options = SpawnOptions::new(program, "/").args(args);
-                        options.inherit_env = false;
+                        options.alone();
                         let (sender, wakes) = mpsc::channel();
                         let terminal = Terminal::spawn(options, move || {
                             let _ = sender.send(());

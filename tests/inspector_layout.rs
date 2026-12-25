@@ -1,5 +1,8 @@
 //! The layout of the Tab Inspector, measured with the fonts of the app.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::time::Instant;
 
 use rusterm::{Program, Rusterm, Session, Status, Workspace};
