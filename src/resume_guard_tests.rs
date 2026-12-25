@@ -497,6 +497,13 @@ pub(crate) fn open(
                     let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
                     options.inherit_env = false;
+                    // The shell must not find the home and the history of the
+                    // user (#346).
+                    let home = std::env::temp_dir().join(format!("hg-home-{}", std::process::id()));
+                    fs::create_dir_all(&home).unwrap();
+                    options = options
+                        .env("HOME", home.display().to_string())
+                        .env("HISTFILE", "/dev/null");
                     if bin.join("prompt.sh").exists() {
                         options = options.args([bin.join("prompt.sh")]);
                     }
@@ -885,7 +892,7 @@ fn the_resume_button_types_the_end_of_the_chain() {
     assert_eq!(pressed("x").as_deref(), Some("claude --resume y"));
 }
 
-fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSessionInfo>) -> Rusterm {
+pub(crate) fn after(mut shown: Rusterm, exit: bool, claude: Option<ClaudeSessionInfo>) -> Rusterm {
     shown.workspaces[0].sessions[0].live = Some(1);
     let exit = exit.then_some(crate::terminal::ExitStatus::Signal(1));
     shown.session_changed(1, exit, None, claude.as_ref(), false);
@@ -1069,24 +1076,6 @@ fn a_waiting_id_that_was_cleared_away_goes_with_the_sign_in() {
     shown.signed_in_answer(PROFILE.to_owned(), true);
     let shown = after(shown, false, info("fresh", Some("x")));
     assert_eq!(ids(first(&shown)), both(Some("fresh"), None));
-}
-
-/// The first answer can come before the user has signed in.
-#[test]
-fn the_sign_in_is_asked_again_while_the_taken_up_conversation_runs() {
-    let home = Home::new();
-    home.said("own");
-    home.said("x");
-    let mut shown = rusterm(vec![tab(Some("own"), Some("x"))]);
-    shown.profile.id = PROFILE.to_owned();
-    let seen = info("x", Some("x"));
-    assert!(shown.wants_sign_in(first(&shown), seen.as_ref()));
-    let mut shown = after(shown, false, seen.clone());
-    shown.signed_in_answer(PROFILE.to_owned(), false);
-    assert!(shown.wants_sign_in(first(&shown), seen.as_ref()));
-    assert!(!shown.wants_sign_in(first(&shown), None));
-    shown.signed_in_answer(PROFILE.to_owned(), true);
-    assert!(!shown.wants_sign_in(first(&shown), seen.as_ref()));
 }
 
 #[test]

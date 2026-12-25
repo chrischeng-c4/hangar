@@ -13,12 +13,13 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action, Sender};
 use weave_surface::desktop::{BannerSeverity, BannerView};
 
-use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
+use crate::claude_session::is_valid_session_id;
 use crate::live::SessionId;
 use crate::look::UI_FONT_FAMILY;
 use crate::names::APP;
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Guard, Places, Why};
+use crate::resume_look::Held;
 use crate::sessions::Sessions;
 use crate::start_claude::{resume_line, Click};
 use crate::start_claude_view::reason;
@@ -281,6 +282,12 @@ pub(crate) struct Told {
     outcome: Outcome,
 }
 
+impl Told {
+    pub(crate) fn tab_id(&self) -> &str {
+        &self.tab_id
+    }
+}
+
 impl Press {
     pub(crate) fn new(
         kind: Kind,
@@ -404,18 +411,6 @@ impl Rusterm {
         self.notices.insert(tab_id.to_owned(), notice);
     }
 
-    /// Whether the tab has a notice about another conversation than its own,
-    /// and its own one is the `detected` one.
-    pub(crate) fn notice_is_over(
-        &self,
-        tab: &Session,
-        detected: Option<&ClaudeSessionInfo>,
-    ) -> bool {
-        let notice = self.notices.get(&tab.tab_id).filter(|n| !n.listed);
-        let own = notice.and_then(|notice| notice.own.as_deref());
-        own.is_some_and(|own| self.shows(tab, own, detected))
-    }
-
     /// What a press in the tab asks about. The tabs that have a conversation
     /// count, and not those that wait for one: each of them may get it.
     pub(crate) fn click(&self, tab_id: &str, id: &str) -> Option<Click> {
@@ -428,7 +423,7 @@ impl Rusterm {
             .flat_map(|desk| &desk.workspaces)
             .flat_map(|workspace| &workspace.sessions)
             .filter(|tab| tab.tab_id != tab_id)
-            .filter_map(|tab| tab.claude_session_id.clone())
+            .filter_map(crate::resume_look::own_by_now)
             .collect();
         Some(Click {
             tab_id: tab_id.to_owned(),
@@ -517,7 +512,16 @@ impl Rusterm {
     }
 
     /// Takes the answer to a press. Only a line that was typed changes the tab.
+    /// While the ids of the tab wait for the disk, the answer waits too.
     pub(crate) fn told(&mut self, told: Told) {
+        let tab_id = told.tab_id.clone();
+        if let Some(Held::Told(told)) = self.hold(&tab_id, Held::Told(told)) {
+            self.is_told(told);
+        }
+    }
+
+    /// The same, for a tab whose ids are decided.
+    pub(crate) fn is_told(&mut self, told: Told) {
         // Also for a tab that was closed: it can come back.
         if let Some(notice) = self.notices.get_mut(&told.tab_id) {
             notice.checking = false;
