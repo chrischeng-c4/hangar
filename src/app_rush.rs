@@ -17,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::build_info::Late;
 
 /// Asks a program for the commit it was built from.
-type Revision = dyn Fn(&Path) -> Result<Option<String>, Late>;
+type Revision<'a> = dyn Fn(&Path) -> Result<Option<String>, Late> + 'a;
 
 /// The program of the rush in the app, below `Contents`.
 const HELPER: &str = "Contents/Helpers/rush";
@@ -134,7 +134,7 @@ pub(crate) fn install_bytes(
     bin: &Path,
     commit: &str,
     legacy: Option<&Path>,
-    revision: &Revision,
+    revision: &Revision<'_>,
 ) -> io::Result<PathBuf> {
     if commit.len() != COMMIT_DIGITS
         || !commit
@@ -202,7 +202,7 @@ fn keep_previous(
     former: Option<&Path>,
     commit: &str,
     legacy: Option<&Path>,
-    revision: &Revision,
+    revision: &Revision<'_>,
 ) {
     if let Some(former) = former.filter(|former| is_plain_file(&former.join("rush"))) {
         let name = former.file_name().and_then(|name| name.to_str());
