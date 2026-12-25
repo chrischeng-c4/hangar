@@ -102,6 +102,8 @@ struct AppState {
     program: String,
     /// Whether the typed line is run.
     run_line: bool,
+    /// `tab.open` loses its connection before the answer.
+    lost: bool,
     children: Vec<Arc<Mutex<Child>>>,
 }
 
@@ -155,6 +157,7 @@ impl App {
                 let result = match request["method"].as_str().unwrap() {
                     "workspace.list" => json!({ "workspaces": state.workspaces }),
                     "tab.list" => json!({ "tabs": state.tabs }),
+                    "tab.open" if state.lost => continue,
                     "tab.open" => {
                         if state.run_line {
                             let mut shell = Command::new("/bin/sh");
@@ -1030,6 +1033,66 @@ fn the_program_prints_what_it_made_and_why_it_could_not() {
         .output()
         .unwrap();
     assert_eq!(late.status.code(), Some(1));
+}
+
+/// The app may have opened the tab all the same (#354).
+#[test]
+fn without_an_answer_about_the_tab_nobody_knows() {
+    let world = World::new();
+    world.app.set(|s| s.lost = true);
+    let out = program(&world, &["wt", "new", "fix", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["outcome"], "unknown");
+    let error = said["error"].as_str().unwrap();
+    let place = world.dir.join("repo/main-wt/fix");
+    for part in [
+        "Left in place",
+        place.to_str().unwrap(),
+        "branch fix",
+        "a tab may still open",
+        "`rusterm tab list`",
+    ] {
+        assert!(error.contains(part), "no {part}: {error}");
+    }
+    assert!(!error.contains("no tab"), "{error}");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.starts_with("rusterm wt new: "), "{text}");
+    assert!(text.contains(error), "{text}");
+
+    let out = program(&world, &["wt", "new", "fix", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "it exists now: {out:?}");
+    assert!(out.stdout.is_empty(), "as before: {out:?}");
+}
+
+#[test]
+fn the_mcp_tool_says_whether_it_is_known() {
+    let world = World::new();
+    world.app.set(|s| s.lost = true);
+    let mut child = program(&world, &["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for id in 0..2 {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "rusterm_new_worktree", "arguments": {"name": "fix"}}});
+        writeln!(stdin, "{call}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let outcomes: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|answer| answer["result"]["structuredContent"]["outcome"].clone())
+        .collect();
+    // The second time the folder is there.
+    assert_eq!(outcomes, ["unknown", "not_done"]);
 }
 
 #[test]

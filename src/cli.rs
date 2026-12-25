@@ -59,7 +59,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
     // terminal or this connection cancels the request.
     if method != "tty.run" {
         stream
-            .set_read_timeout(Some(crate::control::ANSWER_TIMEOUT))
+            .set_read_timeout(Some(crate::control::limits().caller))
             .map_err(|err| format!("Failed to configure socket read timeout: {err}"))?;
     }
     stream
@@ -3234,6 +3234,28 @@ mod restart_command_tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = restart_from_cli_in(&socket, None, Duration::ZERO, &mut out, &mut err);
         assert_eq!(code, 2);
+    }
+
+    /// The window can restart all the same.
+    #[test]
+    fn a_window_that_ends_before_it_answers_exits_3() {
+        let socket = PathBuf::from(format!("/tmp/hg-rc-{}-gone.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let asked = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .unwrap();
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = restart_from_cli_in(&socket, None, Duration::ZERO, &mut out, &mut err);
+        asked.join().unwrap();
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(code, 3);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("nobody knows"), "{err}");
     }
 
     #[test]

@@ -27,8 +27,38 @@ use serde_json::{json, Value};
 /// Timeout for ordinary client reads/writes and waiting on UI dispatch.
 /// A tty.run reply can take as long as the user's interaction.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a client waits: longer than the window, whose error says more.
-pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(17);
+
+/// How long the two sides of a request wait.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The window says that it took too long.
+    pub window: Duration,
+    /// The caller says once that it still waits.
+    pub still_waiting: Duration,
+    /// The caller gives up.
+    pub caller: Duration,
+}
+
+pub const LIMITS: Limits = Limits {
+    window: REQUEST_TIMEOUT,
+    still_waiting: Duration::from_secs(17),
+    caller: Duration::from_secs(17),
+};
+
+thread_local! {
+    static OF_THIS_THREAD: std::cell::Cell<Limits> = const { std::cell::Cell::new(LIMITS) };
+}
+
+/// For tests: the limits of the callers and the windows of this thread.
+#[doc(hidden)]
+pub fn use_limits(limits: Limits) {
+    OF_THIS_THREAD.set(limits);
+}
+
+pub(crate) fn limits() -> Limits {
+    OF_THIS_THREAD.get()
+}
+
 /// How often a request looks whether its caller still waits.
 const LOOK_FOR_CALLER: Duration = Duration::from_millis(250);
 
@@ -266,6 +296,7 @@ impl ControlServer {
         let active_clients = Arc::new(AtomicUsize::new(0));
 
         let accept_shutdown = Arc::clone(&shutdown);
+        let limit = limits().window;
         let thread = thread::Builder::new()
             .name("rusterm-ctl-accept".to_owned())
             .spawn(move || {
@@ -275,6 +306,7 @@ impl ControlServer {
                     &dispatch,
                     &accept_shutdown,
                     &active_clients,
+                    limit,
                 );
             })
             .map_err(|err| {
@@ -350,6 +382,7 @@ fn accept_loop(
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &Arc<AtomicBool>,
     active_clients: &Arc<AtomicUsize>,
+    limit: Duration,
 ) {
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -416,7 +449,7 @@ fn accept_loop(
                                 }
                             }
                             let _guard = ActiveGuard(active);
-                            handle_client(stream, &dispatch, &shutdown);
+                            handle_client(stream, &dispatch, &shutdown, limit);
                         });
                     if spawned.is_err() {
                         active_clients.fetch_sub(1, Ordering::AcqRel);
@@ -496,6 +529,7 @@ fn handle_client(
     stream: UnixStream,
     dispatch: &Arc<dyn Fn(ControlEnvelope) + Send + Sync>,
     shutdown: &AtomicBool,
+    limit: Duration,
 ) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
@@ -602,7 +636,7 @@ fn handle_client(
             }
         }
 
-        let end = Instant::now() + REQUEST_TIMEOUT;
+        let end = Instant::now() + limit;
         let mut left_us = false;
         let response = loop {
             let left = end.saturating_duration_since(Instant::now());
@@ -721,7 +755,7 @@ pub fn send_request(socket: &Path, method: &str, params: Value) -> Result<Value,
         )
     })?;
     if method != "tty.run" {
-        let _ = stream.set_read_timeout(Some(ANSWER_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(limits().caller));
     }
     let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
 
