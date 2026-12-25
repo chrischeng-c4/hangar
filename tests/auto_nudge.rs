@@ -1,9 +1,13 @@
 //! Integration tests for Claude Code Auto-Ask nudge (`#36`, Stitch Screen `c63ede278bcb4b7792ba368670c0f8aa`).
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::auto_nudge::{attach_auto_nudge, AutoNudgeConfig, AutoNudgeNotice};
 use rusterm::claude_session::encode_project_dir;
 use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
@@ -72,7 +76,7 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
             ),
         ])
         .env("PATH", "/usr/bin:/bin");
-    opts.inherit_env = false;
+    opts.alone();
     let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
     let info = daemon.state().spawn_session(req).unwrap();
     let transport = daemon.state().get_transport(info.id).unwrap();
@@ -134,7 +138,7 @@ fn a_draft_in_the_input_box_is_not_nudged() {
         let mut opts = SpawnOptions::new("/bin/sh", &cwd)
             .args(["-c", &script])
             .env("PATH", "/usr/bin:/bin");
-        opts.inherit_env = false;
+        opts.alone();
         let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
         tabs.push(daemon.state().spawn_session(req).unwrap().id);
     }
@@ -183,7 +187,7 @@ fn user_input_during_debounce_cancels_pending_nudge() {
             "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; sleep 0.25; printf '\\033]7501;state=done:app=claude-code\\033\\\\'; echo READY; sleep 5",
         ])
         .env("PATH", "/usr/bin:/bin");
-    opts.inherit_env = false;
+    opts.alone();
     let req = SpawnSessionRequest::from_options("devops".into(), opts, false);
     let info = daemon.state().spawn_session(req).unwrap();
     let transport = daemon.state().get_transport(info.id).unwrap();

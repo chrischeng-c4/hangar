@@ -1804,6 +1804,7 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Alone;
     use std::io::BufRead;
     use std::sync::atomic::AtomicU64;
 
@@ -2109,7 +2110,7 @@ mod tests {
         let fake_rush = fake_dir.join("rush");
         std::os::unix::fs::symlink("/bin/sh", &fake_rush).unwrap();
         let mut rush_opts = SpawnOptions::new(&fake_rush, "/tmp").args(["-c", "echo ok"]);
-        rush_opts.inherit_env = false;
+        rush_opts.alone();
         let spawned = state
             .spawn_session(SpawnSessionRequest::from_options(
                 "ws".into(),
@@ -2138,7 +2139,7 @@ mod tests {
         let spawning = {
             let state = Arc::clone(&state);
             let mut options = SpawnOptions::new(&rush, "/").args(["-c", "sleep 30"]);
-            options.inherit_env = false;
+            options.alone();
             thread::spawn(move || {
                 state.spawn_session(SpawnSessionRequest::from_options(
                     "ws".into(),

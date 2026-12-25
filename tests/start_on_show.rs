@@ -18,6 +18,7 @@ use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::Launch;
 use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
+use support::home::Alone;
 use support::sh;
 use support::slow_daemon::{Cut, SlowDaemon};
 use surface_app::{Event, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
@@ -987,7 +988,7 @@ fn cli(desk: &mut Desk, args: &[&str]) -> (String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rusterm"));
     command
         .args(args)
-        .env_clear()
+        .alone()
         .env("HOME", home())
         .env("RUSTERM_SOCKET", &desk.control)
         .env("RUSTERM_WORKSPACE", "home");

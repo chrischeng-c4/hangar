@@ -39,6 +39,47 @@ const NAMES_FILES_OF_THE_USER: &[&str] = &[
 
 static MADE: OnceLock<PathBuf> = OnceLock::new();
 
+/// The loader of macOS calls this before `main`, while there is one thread:
+/// no test can start too early, and none can forget it.
+#[used]
+#[link_section = "__DATA,__mod_init_func,mod_init_funcs"]
+static BEFORE_MAIN: extern "C" fn() = make;
+
+extern "C" fn make() {
+    if std::env::var_os(KEPT).is_some() || std::env::var_os("HOME").is_some_and(is_temporary) {
+        return;
+    }
+    let user = of_the_user();
+    let home = temporary().join(format!("rusterm-home-{}", std::process::id()));
+    // Of an earlier program with the same number, which was killed.
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("a home folder for the tests");
+    for name in NAMES_FILES_OF_THE_USER {
+        std::env::remove_var(name);
+    }
+    // A script can call `cargo` or `rustc`. Without these they would look for
+    // their toolchain in the new home, and download it.
+    for (name, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+        let folder = user.join(folder);
+        if std::env::var_os(name).is_none() && folder.is_dir() {
+            std::env::set_var(name, folder);
+        }
+    }
+    std::env::set_var(KEPT, &home);
+    for (name, value) in variables(home.clone()) {
+        std::env::set_var(name, value);
+    }
+    MADE.set(home).expect("it is made once");
+    // SAFETY: the function takes and returns nothing, and lives forever.
+    unsafe { libc::atexit(remove) };
+}
+
+extern "C" fn remove() {
+    if let Some(home) = MADE.get() {
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
 /// bash and ksh write their history to `HISTFILE`. The one of zsh and tcsh is
 /// in the home folder, whatever this says.
 fn variables(home: PathBuf) -> [(&'static str, OsString); 2] {
@@ -102,13 +143,15 @@ pub trait Alone {
 impl Alone for SpawnOptions {
     fn alone(&mut self) -> &mut Self {
         self.inherit_env = false;
+        let ours = variables(home()).map(|(name, value)| (name.into(), value));
+        self.env.splice(0..0, ours);
         self
     }
 }
 
 impl Alone for Command {
     fn alone(&mut self) -> &mut Self {
-        self.env_clear()
+        self.env_clear().envs(variables(home()))
     }
 }
 

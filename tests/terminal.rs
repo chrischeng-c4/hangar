@@ -1,11 +1,15 @@
 //! Terminals running real programs. `/bin/sh` with fixed commands, so no
 //! user shell configuration is involved.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::terminal::{
     CellFlags, Color, CursorShape, DefaultColors, ExitStatus, KeyboardFlags, Position, Size,
     Snapshot, SpawnError, SpawnOptions, State, Terminal,
@@ -24,7 +28,7 @@ fn options(script: &str) -> SpawnOptions {
     let mut options = SpawnOptions::new("/bin/sh", "/")
         .args(["-c", script])
         .env("PATH", "/usr/bin:/bin");
-    options.inherit_env = false;
+    options.alone();
     options
 }
 

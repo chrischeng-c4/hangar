@@ -1,5 +1,8 @@
 //! Exhaustive behavioral tests for `src/cli.rs`, `src/mcp.rs`, and `src/control.rs`.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;

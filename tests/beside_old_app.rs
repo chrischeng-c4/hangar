@@ -2,6 +2,9 @@
 //! line 9): a tab gets no name of it, also when Rusterm was opened from one of
 //! its tabs, and an install changes nothing of it.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 mod bundle_support;
 use bundle_support::Stand;
 
+use home::Alone;
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
@@ -71,7 +75,7 @@ fn a_tab_has_no_name_of_the_old_app_when_rusterm_was_opened_from_an_old_tab() {
         Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
-            .env_clear()
+            .alone()
             .env("HOME", home)
             .env("TMPDIR", home)
             .env("PATH", path)

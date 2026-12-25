@@ -1,4 +1,5 @@
 use super::*;
+use crate::home::Alone;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -515,7 +516,7 @@ fn a_hidden_program_that_names_the_old_folder_leaves_it_running() {
         Command::new("/bin/sh")
             .args(["-c", "read line"])
             .arg(&shim)
-            .env_clear(),
+            .alone(),
     )
     .started("shims/sh", false);
     let why = left(stop_one(&daemon.dirs()));
@@ -1072,7 +1073,7 @@ fn real_old_rush_is_stopped_and_its_state_imported() {
         Command::new(&old)
             .args(["--daemon", "--dir"])
             .arg(&dirs.daemon)
-            .env_clear()
+            .alone()
             .env("HOME", &places.home),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1232,7 +1233,7 @@ fn the_arguments_that_the_kernel_gives_are_read_as_they_are() {
                 Command::new(&program)
                     .arg0(first)
                     .arg("60")
-                    .env_clear()
+                    .alone()
                     .env("RUSH_DAEMON_DIR", &dir),
             )
             .started("60", true);

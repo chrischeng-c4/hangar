@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Sender};
 
 use super::*;
 use crate::daemon::{DaemonServer, DaemonTabLayout, DaemonWorkspaceLayout};
+use crate::home::Alone;
 use crate::terminal::{Cursor, CursorShape, LinkRun, SpawnOptions};
 
 /// The allocator of the system, with a count for each thread. It serves all
@@ -538,7 +539,7 @@ fn measure_the_answer_with_a_screen() {
             .args([&printed])
             .env("PATH", "/usr/bin:/bin")
             .size(made_up.size.columns, made_up.size.rows);
-        options.inherit_env = false;
+        options.alone();
         let request = SpawnSessionRequest::from_options("measure".into(), options, false);
         let id = client.spawn_session(request).unwrap().id;
         let end = Instant::now() + Duration::from_secs(60);

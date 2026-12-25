@@ -1,12 +1,16 @@
 //! The line of Start Claude in real shells (#75): the name arrives as one
 //! argument and nothing else runs. The `claude` here is a stub.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::start_claude::start_line;
 use rusterm::terminal::{Prompt, SpawnOptions, Terminal};
 
@@ -41,7 +45,7 @@ fn run(shell: &Path, flags: &[&str], dir: &Path, line: &str) -> std::process::Ou
         .arg("-c")
         .arg(line)
         .current_dir(dir)
-        .env_clear()
+        .alone()
         .env("HOME", dir)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .output()
@@ -69,10 +73,14 @@ fn sh_zsh_and_bash_take_each_name_as_one_argument() {
     each_name_is_one_argument(Path::new("/bin/bash"), &["--norc"], "bash");
 }
 
+/// The rush of the user, which runs with the home of the test.
+fn installed_rush() -> Option<PathBuf> {
+    Some(home::of_the_user().join(".local/bin/rush")).filter(|rush| rush.is_file())
+}
+
 #[test]
 fn rush_takes_each_name_as_one_argument() {
-    let rush = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin/rush"));
-    let Some(rush) = rush.filter(|rush| rush.is_file()) else {
+    let Some(rush) = installed_rush() else {
         eprintln!("rush is not installed: not checked");
         return;
     };
@@ -84,7 +92,7 @@ fn without_claude_the_shell_says_so_and_goes_on() {
     let out = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!("{}\necho still here", start_line("a b").unwrap()))
-        .env_clear()
+        .alone()
         .env("PATH", "/usr/bin:/bin")
         .output()
         .unwrap();
@@ -102,7 +110,7 @@ fn interactive(program: &Path, args: &[&str], dir: &Path) -> Terminal {
         .env("PATH", path)
         .env("TERM", "xterm-256color")
         .size(200, 50);
-    options.inherit_env = false;
+    options.alone();
     Terminal::spawn(options, || {}).expect("a shell")
 }
 
@@ -132,8 +140,7 @@ fn has_line(terminal: &Terminal, wanted: &str) -> bool {
 /// The whole path with the line editor of the installed rush.
 #[test]
 fn the_installed_rush_is_ready_only_at_an_empty_prompt() {
-    let rush = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin/rush"));
-    let Some(rush) = rush.filter(|rush| rush.is_file()) else {
+    let Some(rush) = installed_rush() else {
         eprintln!("rush is not installed: not checked");
         return;
     };

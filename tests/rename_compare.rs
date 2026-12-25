@@ -2,6 +2,9 @@
 //! order, workspaces, settings and conversation ids of the saved file, and
 //! each conversation that was resumed twice or while it was still open.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

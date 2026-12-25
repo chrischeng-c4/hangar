@@ -2,6 +2,9 @@
 //! are stub shell scripts, the clock is a fake clock, and no test makes a
 //! network request or depends on the real time.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

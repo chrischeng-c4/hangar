@@ -2,6 +2,9 @@
 //! `scripts/test-part.sh` have to run what `cargo test --workspace` runs, each
 //! target once, and the workflow has to run both.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
