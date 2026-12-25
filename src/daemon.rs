@@ -1390,8 +1390,12 @@ impl Drop for DaemonServer {
 
 /// Where the connections come from. The tests put a stand-in here that counts how
 /// often [`accept_loop`] looks.
-trait Door: AsRawFd {
+trait Door: AsRawFd + Sized {
     fn take(&self) -> io::Result<UnixStream>;
+
+    fn wait(&self, stop: &UnixStream) -> io::Result<()> {
+        wait_for_someone(self, stop)
+    }
 }
 
 impl Door for UnixListener {
@@ -1418,7 +1422,7 @@ fn wait_for_someone(door: &impl Door, stop: &UnixStream) -> io::Result<()> {
 /// hears at `stop`. `door` must not block. See `docs/window-and-rustermd.md`.
 fn accept_loop(door: impl Door, stop: UnixStream, state: Arc<DaemonState>, socket_path: PathBuf) {
     while !state.is_shutting_down() {
-        match wait_for_someone(&door, &stop).and_then(|()| door.take()) {
+        match door.wait(&stop).and_then(|()| door.take()) {
             Ok(stream) => {
                 let _ = stream.set_nonblocking(false);
                 if state.is_shutting_down() {

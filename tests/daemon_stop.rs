@@ -7,7 +7,7 @@
 mod home;
 
 use std::fs;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,6 +226,8 @@ fn sigterm_ends_rustermd_without_its_socket_file() {
     unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
     daemon.wait_for_end();
     assert!(other.accept().is_err(), "the other one was called");
+    let reached = UnixStream::connect(&daemon.socket).and_then(|_| other.accept());
+    assert!(reached.is_ok(), "its socket file is gone");
 }
 
 #[test]

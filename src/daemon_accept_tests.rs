@@ -17,8 +17,11 @@ struct Seen {
     looks: AtomicUsize,
     /// It wanted to take a connection and nobody was there.
     in_vain: AtomicUsize,
-    /// There is no file left for a connection, and how often it heard that.
+    /// There is no file left for a connection.
     full: AtomicBool,
+    /// The kernel has no memory for the wait.
+    deaf: AtomicBool,
+    /// How often it heard one of the two.
     refused: AtomicUsize,
 }
 
@@ -35,6 +38,14 @@ impl AsRawFd for Counted {
 }
 
 impl Door for Counted {
+    fn wait(&self, stop: &UnixStream) -> io::Result<()> {
+        if self.seen.deaf.load(Ordering::SeqCst) {
+            self.seen.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        wait_for_someone(self, stop)
+    }
+
     fn take(&self) -> io::Result<UnixStream> {
         self.seen.looks.fetch_add(1, Ordering::SeqCst);
         // The connection stays, so the listener goes on to say that somebody is
@@ -192,12 +203,24 @@ fn each_connection_wakes_rustermd() {
     running.stop();
 }
 
+/// Each error that can stay: of `accept`, and of the wait before it.
+const ERRORS: [(&str, fn(&Seen) -> &AtomicBool); 2] =
+    [("full", |seen| &seen.full), ("deaf", |seen| &seen.deaf)];
+
 #[test]
 fn an_error_that_stays_does_not_keep_the_loop_busy() {
-    let running = Loop::start("full");
-    running.seen.full.store(true, Ordering::SeqCst);
-    let waiting = connect(&running.folder.socket());
+    for (name, error) in ERRORS {
+        error_that_stays(name, error);
+    }
+}
+
+fn error_that_stays(name: &str, error: fn(&Seen) -> &AtomicBool) {
+    let running = Loop::start(name);
+    error(&running.seen).store(true, Ordering::SeqCst);
+    // The first one ends a wait that had begun before.
+    let first = connect(&running.folder.socket());
     running.wait_until_refused();
+    let second = connect(&running.folder.socket());
 
     let since = Instant::now();
     let before = running.seen.refused.load(Ordering::SeqCst);
@@ -205,22 +228,25 @@ fn an_error_that_stays_does_not_keep_the_loop_busy() {
     let tries = running.seen.refused.load(Ordering::SeqCst) - before;
     // A busy Mac makes this more time and not more tries.
     let most = (since.elapsed().as_millis() / ACCEPT_PAUSE.as_millis()) as usize + 1;
-    assert!(tries <= most, "{tries} tries, {most} are enough");
+    assert!(tries <= most, "{name}: {tries} tries, {most} are enough");
 
-    // Files are free again: the one that waited is served, and the next one.
-    running.seen.full.store(false, Ordering::SeqCst);
-    assert_answered(&waiting);
+    // The error is over: those that waited are served, and the next one.
+    error(&running.seen).store(false, Ordering::SeqCst);
+    assert_answered(&first);
+    assert_answered(&second);
     assert_answered(&connect(&running.folder.socket()));
     running.stop();
 }
 
 #[test]
 fn a_stop_ends_the_loop_also_while_an_error_stays() {
-    let running = Loop::start("full-stop");
-    running.seen.full.store(true, Ordering::SeqCst);
-    let _waiting = connect(&running.folder.socket());
-    running.wait_until_refused();
-    running.stop();
+    for (name, error) in ERRORS {
+        let running = Loop::start(&format!("{name}-stop"));
+        error(&running.seen).store(true, Ordering::SeqCst);
+        let _waiting = connect(&running.folder.socket());
+        running.wait_until_refused();
+        running.stop();
+    }
 }
 
 /// How a stop is asked for.
@@ -271,19 +297,22 @@ fn a_stop_does_not_need_the_socket_file() {
     }
 }
 
-/// Another `rustermd` has the path by then. It hears nothing of the stop.
+/// Another `rustermd` has the path by then. It hears nothing of the stop, and
+/// can still be reached after it.
 #[test]
-fn a_stop_does_not_connect_to_another_rustermd() {
+fn a_stop_leaves_another_rustermd_alone() {
     for way in WAYS {
         let mut other = None;
-        let _folder = stop_after("other", way, |socket| {
+        let folder = stop_after("other", way, |socket| {
             fs::remove_file(socket).unwrap();
             let listener = UnixListener::bind(socket).unwrap();
             listener.set_nonblocking(true).unwrap();
             other = Some(listener);
         });
-        let visit = other.unwrap().accept();
-        assert!(visit.is_err(), "{way:?}: the other one was called");
+        let other = other.unwrap();
+        assert!(other.accept().is_err(), "{way:?}: the other one was called");
+        let reached = UnixStream::connect(folder.socket()).and_then(|_| other.accept());
+        assert!(reached.is_ok(), "{way:?}: its socket file is gone");
     }
 }
 
