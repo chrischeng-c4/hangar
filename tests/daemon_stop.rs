@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use home::Alone;
 use rusterm::daemon::SpawnSessionRequest;
@@ -65,7 +65,7 @@ impl Daemon {
             .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(dir.join("rustermd.err")).unwrap())
             .spawn()
             .unwrap();
         let daemon = Self {
@@ -113,19 +113,35 @@ impl Daemon {
         (id, pid)
     }
 
-    /// Waits until `rustermd` has ended and its socket is gone.
-    fn wait_for_end(&mut self) {
-        self.wait_for_the_process();
+    /// Waits until `rustermd` has ended and its socket is gone. Returns what
+    /// [`Self::wait_for_the_process`] does.
+    fn wait_for_end(&mut self) -> Duration {
+        let longest = self.wait_for_the_process();
         assert!(!self.socket.exists(), "the socket is left");
+        longest
     }
 
-    fn wait_for_the_process(&mut self) {
+    /// Returns the longest time between two looks: when it is long, this test
+    /// stood still and does not know when `rustermd` ended.
+    fn wait_for_the_process(&mut self) -> Duration {
         let deadline = Instant::now() + PATIENCE;
+        let (mut looked, mut longest) = (Instant::now(), Duration::ZERO);
         while self.child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "rustermd did not end");
             std::thread::sleep(Duration::from_millis(5));
+            longest = longest.max(looked.elapsed());
+            looked = Instant::now();
         }
         assert!(self.child.wait().unwrap().success());
+        longest
+    }
+
+    /// When the client wrote down the stop: after the status and the look at
+    /// the programs, and before it asked for the stop. `None` when the status
+    /// did not come.
+    fn recorded(&self) -> Option<SystemTime> {
+        let record = fs::metadata(self.dir.join("pty.sock.stopping"));
+        record.and_then(|found| found.modified()).ok()
     }
 }
 
@@ -309,11 +325,23 @@ fn programs_that_end_at_the_hangup_do_not_make_the_stop_wait() {
         daemon.open(&as_job(ends)).1,
         daemon.open(&as_child(ends)).1,
     ];
-    let started = Instant::now();
-    daemon.client().shutdown().unwrap();
-    daemon.wait_for_end();
+    let (started, clock) = (Instant::now(), SystemTime::now());
+    let client = daemon.client();
+    let greeted = started.elapsed();
+    client.shutdown().unwrap();
+    let answered = started.elapsed();
+    let pause = daemon.wait_for_end();
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(3), "the stop took {took:?}");
+    // Which part was late, because it is seldom late (#324).
+    let recorded = daemon.recorded().map(|at| at.duration_since(clock));
+    let said = fs::read_to_string(daemon.dir.join("rustermd.err")).unwrap();
+    assert!(
+        took < Duration::from_secs(3),
+        "the stop took {took:?}: greeted after {greeted:?}, recorded after {recorded:?}, \
+         answered after {answered:?}, then {:?} to the end with {pause:?} between two looks; \
+         rustermd said {said:?}",
+        took - answered
+    );
     assert_gone(&pids);
 }
 
