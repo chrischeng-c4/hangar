@@ -71,6 +71,17 @@ So while macOS says that no part of a window of the app is seen, **the screen of
 - **A key or the wheel in the terminal**, or a click in a program that takes the mouse, shows that the window is in use. The tab is then read at full speed, whatever macOS says. What happens when a message of macOS is wrong or lost is in [app-nap](app-nap.md#when-macos-is-wrong-about-a-hidden-window).
 - Until macOS says something, the window counts as seen. A window without `rustermd` reads its screens as before.
 
+Measured with an agent at work in the tab in view, window and `rustermd` together, one run of 15 s each, in milliseconds of processor time in one second (10 = 1 % of a core):
+
+| Screen | Seen | Not seen |
+|---|---|---|
+| 143x41 | 33 | 7 |
+| 287x158 | 132 | 19 |
+| 143x41, 50 tabs at work | 41 | 14 |
+| 287x158, 50 tabs at work | 163 | 26 |
+
+From the moment that the window is seen again until its newest screen is laid out it took 7 ms (143x41) and 32 ms (287x158) in the middle of 15 tries, and 82 ms at most.
+
 The build and the layout of a hidden window were left as they are. With 10 working tabs they take 0.2 % of a core, with 50 tabs 0.6 %, and the size of a terminal comes from the layout. `tests/wake_cost.rs` has the measurement.
 
 ### The first answer to the subscription (#322)

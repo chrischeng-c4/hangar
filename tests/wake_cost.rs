@@ -528,12 +528,8 @@ fn agents(
     }
 }
 
-/// How often the window is woken, and what its threads use, while 0, 10 and
-/// 50 tabs work, and what is left when macOS says that nobody sees it. The wakes are held together as Surface does for a window that
-/// nobody sees.
-fn share(tag: &str, size: (f32, f32)) {
-    const SPAN: Duration = Duration::from_secs(15);
-    const APART: Duration = Duration::from_micros(16_667);
+/// A window with the made-up tabs, and a full screen in the one in view.
+fn filled(tag: &str, size: (f32, f32)) -> (SlowDaemon, DaemonClient, Vec<u64>, Seen, Window) {
     empty_home();
     let daemon = SlowDaemon::start(tag);
     let client = DaemonClient::connect(&daemon.direct).expect("connect");
@@ -553,6 +549,7 @@ fn share(tag: &str, size: (f32, f32)) {
     let line = format!("F{}\r", file.display());
     client.write_user(shown, line.as_bytes()).expect("write");
     window.settle(Duration::from_millis(500));
+    let _ = std::fs::remove_file(file);
     println!(
         "\n{} tabs, window {}x{}, screen {}x{}",
         tabs.len(),
@@ -561,6 +558,17 @@ fn share(tag: &str, size: (f32, f32)) {
         screen.columns,
         screen.rows
     );
+    (daemon, client, tabs, seen, window)
+}
+
+/// How often the window is woken, and what its threads use, while 0, 10 and
+/// 50 tabs work, and what is left when macOS says that nobody sees it. The wakes are held together as Surface does for a window that
+/// nobody sees.
+fn share(tag: &str, size: (f32, f32)) {
+    const SPAN: Duration = Duration::from_secs(15);
+    const APART: Duration = Duration::from_micros(16_667);
+    let (daemon, client, tabs, seen, mut window) = filled(tag, size);
+    let shown = tabs[0];
     let cases = [
         (0, false, true),
         (10, false, true),
@@ -618,31 +626,6 @@ fn share(tag: &str, size: (f32, f32)) {
         println!();
         window.settle(Duration::from_millis(500));
     }
-    // How long the old screen stays when the window is seen again.
-    let mut times: Vec<Duration> = (0..9)
-        .map(|n| {
-            seen.set(false);
-            // The first line is read at once, so the second one has to wait.
-            for text in [format!("first-{n}"), format!("second-{n}")] {
-                let line = format!("{text}\r");
-                client.write_user(shown, line.as_bytes()).expect("write");
-                window.next(Duration::from_millis(150));
-            }
-            let start = Instant::now();
-            seen.set(true);
-            while !window.shown_text(shown).contains(&format!("second-{n}")) {
-                assert!(start.elapsed() < PATIENCE, "no screen");
-                window.next(Duration::from_millis(100));
-            }
-            start.elapsed()
-        })
-        .collect();
-    times.sort_unstable();
-    println!(
-        "seen again until the newest screen is drawn: least {:.1?}, median {:.1?}, most {:.1?}",
-        times[0], times[4], times[8]
-    );
-    let _ = std::fs::remove_file(file);
 }
 
 #[test]
@@ -655,4 +638,47 @@ fn share_in_a_small_window() {
 #[ignore = "a measurement, run in an optimized build and alone"]
 fn share_in_a_large_window() {
     share("share-large", SIZES[1]);
+}
+
+/// How long the old screen stays when somebody looks at the window again.
+#[test]
+#[ignore = "a measurement, run in an optimized build and alone"]
+fn time_until_a_window_that_is_seen_again_is_current() {
+    for (tag, size) in [("again-small", SIZES[0]), ("again-large", SIZES[1])] {
+        let (_daemon, client, tabs, seen, mut window) = filled(tag, size);
+        let shown = tabs[0];
+        let mut times: Vec<Duration> = (0..15)
+            .map(|n| {
+                seen.set(false);
+                // The first text is read at once, so the second one has to
+                // wait. They have a place of their own: the end of a row would
+                // break them.
+                for word in ["first", "second"] {
+                    let text = format!("\x1b[H{word}-{n:02} \r");
+                    client.write_user(shown, text.as_bytes()).expect("write");
+                    window.next(Duration::from_millis(150));
+                }
+                let newest = format!("second-{n:02}");
+                let start = Instant::now();
+                seen.set(true);
+                while !window.shown_text(shown).contains(&newest) {
+                    if start.elapsed() > PATIENCE {
+                        let text = client.snapshot(shown).expect("a screen").text();
+                        panic!("no {newest}; rustermd has it: {}", text.contains(&newest));
+                    }
+                    window.next(Duration::from_millis(100));
+                }
+                start.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        println!(
+            "load {:.0}, seen again until the newest screen is laid out: \
+             least {:.1?}, median {:.1?}, most {:.1?}",
+            load(),
+            times[0],
+            times[7],
+            times[14]
+        );
+    }
 }
