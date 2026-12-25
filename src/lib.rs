@@ -1164,9 +1164,9 @@ pub struct Rusterm {
     /// Whether the App Settings dialog (`⌘,`) is open.
     pub app_settings_open: bool,
     /// The result is transient. Sample windows never launch a version probe.
-    rush_version: Option<String>,
+    rush_version: build_info::Rush,
     rush_query: u64,
-    rush_results: Option<weave_desktop::Sender<(u64, Option<String>)>>,
+    rush_results: Option<weave_desktop::Sender<(u64, build_info::Rush)>>,
     /// What waits for its transcript to be watched, without a window thread.
     pub(crate) pending_resume: Vec<resume_once::Pending>,
     /// The tabs that start, and those that wait for it.
@@ -1301,7 +1301,7 @@ impl Rusterm {
 
             close_confirm: None,
             app_settings_open: false,
-            rush_version: None,
+            rush_version: Default::default(),
             rush_query: 0,
             rush_results: None,
             pending_resume: Vec::new(),
@@ -5023,10 +5023,9 @@ pub(crate) fn open_app_settings((_, set_state): Shared, _ui: &Ui) -> Action {
                     rusterm.rush_version = std::thread::Builder::new()
                         .name("rush version".into())
                         .spawn(move || {
-                            results.send((query, build_info::rush_version()));
+                            results.send((query, build_info::rush()));
                         })
-                        .ok()
-                        .map(|_| "Checking…".into());
+                        .map_or_else(|_| Default::default(), |_| build_info::Rush::Asking);
                 }
             }
         });

@@ -6,7 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{rush_bridge, terminal};
+use crate::rush_bridge::{self, TelemetrySnapshot};
+use crate::terminal;
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub(crate) struct Version<'a> {
@@ -59,19 +60,72 @@ pub(crate) fn components(rush: Option<&str>) -> [(&'static str, Version<'_>); 3]
     ]
 }
 
-/// Use the same shell resolution as new tabs. Never run a login fallback,
-/// another shell or the rush-agent shim (its argument would be a command).
-pub(crate) fn rush_version() -> Option<String> {
-    let shell = terminal::default_shell().ok()?;
-    if shell.fallback
-        || !shell.program.is_absolute()
-        || !rush_bridge::is_rush_program(&shell.program)
-        || shell.program.ends_with("rush-agent")
-    {
-        return None;
+/// What Settings knows of the Rush that new tabs run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rush {
+    /// It is being asked.
+    Asking,
+    /// Its version, or `None` when there is no Rush that says one.
+    Says(Option<String>),
+}
+
+impl Default for Rush {
+    fn default() -> Self {
+        Self::Says(None)
+    }
+}
+
+impl Rush {
+    /// What stands in the place of its version.
+    pub(crate) fn version(&self) -> Option<&str> {
+        match self {
+            Self::Asking => Some("Checking…"),
+            Self::Says(version) => version.as_deref(),
+        }
     }
 
-    probe(&shell.program)
+    fn is_other_than(&self, commit: &str) -> bool {
+        self.version()
+            .and_then(|version| version.split_once('@'))
+            .is_none_or(|(_, found)| found != commit)
+    }
+}
+
+/// The state of the Rush daemon in Settings. `expected` is the commit that the
+/// app was built for.
+pub(crate) fn rush_state<'a>(
+    daemon: Option<&'a TelemetrySnapshot>,
+    rush: &Rush,
+    expected: Option<&str>,
+) -> &'a str {
+    match daemon {
+        None => "Unavailable",
+        Some(daemon) if daemon.sync_state.is_empty() => {
+            concat!("Restart required · ", crate::names::daemon!())
+        }
+        Some(_) if expected.is_some_and(|commit| rush.is_other_than(commit)) => "Mismatch",
+        Some(daemon) => &daemon.sync_state,
+    }
+}
+
+/// Asks the Rush that new tabs run.
+pub(crate) fn rush() -> Rush {
+    rush_program().map_or(Rush::Says(None), |program| ask_rush(&program))
+}
+
+fn ask_rush(program: &std::path::Path) -> Rush {
+    Rush::Says(probe(program))
+}
+
+/// Use the same shell resolution as new tabs. Never run a login fallback,
+/// another shell or the rush-agent shim (its argument would be a command).
+fn rush_program() -> Option<std::path::PathBuf> {
+    let shell = terminal::default_shell().ok()?;
+    let runs = !shell.fallback
+        && shell.program.is_absolute()
+        && rush_bridge::is_rush_program(&shell.program)
+        && !shell.program.ends_with("rush-agent");
+    runs.then_some(shell.program)
 }
 /// A program did not answer in time. This says nothing about its version.
 #[derive(Debug, PartialEq, Eq)]
@@ -130,6 +184,7 @@ fn version_of(line: &str) -> Option<String> {
 }
 /// The commit that the rush at `path` reports, with `-dirty` when it was built
 /// from changed files.
+#[cfg(test)]
 pub(crate) fn revision(path: &std::path::Path) -> Option<String> {
     ask_revision(path).ok().flatten()
 }
@@ -231,7 +286,7 @@ pub(crate) fn rush_for_query_with(
 /// [`SKIP_RUSH_ENV`]; the installed-build probe always does.
 pub(crate) fn rush_for_query() -> Option<String> {
     let skip = std::env::var_os(SKIP_RUSH_ENV).is_some_and(|v| !v.is_empty());
-    rush_for_query_with(skip, rush_version)
+    rush_for_query_with(skip, || probe(&rush_program()?))
 }
 
 /// The JSON of `rusterm --version --json`: the build and the rustermd protocol.

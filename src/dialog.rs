@@ -983,11 +983,10 @@ fn feature_flag_card(title: &str, subtitle: &str, segments: V) -> V {
 }
 
 fn build_versions(app: &Rusterm) -> V {
-    let rush = app.rush_version.as_deref();
-    use crate::build_info::{components, RUSTERM};
+    use crate::build_info::{components, rush_state, RUSTERM};
 
     let rows = std::iter::once((crate::names::APP, RUSTERM))
-        .chain(components(rush))
+        .chain(components(app.rush_version.version()))
         .map(|(name, version)| {
             inline(
                 8.,
@@ -1013,21 +1012,7 @@ fn build_versions(app: &Rusterm) -> V {
     .children(rows.chain(std::iter::once({
         let snap = app.telemetry.as_ref();
         let build = snap.map(|s| &s.build);
-        let state = match snap {
-            None => "Unavailable",
-            Some(s) if s.sync_state.is_empty() => {
-                concat!("Restart required · ", crate::names::daemon!())
-            }
-            Some(_)
-                if option_env!(crate::names::var!("RUSH_SHA")).is_some_and(|expected| {
-                    rush.and_then(|r| r.split_once('@'))
-                        .is_none_or(|(_, id)| id != expected)
-                }) =>
-            {
-                "Mismatch"
-            }
-            Some(s) => &s.sync_state,
-        };
+        let state = rush_state(snap, &app.rush_version, option_env!(crate::names::var!("RUSH_SHA")));
         let version = build
             .and_then(|b| b["version"].as_str())
             .unwrap_or("unknown");

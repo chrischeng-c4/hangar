@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use crate::build_info::Late;
+
+/// Asks a program for the commit it was built from.
+type Revision = dyn Fn(&Path) -> Result<Option<String>, Late>;
+
 /// The program of the rush in the app, below `Contents`.
 const HELPER: &str = "Contents/Helpers/rush";
 /// The commit of that program, written by `scripts/bundle-app.sh`.
@@ -129,7 +134,7 @@ pub(crate) fn install_bytes(
     bin: &Path,
     commit: &str,
     legacy: Option<&Path>,
-    revision: &dyn Fn(&Path) -> Option<String>,
+    revision: &Revision,
 ) -> io::Result<PathBuf> {
     if commit.len() != COMMIT_DIGITS
         || !commit
@@ -197,7 +202,7 @@ fn keep_previous(
     former: Option<&Path>,
     commit: &str,
     legacy: Option<&Path>,
-    revision: &dyn Fn(&Path) -> Option<String>,
+    revision: &Revision,
 ) {
     if let Some(former) = former.filter(|former| is_plain_file(&former.join("rush"))) {
         let name = former.file_name().and_then(|name| name.to_str());
@@ -221,7 +226,11 @@ fn keep_previous(
     let Some(legacy) = legacy else { return };
     for name in ["rush", "rush.previous"] {
         let candidate = legacy.join(name);
-        if !candidate.is_file() || revision(&candidate).is_none_or(|found| found == commit) {
+        if !candidate.is_file() {
+            continue;
+        }
+        let found = revision(&candidate).ok().flatten();
+        if found.is_none_or(|found| found == commit) {
             continue;
         }
         if let Ok(bytes) = fs::read(&candidate) {
@@ -270,8 +279,8 @@ impl Resolver {
         check_commit(&bundle, commit)?;
         let bytes = fs::read(&source)?;
         check_commit(&bundle, commit)?;
-        let revision = crate::build_info::revision;
-        let copy = install_bytes(&bytes, bin, commit, legacy, &revision)?;
+        let revision = &crate::build_info::ask_revision;
+        let copy = install_bytes(&bytes, bin, commit, legacy, revision)?;
         *kept = Some(Kept {
             copy: copy.clone(),
             hash: hex(&Sha256::digest(&bytes)),
@@ -344,7 +353,9 @@ mod tests {
         commit: &str,
         legacy: Option<&Path>,
     ) -> io::Result<PathBuf> {
-        install_bytes(&fs::read(source)?, bin, commit, legacy, &says)
+        install_bytes(&fs::read(source)?, bin, commit, legacy, &|path| {
+            Ok(says(path))
+        })
     }
 
     /// A folder of its own for one test, removed at the end.
