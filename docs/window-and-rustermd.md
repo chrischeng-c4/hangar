@@ -327,7 +327,11 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 
 `rustermd` keeps the layout of the tabs for the next window. The window sends all of it with each change of tab and each change of the status of an agent, so with many agents this is the most frequent request. Each of the two has a place for one value that waits. A newer value takes the place of the one before, and the next is sent only after the answer for the last one, however long that takes. So an older value never replaces a newer one.
 
-A layout that is the same as the last one is not sent again. The last one counts only while it is sure that `rustermd` has it: when it could not be sent, and when `rustermd` was gone or was another process since, the same layout is sent once more, with the next change of the window or at its end.
+A layout that is the same as the last one is not sent again. The last one counts only while it is sure that `rustermd` has it: when it could not be sent, the same layout is sent once more, with the next change of the window or at its end.
+
+**Only the `rustermd` that has the tabs of the window gets its layout.** After a stop another one can run at the same socket, with the tabs of another window, and their numbers start again from 0. A layout of the old window there would take the place of the newer one: closed tabs would come back, names and pins would get lost, and a tab could be shown with the shell of another. So a window that knows that its `rustermd` has ended sends no layout any more, also not at its end. It hears of that from `rustermd` itself, or within about a second from the greeting. For the time before, each connection is asked once, with the greeting, which process it belongs to, and the layout is sent only on one that belongs to the right process. A connection stays with its process, so nothing can change between the question and the layout.
+
+Two windows on the same `rustermd` still share one place for the layout, and the last one that is sent counts.
 
 The switches also name the tabs that were closed with ⌘W and whose shell still runs, as off: nobody sees such a tab, so nothing may be typed into it. Without that, "off" for a tab that is closed right after it could be skipped, because the newest value no longer had the tab. A tab that is opened again gets its own switch back.
 
@@ -416,7 +420,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The connection ends before, during and after a write: each byte arrives once.
 - A tab is closed while a write waits: the rest is not written, and nothing hangs. The same for a tab that is closed with ⌘W and opened again.
 - A write of which nobody knows whether it arrived: what waits behind it is not typed.
-- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive, or that another `rustermd` got, is sent again (`tests/window_waits.rs`).
+- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive is sent again. Another `rustermd` at the same socket keeps its own layout, also when the window has not noticed it yet (`tests/window_waits.rs`). The end of the waits is checked with a clock of the test (`src/layouts.rs`).
 - The wheel and the pointer on the old screen of a program that ended type nothing.
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.
