@@ -79,18 +79,19 @@ An answer can be missing although the command was carried out: the window or the
 
 | Case | Exit code | `--json`, on stdout | stderr | MCP tool |
 |---|---|---|---|---|
-| Carried out | 0 | the result | nothing | the result, `isError: false` |
+| Carried out | 0 | the result | nothing, or one line that it waits | the result, `isError: false` |
 | Not carried out | 1, or 2 for a command line that is wrong | nothing | `error: …` | `isError: true`, `structuredContent.outcome` is `not_done` |
 | Not known | 3 | `{"outcome": "unknown", "error": "…"}` | `error: …`, and how to look | `isError: true`, `structuredContent.outcome` is `unknown` |
 
-`structuredContent` also has the text as `error`. Before #354 the case "not known" was exit code 1 without output on stdout; the rest is as it was.
+`structuredContent` also has the text as `error`. The `rusterm_pipeline_*` tools do not have it: `rustermd` answers them, and its errors do not say whether it has begun. Before #354 the case "not known" was exit code 1 without output on stdout; the rest is as it was.
 
 **Not known** means: look before you send it again. It is one of these:
 
 - There was no answer in time, the connection ended before the answer, or the answer cannot be read.
 - The window says that it took too long and that the command may still be carried out, or what exists by then, such as a worktree or a tab.
-- The window says that a part of the text may have arrived, or that a message may have been sent.
-- `tab open` made the tab, but the line of `--cmd` may not have been typed.
+- The window says that a part of the text may have arrived, or that a message may have been sent. That includes a message that is still in the input box after Enter: Claude Code can take the Enter later.
+- `tab open` made the tab, but the line of `--cmd` was not typed, or may not have been.
+- The window could not start the thread that finishes the command.
 
 **Not carried out** does not mean that nothing is there. The error says what is left, for example a message that stands in the input box without Enter.
 

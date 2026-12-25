@@ -183,11 +183,13 @@ impl Answer {
         Some(format!("{}{stashed}", why.text()))
     }
 
-    /// The same, and whether it can have been sent all the same.
+    /// The same, and whether it can have been sent all the same. Claude Code
+    /// can take an Enter later than anybody looks.
     pub(crate) fn not_sent(self) -> Option<(String, Outcome)> {
         let outcome = match self {
             Self::Not {
-                why: Why::Unknown, ..
+                why: Why::Unknown | Why::StillThere,
+                ..
             } => Outcome::Unknown,
             _ => Outcome::NotDone,
         };
@@ -408,7 +410,7 @@ fn attempt(
         .as_ref()
         .is_none_or(|status| status.app.is_none())
     {
-        return as_before(tab, message, &now);
+        return as_before(tab, message, &now, course);
     }
     if asks(&now) {
         return Ok(Err(question(tab, message)));
@@ -417,11 +419,11 @@ fn attempt(
         if tab.half_written() && !tab.at_prompt() {
             return Ok(Err(Why::HalfWritten));
         }
-        return as_before(tab, message, &now);
+        return as_before(tab, message, &now, course);
     }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
-            return as_before(tab, message, &now);
+            return as_before(tab, message, &now, course);
         }
         return Ok(Err(Why::NoBox));
     };
@@ -679,13 +681,19 @@ fn keys(
 }
 
 /// For a program that is not Claude Code, such as a shell.
-fn as_before(tab: &mut dyn Tab, message: &Message, now: &Now) -> io::Result<Result<Draft, Why>> {
+fn as_before(
+    tab: &mut dyn Tab,
+    message: &Message,
+    now: &Now,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
     if message.whom != For::Anyone {
         return Ok(Err(Why::Ended));
     }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
+    course.typed = true;
     for (pause, bytes) in steps(&message.text, message.paste, true, now) {
         tab.pause(pause)?;
         tab.write(&bytes)?;
@@ -831,6 +839,8 @@ mod tests {
         screen: Option<String>,
         /// No answer after this many writes.
         broken_after: Option<usize>,
+        /// This write arrives, and its answer is lost.
+        lost_write: Option<usize>,
         prompt: bool,
         /// The user has scrolled up, and sees older lines.
         scrolled: usize,
@@ -861,6 +871,7 @@ mod tests {
                 other_after: None,
                 screen: None,
                 broken_after: None,
+                lost_write: None,
                 prompt: false,
                 scrolled: 0,
                 leaves: None,
@@ -951,6 +962,9 @@ mod tests {
             self.drawn.push((self.time, self.claude.clone()));
             if self.other_after == Some(self.writes.len()) {
                 self.typed += 1;
+            }
+            if self.lost_write == Some(self.writes.len()) {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
             Ok(())
         }
@@ -1415,11 +1429,12 @@ mod tests {
         assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
 
-        // A text that is on its way, or its Enter, can have arrived.
-        for writes in [0, 1] {
+        // The text, or its Enter, can have arrived.
+        for write in [1, 2] {
             let mut tab = codex("idle");
-            tab.broken_after = Some(writes);
-            assert_eq!(tab.send("hi"), not(Why::Unknown), "{writes}");
+            tab.lost_write = Some(write);
+            assert_eq!(tab.send("hi"), not(Why::Unknown), "{write}");
+            assert_eq!(tab.writes.len(), write);
         }
 
         let mut tab = codex("idle");

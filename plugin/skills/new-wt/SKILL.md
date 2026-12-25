@@ -29,6 +29,6 @@ rusterm tab read <id>
 rusterm tab list --json
 ```
 
-The worktree is there, and the agent does not start in a tab that opens late. Start it in the worktree when no tab has one, or ask the user.
+The worktree is there, and the agent may run in its tab already. In a tab that opens late it does not start. Start it in the worktree only when no tab has one, or ask the user.
 
 7. Report the worktree, the branch, the tab and the session name. When the command fails, say what it left in place; delete nothing unless the user asks.

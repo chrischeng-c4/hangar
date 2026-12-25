@@ -202,9 +202,11 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
     }
 
     let result = match pipeline {
-        Some(action) => {
-            crate::hive::cli::mcp(action, Value::Object(args_obj)).map_err(Failed::from)
-        }
+        // Its errors do not say whether the pipeline was changed.
+        Some(action) => match crate::hive::cli::mcp(action, Value::Object(args_obj)) {
+            Ok(result) => Ok(result),
+            Err(why) => return jsonrpc_result(id, tool_error(&why)),
+        },
         // The error output of this process has no reader.
         None => request(socket, rpc_method, Value::Object(args_obj), &mut || {}),
     };
@@ -254,6 +256,12 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
 
 fn tool_error_result(failed: &Failed) -> Value {
     let message = failed.for_tools();
+    let mut result = tool_error(&message);
+    result["structuredContent"] = as_json(failed.outcome, &message);
+    result
+}
+
+fn tool_error(message: &str) -> Value {
     json!({
         "content": [
             {
@@ -261,7 +269,6 @@ fn tool_error_result(failed: &Failed) -> Value {
                 "text": message
             }
         ],
-        "structuredContent": as_json(failed.outcome, &message),
         "isError": true
     })
 }

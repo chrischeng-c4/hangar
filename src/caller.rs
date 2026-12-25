@@ -41,6 +41,8 @@ impl Outcome {
             "UI is shutting down",
             "may have arrived",
             "may have been sent",
+            "still in the input box after Enter",
+            "the line of --cmd was not typed",
         ];
         match late || doubt.iter().any(|said| error.contains(said)) {
             true => Self::Unknown,

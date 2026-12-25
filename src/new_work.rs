@@ -585,9 +585,10 @@ pub(crate) fn start(
         let tab = match (tab, failed.outcome) {
             (Some(id), _) => format!("tab #{id}"),
             (None, Outcome::NotDone) => "no tab".to_owned(),
-            // The folder with its arguments is removed when this returns.
+            // The folder with its arguments is removed when this returns, but
+            // the agent can have started before that.
             (None, Outcome::Unknown) => {
-                format!("and maybe a tab, without {}", checked.agent)
+                format!("and maybe a tab, with or without {}", checked.agent)
             }
         };
         failed.explained(|why| {

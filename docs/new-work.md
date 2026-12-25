@@ -82,7 +82,7 @@ It returns when the agent runs: the app sees `claude` in the tab, or the agent's
 
 An error after the worktree was made says what exists: the worktree, the branch and the tab. Nothing is removed.
 
-The exit codes are those of the other commands ([control-plane.md](control-plane.md#carried-out-not-carried-out-not-known)). It is 3, "not known", when the app does not answer `tab open` in time: the worktree and the branch are there, and a tab may still open. The agent does not start in that tab, because the folder with its arguments is gone by then. So look at `rusterm tab list`, and start the agent in the worktree yourself. The same command again is refused, because the folder and the branch exist.
+The exit codes are those of the other commands ([control-plane.md](control-plane.md#carried-out-not-carried-out-not-known)). It is 3, "not known", when the app does not answer `tab open` in time: the worktree and the branch are there, and a tab may be there or may still open. The agent can have started in it. In a tab that opens later it does not, because the folder with its arguments is gone by then. So look at `rusterm tab list` and at the tab first, and start the agent in the worktree yourself only when none runs there. The same command again is refused, because the folder and the branch exist.
 
 ## The skill comes with Rusterm
 
