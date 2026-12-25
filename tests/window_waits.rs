@@ -6,11 +6,11 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rusterm::daemon::DaemonServer;
+use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
-use support::slow_app::{command, grid, prompt, wait, App};
+use support::slow_app::{command, grid, prompt, wait, App, ECHO};
 use support::slow_daemon::{Cut, SlowDaemon};
-use support::PATIENCE;
+use support::{sh, PATIENCE};
 use surface::Rect;
 use surface_app::{Modifiers, PointerButton, PointerInput, PointerPhase};
 use weave_desktop::testing::Harness;
@@ -522,4 +522,28 @@ fn a_quit_sends_the_end_of_a_closed_tab() {
     let status = app.direct.status().expect("status");
     let ids: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
     assert_eq!(ids, [0]);
+}
+
+/// It has other tabs with the same numbers. The closed one ended with the
+/// `rustermd` that had it.
+#[test]
+fn another_rustermd_keeps_the_tab_with_the_number_of_a_closed_one() {
+    let mut app = App::open("closed-another");
+    app.second_tab();
+    wait_for_the_subscription(&mut app);
+    let closed = app.call("tab.close", serde_json::json!({"session_id": 1}));
+    assert_eq!(closed["parked"], true);
+    let another = start_another(&mut app);
+    let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
+    let ids = [0, 1].map(|_| {
+        let tab = SpawnSessionRequest::from_options("w".into(), sh(ECHO), false);
+        client.spawn_session(tab).expect("a tab").id
+    });
+    assert_eq!(ids, [0, 1]);
+    quit(&mut app);
+    drop(app.harness);
+    let status = client.status().expect("status");
+    let left: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
+    assert_eq!(left, ids, "after the quit");
+    another.shutdown();
 }
