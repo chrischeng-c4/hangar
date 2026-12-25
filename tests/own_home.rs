@@ -229,6 +229,34 @@ fn a_test_program_started_by_a_test_keeps_the_home_it_is_given() {
 
 #[test]
 #[ignore = "run by the test below"]
+fn the_folders_of_the_user_are_gone() {
+    let folder = |name| std::env::var_os(name).map(PathBuf::from);
+    assert_eq!(folder("CLAUDE_CONFIG_DIR"), None);
+    assert_eq!(folder("ZDOTDIR"), folder("HOME"), "it is one of a test");
+}
+
+/// The person can have a temporary home already, and only a variable that
+/// still names the real one.
+#[test]
+fn a_temporary_home_does_not_keep_the_folders_of_the_user() {
+    let user = User::new("kept");
+    let given = home::home().join("temporary");
+    std::fs::create_dir_all(&given).unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_folders_of_the_user_are_gone", "--ignored"])
+        .env_remove("RUSTERM_TEST_HOME")
+        .env("HOME", &given)
+        .env("ZDOTDIR", &given)
+        .env("CLAUDE_CONFIG_DIR", user.0.join(".claude"))
+        .env(home::USER, &user.0)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+#[test]
+#[ignore = "run by the test below"]
 fn the_home_is_said() {
     println!("home:{}:", home::home().display());
 }
