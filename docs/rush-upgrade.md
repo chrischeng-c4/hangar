@@ -59,6 +59,6 @@ Rush 也在 app 內（`Contents/Helpers/rush`，見 [bundled-rush.md](bundled-ru
 
 ## 後續自動更新
 
-RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒有及時回答版本時，保留原本的升級狀態，2 秒後再問，之後間隔加倍，最長 30 秒。還沒有狀態，或連續約 30 秒都沒有回答時，顯示 Unavailable。Update pending 表示等待連續閒置 10 秒。若缺少相符的 rush.previous、協定或 schema 不相容，顯示 Restart required。候選程序在 5 秒內通過版本與 checkpoint 驗證後才接受工作。失敗時嘗試啟動上一版 daemon，安裝的 client 保留新版，面板顯示 Mismatch。App Settings 開啟時也會問新分頁使用的 Rush 是哪一版。已知它不是配對的 commit 時顯示 Mismatch。還在詢問，或問了兩次都沒有及時回答時，顯示上述已知的升級狀態（#338）。查看 runtime 內的 upgrade-error 記錄。排除問題後重新部署新的 SHA，保留錯誤記錄供追查。
+RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒有及時回答版本時，保留原本的升級狀態，2 秒後再問，之後間隔加倍，最長 30 秒。還沒有狀態，或連續約 30 秒都沒有回答時，顯示 Unavailable。Update pending 表示等待連續閒置 10 秒。若缺少相符的 rush.previous、協定或 schema 不相容，顯示 Restart required。候選程序在 5 秒內通過版本與 checkpoint 驗證後才接受工作。失敗時嘗試啟動上一版 daemon，安裝的 client 保留新版，面板顯示 Mismatch。App Settings 開啟時也會問新分頁使用的 Rush 是哪一版。daemon 已有升級狀態，而這個 Rush 已知不是配對的 commit 時，顯示 Mismatch。還在詢問，或問了兩次都沒有及時回答時，顯示上述已知的升級狀態（#338）。查看 runtime 內的 upgrade-error 記錄。排除問題後重新部署新的 SHA，保留錯誤記錄供追查。
 
 遙測面板只在開啟時查詢歷史，預設最近 30 個 UTC 分鐘，每 10 秒更新。亮色標示升級，陰影標示缺口。Gate 和 session 為即時值，命令形式為累計值。較舊的 daemon 只提供累計統計。

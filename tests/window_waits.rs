@@ -320,7 +320,7 @@ fn what_changes_after_the_wait_of_a_quit_arrives_in_the_same_second() {
     app.second_tab();
     app.settle();
     app.daemon
-        .hold(&["save_layout"], Duration::from_millis(300));
+        .hold(&["save_layout"], Duration::from_millis(200));
     quit(&mut app);
     command(&mut app.harness, "[", true);
     // The window goes, and `rustermd` stays.

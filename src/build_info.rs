@@ -430,7 +430,12 @@ mod revision_tests {
              echo '{{\"version\":\"0.9.0\",\"git_sha\":\"{commit}\",\"dirty\":false}}'\n\
              else\n  echo 'rush 0.9.0'\nfi\n{after}\n"
         );
-        std::fs::write(&path, script).unwrap();
+        // Another program writes it. A file that this process has open for
+        // writing can be open in a program of another test too, and is not run.
+        let text = dir.join("text");
+        std::fs::write(&text, script).unwrap();
+        let copied = Command::new("/bin/cp").arg(&text).arg(&path).status();
+        assert!(copied.unwrap().success());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }

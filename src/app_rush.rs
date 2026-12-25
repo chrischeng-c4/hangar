@@ -480,28 +480,25 @@ mod tests {
     fn an_installed_rush_that_is_late_is_asked_again_at_the_next_start() {
         let scratch = Scratch::new("late-legacy");
         let bin = scratch.bin();
-        let answer = |commit: &str| {
-            format!("#!/bin/sh\necho '{{\"version\":\"0.7.0\",\"git_sha\":\"{commit}\",\"dirty\":false}}'\n")
+        let installed = scratch.file("local/rush", &program(OTHER, "installed"));
+        scratch.file("local/rush.previous", &program(THIRD, "older"));
+        let start = |late: &[&str]| {
+            let answer = |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
+                Some(name) if late.contains(&name) => Err(Late),
+                _ => Ok(says(path)),
+            };
+            let new = program(COMMIT, "new");
+            install_bytes(&new, &bin, COMMIT, installed.parent(), &answer).unwrap()
         };
-        let installed = scratch.file("local/rush", b"#!/bin/sh\nexec sleep 5\n");
-        let older = scratch.file("local/rush.previous", answer(THIRD).as_bytes());
-        let legacy = installed.parent();
-        let start = || {
-            let revision = &crate::build_info::ask_revision;
-            let copy = install_bytes(b"the program", &bin, COMMIT, legacy, revision).unwrap();
-            copy.with_extension("previous")
-        };
-        let asked = |limit| crate::build_info::TEST_LIMIT.set(Some(limit));
-
-        // Long enough for the older one, whose answer must not count.
-        asked(std::time::Duration::from_secs(1));
-        assert!(!start().exists(), "{}", older.display());
-
-        fs::remove_file(&installed).unwrap();
-        let installed = scratch.file("local/rush", answer(OTHER).as_bytes());
-        asked(std::time::Duration::from_secs(60));
-        let previous = start();
-        assert_eq!(fs::read(previous).unwrap(), fs::read(installed).unwrap());
+        let previous = start(&["rush"]).with_extension("previous");
+        assert!(!previous.exists(), "the older one took its place");
+        start(&["rush", "rush.previous"]);
+        assert!(!previous.exists());
+        start(&[]);
+        assert_eq!(fs::read(&previous).unwrap(), program(OTHER, "installed"));
+        // What is there stays, whoever is late.
+        start(&["rush", "rush.previous"]);
+        assert_eq!(fs::read(&previous).unwrap(), program(OTHER, "installed"));
     }
 
     #[test]
