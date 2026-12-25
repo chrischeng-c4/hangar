@@ -435,7 +435,7 @@ pub(crate) fn setup_shims(runtime_dir: &Path, rush_program: &Path) -> io::Result
 
 /// Brings the shims and the daemon up to date. An error means that tabs must
 /// not be pointed at the shims.
-fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<()>) -> io::Result<()> {
+fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<bool>) -> io::Result<()> {
     let runs = fs::metadata(rush_program)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
     if !runs {
@@ -447,8 +447,10 @@ fn repair(dirs: &RushDirs, rush_program: &Path, daemon: &Mutex<()>) -> io::Resul
     setup_shims(&dirs.root, rush_program)?;
     // A supervisor that hands the daemon over starts the next one itself, and
     // one started here would take its place.
-    if matches!(daemon.try_lock(), Err(TryLockError::WouldBlock)) {
-        return Ok(());
+    match daemon.try_lock() {
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Ok(hands_over) if *hands_over => return Ok(()),
+        _ => {}
     }
     // The shims work without a daemon, so this is not an error of the tab.
     match ensure_private_dir(&dirs.daemon) {
@@ -802,8 +804,9 @@ pub(crate) struct RushBridge {
     /// The `rush` of the newest tab. The lock also keeps a spawn and the
     /// poller from repairing at the same time.
     rush_program: Arc<Mutex<PathBuf>>,
-    /// Held while the supervisor may be handing one daemon over to the next.
-    daemon: Arc<Mutex<()>>,
+    /// Held while the supervisor may be handing one daemon over to the next, and
+    /// `true` while that goes on with the next poll. Nobody waits for it.
+    daemon: Arc<Mutex<bool>>,
     panel_open: Arc<AtomicBool>,
     signal: Arc<(Mutex<PollSignal>, Condvar)>,
     poller: Option<JoinHandle<()>>,
@@ -841,7 +844,7 @@ impl RushBridge {
                 "use a private Rush runtime in tests"
             );
         }
-        let daemon = Arc::new(Mutex::new(()));
+        let daemon = Arc::new(Mutex::new(false));
         if let Err(err) = repair(&dirs, &rush_program, &daemon) {
             eprintln!("{CLI}: rush shims unavailable: {err}");
         }
@@ -873,8 +876,7 @@ impl RushBridge {
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
                     // Only a daemon that answers is ever handed over.
-                    let _handover = snap
-                        .ok
+                    let mut handover = (snap.ok || supervisor.hands_over())
                         .then(|| poll_daemon.lock().unwrap_or_else(PoisonError::into_inner));
                     snap.sync_state = supervisor.tick(&sync_dir, &program, &snap);
                     if snap.sync_state == "Synced"
@@ -884,6 +886,9 @@ impl RushBridge {
                             snap = fresh;
                             snap.sync_state = supervisor.tick(&sync_dir, &program, &snap);
                         }
+                    }
+                    if let Some(goes_on) = &mut handover {
+                        **goes_on = supervisor.hands_over();
                     }
                     snap
                 };
