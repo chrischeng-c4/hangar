@@ -43,6 +43,9 @@ mod daemon_upgrade;
 mod deliver;
 mod dialog;
 pub mod discover;
+mod effort;
+#[cfg(test)]
+mod effort_tests;
 mod folder;
 mod git_head;
 mod git_run;
@@ -770,6 +773,8 @@ pub struct Session {
     pub session_name: Option<String>,
     /// The last session name the tab had, for Start Claude.
     former_name: Option<String>,
+    /// The last known effort of each conversation that the tab holds (#384).
+    efforts: std::collections::BTreeMap<String, String>,
     /// Only temporary interactive PTYs have a parent. Never persist them.
     tty_parent: Option<SessionId>,
     /// True while an auto-resumed `claude --resume <id>` is booting on startup,
@@ -825,6 +830,7 @@ impl Session {
             changes: Default::default(),
             session_name: None,
             former_name: None,
+            efforts: Default::default(),
             tty_parent: None,
             resume_pending: false,
             starting: None,
@@ -2371,6 +2377,7 @@ impl Rusterm {
                 .or(Some(session.status).filter(|status| *status != Status::Idle))
                 .map(|status| status_str(status).to_owned()),
             task_summary: session.task_summary.clone(),
+            claude_efforts: Default::default(),
             features: session.features,
         };
         // The ids that wait for the disk are decided first, when they must be.
@@ -2456,6 +2463,7 @@ impl Rusterm {
                     former_name: None,
                     last_status: None,
                     task_summary: None,
+                    claude_efforts: Default::default(),
                     features: FeatureOverrides::default(),
                 };
                 sessions.push(tab(&default_tab));
@@ -8345,6 +8353,7 @@ mod tests {
                             former_name: None,
                             last_status: None,
                             task_summary: None,
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -8359,6 +8368,7 @@ mod tests {
                             former_name: None,
                             last_status: None,
                             task_summary: None,
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -9157,6 +9167,7 @@ mod tests {
                             former_name: None,
                             last_status: None,
                             task_summary: None,
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -9171,6 +9182,7 @@ mod tests {
                             former_name: None,
                             last_status: None,
                             task_summary: None,
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -9185,6 +9197,7 @@ mod tests {
                             former_name: None,
                             last_status: None,
                             task_summary: None,
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -9234,6 +9247,7 @@ mod tests {
                             former_name: None,
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -9248,6 +9262,7 @@ mod tests {
                             former_name: None,
                             last_status: Some("done".to_owned()),
                             task_summary: None,
+                            claude_efforts: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                     ],

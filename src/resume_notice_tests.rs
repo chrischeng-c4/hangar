@@ -389,6 +389,42 @@ fn resume_asks_the_guard_again() {
     assert!(tab.program == Program::Claude && tab.resume_pending);
 }
 
+/// The level of another conversation of the tab is not used (#384).
+#[test]
+fn the_start_resumes_with_the_effort_of_the_conversation() {
+    for (efforts, line) in [
+        (
+            &[("x", "medium")][..],
+            "claude --resume x --effort medium\r",
+        ),
+        (&[("z", "max")][..], "claude --resume x\r"),
+        (&[][..], "claude --resume x\r"),
+    ] {
+        let home = Home::new();
+        home.said("x");
+        let mut tab = tab(Some("x"), None);
+        for (id, word) in efforts {
+            tab.efforts.insert((*id).to_owned(), (*word).to_owned());
+        }
+        let (.., log) = window(&home, vec![tab]);
+        wait_typed(&log, line);
+    }
+}
+
+#[test]
+fn the_button_resumes_with_the_effort_of_the_conversation() {
+    let home = Home::new();
+    home.held("x");
+    let mut tab = tab(Some("x"), None);
+    tab.efforts.insert("x".to_owned(), "low".to_owned());
+    let (mut window, state, sessions, log) = window(&home, vec![tab]);
+    at_prompt(state, &sessions, 0);
+    home.processes.0.lock().unwrap().clear();
+    press(&mut window, "resume-check");
+    press(&mut window, "resume-now");
+    wait_typed(&log, "claude --resume x --effort low\r");
+}
+
 #[test]
 fn resume_is_off_while_the_prompt_is_not_empty() {
     let home = Home::new();

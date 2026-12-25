@@ -232,6 +232,9 @@ pub(crate) struct SavedTab {
     /// Last known tab status (`"running"` / `"waiting"` / `"done"` / `"failed"` / `"idle"`).
     #[serde(default, alias = "status", skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
+    /// The effort of the conversations above, by their id (#384).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub claude_efforts: std::collections::BTreeMap<String, String>,
     /// Last known OSC 7501 task summary, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_summary: Option<String>,
@@ -556,6 +559,7 @@ mod tests {
                         former_name: None,
                         last_status: None,
                         task_summary: None,
+                        claude_efforts: Default::default(),
                         features: FeatureOverrides::default(),
                     }],
                 }],

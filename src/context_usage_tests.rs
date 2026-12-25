@@ -1340,6 +1340,32 @@ fn reading_finds_the_answer_before_a_long_line() {
     assert_eq!(next().and_then(|answer| answer.tokens), Some(111));
 }
 
+/// The effort of a tab that nobody inspects is needed to resume it (#384).
+/// Without a status the conversation file says it, and no totals are read.
+#[test]
+fn a_tab_that_is_not_inspected_and_has_no_status_has_its_last_answer() {
+    let data = scratch("effort");
+    let projects = data.join("projects");
+    write(
+        &projects.join(format!("-work/{SESSION}.jsonl")),
+        &answer("a", (1, 10, 100, 5), false).replace(NO_MODEL, MODEL),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker::start(Some(data), Duration::from_millis(20), move |found| {
+        let _ = tx.send(found);
+    });
+    worker.want(vec![Want {
+        tab_id: TAB.into(),
+        session_id: SESSION.into(),
+        projects,
+        inspected: false,
+    }]);
+    let found: Found = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let answer = found[TAB].answer.clone().expect("the answer");
+    assert_eq!(answer.effort.as_deref(), Some("high"));
+    assert_eq!(found[TAB].totals, None);
+}
+
 #[test]
 fn reading_runs_off_the_ui_thread_and_says_only_changes() {
     use std::sync::mpsc;

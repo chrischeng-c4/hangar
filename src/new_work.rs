@@ -69,6 +69,7 @@ pub struct Request {
     pub base: Option<String>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub session_name: Option<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,

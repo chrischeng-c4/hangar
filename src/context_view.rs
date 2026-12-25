@@ -182,7 +182,7 @@ pub(crate) fn chip(app: &Rusterm, index: usize, session: &Session) -> Option<V> 
 }
 
 /// The Claude tabs of the shown workspace. `home` is the user's folder.
-fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
+pub(crate) fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
     let inspected = app.inspected().map(|session| &session.tab_id);
     let sessions = app.current().map(|ws| &ws.sessions).into_iter().flatten();
     sessions
@@ -207,6 +207,11 @@ fn all(app: &Rusterm) -> impl Iterator<Item = &Session> {
         .iter()
         .flat_map(|profile| &profile.workspaces)
         .flat_map(|workspace: &Workspace| &workspace.sessions)
+}
+
+impl Rusterm {
+    /// Keeps the effort that is known of the conversation of each tab (#384).
+    pub(crate) fn note_efforts(&mut self) {}
 }
 
 /// Keeps the reader on the tabs that are shown.

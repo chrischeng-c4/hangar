@@ -126,6 +126,22 @@ const ROWS: [&str; 4] = [
     "inspector-tokens",
 ];
 
+/// What the Inspector reads is kept with the tab, so that a resume can say it
+/// again (#384). The answers of [`conversation`] have the effort `low`.
+#[test]
+fn the_effort_of_the_last_answer_is_saved_with_the_tab() {
+    let mut window = claude(20, "sess-20");
+    ready(&mut window);
+    conversation("sess-20");
+    let file = home().join("workspaces-20.json");
+    window.wait("the effort in the saved file", |_| {
+        std::fs::read_to_string(&file).is_ok_and(|text| {
+            let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+            saved["workspaces"][0]["tabs"][0]["claude_efforts"] == json!({"sess-20": "low"})
+        })
+    });
+}
+
 #[test]
 fn context_row_percentage() {
     let mut window = claude(1, "sess-1");
