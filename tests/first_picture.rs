@@ -1,5 +1,7 @@
 //! The numbers of #352. Run by name, with `--ignored --nocapture`.
 mod support;
+#[path = "support/rusterm_bin.rs"]
+mod rusterm_bin;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -10,7 +12,7 @@ use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::terminal::SpawnOptions;
 use rusterm::{marks, Launch};
-use surface_app::{Key, KeyPress, Modifiers, Runtime};
+use surface_app::{Event, Key, KeyPress, Modifiers, Runtime};
 use surface_platform::Clipboard;
 use surface_wgpu::Renderer;
 use weave_desktop::WeaveApp;
@@ -39,7 +41,7 @@ impl Service {
     fn start(home: &Path, n: usize) -> Self {
         let socket = PathBuf::from(format!("/tmp/rt-fp-{}-{n}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
-        let child = support::rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
+        let child = rusterm_bin::command(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"]).arg(&socket)
             .env("HOME", home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().unwrap();
@@ -71,14 +73,14 @@ fn write_file(file: &Path, started: usize) {
 
 /// One start in a process of its own, from an app folder with a rush.
 fn child(exe: &Path, home: &Path, socket: &Path, file: &Path) -> Vec<(String, f64)> {
-    let out = support::rusterm_bin::command(exe)
+    let out = rusterm_bin::command(exe)
         .args(["one_start", "--exact", "--ignored", "--nocapture"])
         .env("HOME", home).env("HISTFILE", "/dev/null")
         .env("FP_SOCKET", socket).env("FP_FILE", file).env("FP_T0", now().to_string())
         .env("RUSTERM_SOCKET", home.join("c.sock"))
-        .stderr(Stdio::null()).output().unwrap();
+        .output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{text}");
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
     text.lines().filter_map(|l| l.strip_prefix("@")).map(|l| {
         let (name, at) = l.rsplit_once('=').unwrap();
         (name.to_owned(), at.parse().unwrap())
@@ -225,7 +227,7 @@ fn one_start() {
         }
         typed.push(c);
         let pressed = Instant::now();
-        assert!(host.rt.key(&KeyPress::new(Key::Character(c.to_string()), Modifiers::default())).unwrap());
+        host.rt.dispatch(Event::Text(c.to_string())).unwrap();
         let end = pressed + Duration::from_secs(20);
         while !host.shown().lines().any(|l| l.trim_end() == typed) {
             assert!(Instant::now() < end, "no {typed}: {}", host.shown());
@@ -233,6 +235,12 @@ fn one_start() {
         }
         keys.push((pressed, pressed.elapsed().as_secs_f64() * 1e3));
         std::thread::sleep(Duration::from_millis(30));
+    }
+    // The next start finds this tab with an empty line.
+    host.rt.key(&KeyPress::new(Key::Enter, Modifiers::default())).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !host.shown().trim_end().ends_with(&format!("{typed}\n{typed}")) && Instant::now() < until {
+        host.serve(Duration::from_millis(10));
     }
     let half = keys.len() / 2;
     let mut later: Vec<f64> = keys[half..].iter().map(|k| k.1).collect();
