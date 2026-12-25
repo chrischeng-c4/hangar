@@ -279,6 +279,8 @@ These do not start a shell, so they need no state "starting". Nothing new is see
 
 `rustermd` keeps the layout of the tabs for the next window. The window sends all of it with each change of tab and each change of the status of an agent, so with many agents this is the most frequent request. Each of the two has a place for one value that waits. A newer value takes the place of the one before, and the next is sent only after the answer for the last one, however long that takes. So an older value never replaces a newer one.
 
+A layout that is the same as the last one is not sent again. The last one counts only while it is sure that `rustermd` has it: when it could not be sent, and when `rustermd` was gone or was another process since, the same layout is sent once more, with the next change of the window or at its end.
+
 The switches also name the tabs that were closed with ⌘W and whose shell still runs, as off: nobody sees such a tab, so nothing may be typed into it. Without that, "off" for a tab that is closed right after it could be skipped, because the newest value no longer had the tab. A tab that is opened again gets its own switch back.
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
@@ -350,6 +352,12 @@ Since Surface v0.20.0 the new glyphs of a frame, such as Chinese input, reach th
 
 Closing the window does not stop `rustermd`. The input in the queues, the last layout and the end of tabs that were just closed are still sent, for at most one second in all. After that the window ends and the rest is lost; the last keys before a quit then get lost only when `rustermd` is late by more than that. The readers hold nothing that has to be saved.
 
+**What the end itself changes is sent before the wait (#341).** A quit takes the newest reports of the hidden tabs, which no wake has brought yet, and the layout has their titles. An effect sends the layout, and effects run only after the whole press of a button. So the quit sends the layout itself, and waits then.
+
+**What changes after the wait has the rest of the same second.** A restart of the window ends it in the middle of a wake, and what else came with this wake (a status, a folder, a control command) is applied after the wait. So the window waits a second time when it goes, but only until the second is over that began with the first wait. The two together never take longer than one. A quit that is called off starts no second, and each end that comes has a full one.
+
+Not in the last layout: news of a tab that is still on its way to the window when the button is pressed. The next window reads the folder, the status and the end of each tab from `rustermd`, and looks for the Claude conversations again.
+
 ## Tests
 
 A stand-in passes each request on to a real `rustermd` in the test, and the test sets how long each kind of request is held. No test makes real load.
@@ -360,7 +368,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The connection ends before, during and after a write: each byte arrives once.
 - A tab is closed while a write waits: the rest is not written, and nothing hangs. The same for a tab that is closed with ⌘W and opened again.
 - A write of which nobody knows whether it arrived: what waits behind it is not typed.
-- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit.
+- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive, or that another `rustermd` got, is sent again (`tests/window_waits.rs`).
 - The wheel and the pointer on the old screen of a program that ended type nothing.
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.
