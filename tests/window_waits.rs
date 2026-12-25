@@ -407,12 +407,14 @@ fn another_rustermd_gets_the_layout_at_the_quit() {
     app.settle();
     app.daemon.server.shutdown();
     let end = Instant::now() + PATIENCE;
-    while app.daemon.direct.exists() {
+    while app.daemon.direct.exists() || !app.daemon.said_end() {
         assert!(Instant::now() < end, "the old rustermd is still there");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let another = DaemonServer::start(&app.daemon.direct).expect("another");
     app.settle();
+    let another = DaemonServer::start(&app.daemon.direct).expect("another");
+    // The threads of the old one are in this process and would still answer.
+    app.daemon.end_connections();
     quit(&mut app);
     drop(app.harness);
     let client = DaemonClient::connect(&app.daemon.direct).expect("connect");

@@ -21,6 +21,8 @@ struct Held {
     asked: Vec<(String, Option<u64>)>,
     /// The newest request of each kind that was passed on.
     passed: HashMap<String, serde_json::Value>,
+    /// `rustermd` said to a subscriber that it ends.
+    said_end: bool,
     /// The next request of this kind loses its connection.
     cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
@@ -119,6 +121,11 @@ impl SlowDaemon {
         }
     }
 
+    /// Whether a subscriber was told that `rustermd` ends.
+    pub fn said_end(&self) -> bool {
+        self.held.0.lock().unwrap().said_end
+    }
+
     /// Ends every connection, as a `rustermd` that has gone. A new one works.
     pub fn end_connections(&self) {
         let clients = std::mem::take(&mut self.held.0.lock().unwrap().clients);
@@ -202,6 +209,9 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
             // A subscription has answers without end.
             if op != "subscribe" {
                 break;
+            }
+            if line.contains(r#""event":"shutdown""#) {
+                held.0.lock().unwrap().said_end = true;
             }
         }
         line.clear();
