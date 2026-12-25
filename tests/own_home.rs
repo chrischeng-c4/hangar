@@ -184,9 +184,10 @@ fn a_program_that_is_alone_gets_the_home_and_nothing_else() {
     // SAFETY: the call takes nothing and cannot fail.
     let user = unsafe { libc::getuid() };
     let encoding = format!("__CF_USER_TEXT_ENCODING=0x{user:X}:0x0:0x0");
+    let marker = format!("RUSTERM_TEST_HOME={}", home.display());
     assert_eq!(
         env(Command::new("/usr/bin/env").env("GONE", "1").alone()),
-        BTreeSet::from([ours, "HISTFILE=/dev/null".to_owned(), encoding])
+        BTreeSet::from([ours, marker, "HISTFILE=/dev/null".to_owned(), encoding])
     );
     // The test has the last word.
     assert!(env(Command::new("/usr/bin/env").alone().env("HOME", "/mine")).contains("HOME=/mine"));
@@ -253,6 +254,70 @@ fn a_temporary_home_does_not_keep_the_folders_of_the_user() {
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+/// What a tab of Rusterm hands down, and what the tests and a person set on
+/// purpose.
+const OF_THE_TAB: [&str; 7] = [
+    "RUSTERM_SOCKET",
+    "RUSTERM_A_NEW_ONE",
+    "RUSH_DAEMON_DIR",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDECODE",
+];
+const ON_PURPOSE: [&str; 2] = ["RUSTERM_TEST_A_NEW_ONE", "RUSTERM_RACE_ROUNDS"];
+
+#[test]
+#[ignore = "run by the tests below"]
+fn nothing_of_the_tab_is_there() {
+    let there = |name: &&str| std::env::var_os(name).is_some();
+    let left: Vec<_> = OF_THE_TAB.into_iter().filter(there).collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(ON_PURPOSE.iter().all(there));
+    assert_ne!(home::home(), home::of_the_user());
+}
+
+#[test]
+fn a_test_program_gets_nothing_of_the_tab_that_it_is_started_in() {
+    let user = User::new("tab");
+    let temporary = home::home().join("of-a-person");
+    std::fs::create_dir_all(&temporary).unwrap();
+    // A marker that got into the shell of the person changes nothing.
+    for (home, marker) in [(&user.0, None), (&temporary, None), (&user.0, Some("left"))] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "nothing_of_the_tab_is_there", "--ignored"])
+            .env_remove("RUSTERM_TEST_HOME")
+            .envs(marker.map(|value| ("RUSTERM_TEST_HOME", value)))
+            .envs(OF_THE_TAB.iter().chain(&ON_PURPOSE).map(|name| (name, "1")))
+            .env("HOME", home)
+            .env(home::USER, &user.0);
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let passed = out.status.success() && said.contains("1 passed");
+        assert!(passed, "{}, {marker:?}: {said}", home.display());
+    }
+}
+
+/// A test hands such variables to a program that it starts itself.
+#[test]
+fn a_test_program_started_by_a_test_keeps_what_it_is_given() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .alone()
+        .args(["--exact", "a_given_socket_is_there", "--ignored"])
+        .env("RUSTERM_SOCKET", "/given")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+#[test]
+#[ignore = "run by the test above"]
+fn a_given_socket_is_there() {
+    assert_eq!(std::env::var("RUSTERM_SOCKET").as_deref(), Ok("/given"));
 }
 
 #[test]
@@ -403,6 +468,11 @@ fn uses(source: &str) -> BTreeMap<&'static str, usize> {
     found
 }
 
+/// Whether Cargo makes a program of a file in `tests/`.
+fn is_a_program(file: &str) -> bool {
+    file.ends_with(".rs") && file.matches('/').count() == 1
+}
+
 /// Whether a file in `tests/` includes `support/home.rs`.
 fn has_a_home(source: &str) -> bool {
     let mut lines = source.lines().map(str::trim);
@@ -478,7 +548,7 @@ fn every_test_file_has_a_home_of_its_own() {
     let without: Vec<String> = files("tests")
         .into_iter()
         // Cargo makes a program of each file directly in `tests`.
-        .filter(|file| file.ends_with(".rs") && file.matches('/').count() == 1)
+        .filter(|file| is_a_program(file))
         .filter(|file| !has_a_home(&read(file)))
         .collect();
     let allowed: Vec<_> = WITHOUT.iter().map(|(file, _)| file.to_string()).collect();
@@ -501,6 +571,11 @@ fn a_new_place_is_found() {
         ("Command::new(\"/bin/sh\").env_clear()", "env_clear"),
         ("    .env_remove(\"HOME\")", "env_remove(\"HOME\")"),
         ("sh(\"env -i /bin/bash -i\")", "env -i"),
+        ("sh(\"env -u HOME /bin/bash -i\")", "env -u HOME"),
+        ("sh(\"unset HOME; bash -i\")", "unset HOME"),
+        ("c.env_remove(\"HOME\".to_string())", "env_remove(\"HOME\"."),
+        ("options.env_remove.push(name)", "env_remove.push("),
+        ("let home = support::home::of_the_user();", "::of_the_user"),
     ] {
         assert_eq!(uses(line), BTreeMap::from([(word, 1)]), "{line}");
         assert_eq!(wrong("tests/a_new_file.rs", line).len(), 1, "{line}");
@@ -512,6 +587,14 @@ fn a_new_place_is_found() {
     assert!(!has_a_home("// mod support;\n"));
     assert!(has_a_home("mod support;\n"));
     assert!(has_a_home("#[path = \"support/home.rs\"]\nmod home;\n"));
+    assert!(has_a_home("#[path = \"../support/home.rs\"]\nmod home;\n"));
+
+    // Cargo makes a test program of both forms.
+    assert!(is_a_program("tests/one.rs"));
+    assert!(is_a_program("tests/one/main.rs"));
+    assert!(!is_a_program("tests/one/mod.rs"));
+    assert!(!is_a_program("tests/one/two/main.rs"));
+    assert!(!is_a_program("tests/one.py"));
 }
 
 #[test]
@@ -519,7 +602,12 @@ fn a_place_that_is_gone_leaves_the_list() {
     for (file, word, count, why) in ALLOWED {
         assert!(!why.is_empty() && *count > 0, "{file}");
         let found = wrong(file, "");
-        let line = format!("{file}: `{word}` 0 times, {count} allowed");
+        let line = format!("{file}: `{word}` 0 times, {count} allowed: correct ALLOWED");
         assert!(found.contains(&line), "{found:?}");
     }
+    let found = wrong("tests/a_new_file.rs", "c.env_clear()");
+    assert!(
+        found[0].ends_with("1 times, 0 allowed: use `alone()`"),
+        "{found:?}"
+    );
 }

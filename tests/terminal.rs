@@ -186,7 +186,13 @@ fn the_environment_is_what_the_caller_gave() {
     let run = start(options("env | cut -d= -f1 | xargs").size(200, 24));
     let names = run.end().row_text(0);
     let names: BTreeSet<&str> = names.split_whitespace().collect();
-    let given = ["PATH", "HOME", "HISTFILE", "__CF_USER_TEXT_ENCODING"];
+    let given = [
+        "PATH",
+        "HOME",
+        "HISTFILE",
+        "RUSTERM_TEST_HOME",
+        "__CF_USER_TEXT_ENCODING",
+    ];
     let of_a_tab = [
         "TERM",
         "COLORTERM",
