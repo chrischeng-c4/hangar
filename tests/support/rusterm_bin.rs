@@ -13,7 +13,7 @@ use std::process::Command;
 /// the environment the test runs in.
 ///
 /// Callers may add `.env(...)` after it, which wins. They must not call
-/// `env_clear()` after it: that would drop the sockets set here.
+/// `alone()` after it: that would drop the sockets set here.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut c = Command::new(program);
     apart(&mut c, std::env::vars_os().map(|(name, _)| name));

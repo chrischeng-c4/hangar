@@ -47,10 +47,8 @@ impl Real {
             .args(["-c", "cat \"$1\"; exec cat > /dev/null", "sh"])
             .args([&printed])
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &self.folder)
-            .env("HISTFILE", "/dev/null")
             .size(screen.size.columns, screen.size.rows);
-        options.inherit_env = false;
+        options.alone();
         let request = SpawnSessionRequest::from_options("socket".into(), options, false);
         let id = self.client.spawn_session(request).unwrap().id;
         wait_for("the screen", || {

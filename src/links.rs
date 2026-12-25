@@ -1589,6 +1589,7 @@ const COMBINING_AND_SELECTOR_RANGES: &[(char, char)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::Alone;
     use crate::terminal::Terminal;
     use crate::transport::InProcessTransport;
 
@@ -2329,7 +2330,7 @@ mod tests {
             .args(["-c", &script])
             .env("PATH", "/usr/bin:/bin")
             .size(24, 12);
-        opts.inherit_env = false;
+        opts.alone();
 
         let (tx, rx) = mpsc::channel();
         let terminal = Terminal::spawn(opts, move || {
@@ -2427,7 +2428,7 @@ mod tests {
             .args(["-c", script])
             .env("PATH", "/usr/bin:/bin")
             .size(40, 12);
-        opts.inherit_env = false;
+        opts.alone();
 
         let (tx, rx) = mpsc::channel();
         let terminal = Terminal::spawn(opts, move || {
@@ -3543,7 +3544,7 @@ mod tests {
                 .args(["-c", script])
                 .env("PATH", "/usr/bin:/bin")
                 .size(columns, rows);
-            options.inherit_env = false;
+            options.alone();
             let mut request =
                 crate::daemon::SpawnSessionRequest::from_options("links".into(), options, false);
             request.binding = binding;
@@ -3699,7 +3700,7 @@ mod tests {
             .args(["-c", script])
             .env("PATH", "/usr/bin:/bin")
             .size(20, 10);
-        options.inherit_env = false;
+        options.alone();
         let (woken, wakes) = std::sync::mpsc::channel();
         let terminal = Terminal::spawn(options, move || {
             let _ = woken.send(());

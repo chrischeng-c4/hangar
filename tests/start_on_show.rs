@@ -18,6 +18,7 @@ use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::Launch;
 use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
+use support::home::Alone;
 use support::sh;
 use support::slow_daemon::{Cut, SlowDaemon};
 use surface_app::{Event, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
@@ -56,8 +57,15 @@ fn tab_id(n: usize) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
 }
 
+/// The conversation `n` of this test. The tests run side by side with one home
+/// folder, so the same number is another conversation in each of them.
 fn conversation(n: usize) -> String {
-    format!("00000000-0000-4000-9000-{n:012x}")
+    static TESTS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static TEST: usize = TESTS.fetch_add(1, Ordering::Relaxed);
+    }
+    let test = TEST.with(|test| *test);
+    format!("00000000-0000-4000-9{test:03x}-{n:012x}")
 }
 
 /// A saved Claude tab with the number `n`.
@@ -1014,7 +1022,7 @@ fn cli(desk: &mut Desk, args: &[&str]) -> (String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rusterm"));
     command
         .args(args)
-        .env_clear()
+        .alone()
         .env("HOME", home())
         .env("RUSTERM_SOCKET", &desk.control)
         .env("RUSTERM_WORKSPACE", "home");

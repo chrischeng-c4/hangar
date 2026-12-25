@@ -1,4 +1,8 @@
 //! Rusterm and its dependencies are built in. Rush is resolved at runtime.
+#[path = "support/home.rs"]
+mod home;
+
+use home::Alone;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,7 +23,7 @@ fn run_with(args: &[&str], env: &[(&str, &Path)]) -> String {
     command
         .args(args)
         .current_dir(std::env::temp_dir())
-        .env_clear()
+        .alone()
         .env("PATH", "/no-build-tools")
         .envs(env.iter().copied());
     // Coverage-instrumented children must write their counters to the CI run.

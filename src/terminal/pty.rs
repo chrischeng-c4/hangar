@@ -144,6 +144,8 @@ pub(super) fn spawn(options: &SpawnOptions, size: Size) -> io::Result<(File, Fil
     let (master, slave) = open(size)?;
     let slave_fd: RawFd = slave.as_raw_fd();
     let mut command = command(options);
+    #[cfg(test)]
+    crate::home::check(&options.program, options.inherit_env, command.get_envs());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

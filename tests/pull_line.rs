@@ -3,6 +3,9 @@
 //! clock, and no test makes a network request. The helpers are the same as in
 //! `tests/pull_request.rs`.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

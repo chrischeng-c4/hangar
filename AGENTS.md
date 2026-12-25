@@ -21,6 +21,7 @@ Closing issues, the 1.0.0 tag, deployments, repo settings and rulesets stay with
 
 - The toolchain is pinned in `rust-toolchain.toml` (1.99.1). Only rustup's `cargo` reads that file.
 - CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, the tests in two parts at the same time (`scripts/test-part.sh`). There is no coverage threshold. Keep these passing.
+- No test uses the home folder of the person who runs it. A new file in `tests/` includes `tests/support/home.rs`, and a program that must not inherit the environment is started with `alone()` from there, not with `env_clear()`. See [docs/test-homes.md](docs/test-homes.md).
 - macOS runners are few, so a draft pull request runs only the Linux jobs. Mark it ready for review when the work is complete: that starts the full tests, before the review has passed. A ready pull request that changes only documents runs no macOS job. To test a branch by hand: `gh workflow run ci --ref <branch>`. See [docs/ci.md](docs/ci.md).
 - Development run: `cargo run`. When Cargo's `build.build-dir` is set per checkout, no `--target-dir` is needed. If a target dir is needed, use the folder of this checkout: `cargo run --target-dir /tmp/cargo-target/rusterm-<worktree or main>`.
 - Install the app, `rush` and the `rusterm` CLI with `./scripts/bundle-app.sh`. Use `--skip-build` to package an existing release binary. `./scripts/bundle-app.sh --print-target-dirs` prints the target folders of this checkout without building.

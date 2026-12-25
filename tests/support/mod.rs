@@ -7,6 +7,7 @@
 
 pub mod fake_claude;
 pub mod held;
+pub mod home;
 pub mod slow_app;
 pub mod slow_daemon;
 
@@ -14,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::terminal::SpawnOptions;
 use rusterm::{Launch, Reading};
 use surface::{CellGrid, ExtendedPaintOp, Rect, TextMeasurer};
@@ -556,7 +558,7 @@ pub fn sh(script: &str) -> SpawnOptions {
         .args(["-c", script])
         .env("PATH", "/usr/bin:/bin")
         .env("PS1", "$ ");
-    options.inherit_env = false;
+    options.alone();
     options
 }
 

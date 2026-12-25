@@ -11,6 +11,7 @@ use weave_desktop::testing::Harness;
 use weave_desktop::{action, WeaveApp};
 
 use super::*;
+use crate::home::Alone;
 use crate::profiles::{AuthSource, Binding, DEFAULT};
 use crate::resume_guard::tests::{both, fake_claude, first, ids, open, rusterm, said, tab, Home};
 use crate::resume_guard::tests::{moved, PROFILE};
@@ -180,10 +181,11 @@ fn a_folder_is_quoted_where_the_shell_needs_it() {
 fn the_copied_line_reaches_claude_with_the_whole_folder() {
     use std::process::{Command, Stdio};
     let mut shells = vec![PathBuf::from("/bin/zsh"), PathBuf::from("/bin/bash")];
-    let rush = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin/rush"));
-    match rush.filter(|rush| rush.is_file()) {
-        Some(rush) => shells.push(rush),
-        None => eprintln!("without rush"),
+    let rush = crate::home::of_the_user().join(".local/bin/rush");
+    if rush.is_file() {
+        shells.push(rush);
+    } else {
+        eprintln!("without rush");
     }
     let base = Home::new();
     for name in ["plain", "it's a b"] {
@@ -209,7 +211,7 @@ fn the_copied_line_reaches_claude_with_the_whole_folder() {
             for shell in &shells {
                 let out = Command::new(shell)
                     .args(["-c", line.as_deref().unwrap()])
-                    .env_clear()
+                    .alone()
                     .env("HOME", &home)
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                     .stdin(Stdio::null())
@@ -1082,7 +1084,7 @@ fn the_command_of_a_profile_names_the_folder_that_its_launcher_sets() {
     if std::env::var_os(CHILD).is_none() {
         let base = Home::new();
         let mut child = Command::new(std::env::current_exe().unwrap());
-        child.env_clear().env("HOME", &base.root).env(CHILD, "yes");
+        child.alone().env("HOME", &base.root).env(CHILD, "yes");
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             child.env("LLVM_PROFILE_FILE", profile);
         }

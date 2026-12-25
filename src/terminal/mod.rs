@@ -569,13 +569,14 @@ mod tests {
 
     use super::screen::{MAX_MATCHES, MAX_QUERY_CHARS};
     use super::*;
+    use crate::home::Alone;
 
     fn spawn_sh(script: &str, cols: u16, rows: u16) -> (Terminal, mpsc::Receiver<()>) {
         let mut opts = SpawnOptions::new("/bin/sh", "/")
             .args(["-c", script])
             .env("PATH", "/usr/bin:/bin")
             .size(cols, rows);
-        opts.inherit_env = false;
+        opts.alone();
         let (tx, rx) = mpsc::channel();
         let terminal = Terminal::spawn(opts, move || {
             let _ = tx.send(());
@@ -642,7 +643,7 @@ mod tests {
             .args(["-c", script])
             .size(40, 8);
         options.scrollback = 50;
-        options.inherit_env = false;
+        options.alone();
         let term = Terminal::spawn(options, || {}).unwrap();
         let wait = |line: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -679,7 +680,7 @@ mod tests {
         let script = "i=0; while [ $i -lt 1500 ]; do echo hit hit; i=$((i+1)); done; \
                       echo END; read x";
         let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
-        options.inherit_env = false;
+        options.alone();
         let term = Terminal::spawn(options, || {}).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !term.tail_lines(3).iter().any(|line| line == "END") {

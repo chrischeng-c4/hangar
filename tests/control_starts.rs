@@ -812,7 +812,7 @@ fn a_closed_tab_whose_folder_is_gone_does_not_hide_the_older_ones() {
     let file = folder.0.join("workspaces.json");
     let (older, gone) = (folder.sub("older"), folder.sub("gone"));
     let id = "11111111-1111-4111-8111-111111111111";
-    let talk = "99999999-9999-4999-8999-999999999999";
+    let talk = "99999999-9999-4999-8999-999999999815";
     let saved = json!({
         "version": 1, "selected": 0,
         "workspaces": [{"name": "home", "folder": null, "selected": 0, "tabs": [
