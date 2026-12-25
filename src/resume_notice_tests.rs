@@ -11,6 +11,7 @@ use weave_desktop::testing::Harness;
 use weave_desktop::{action, WeaveApp};
 
 use super::*;
+use crate::home::Alone;
 use crate::profiles::{AuthSource, Binding, DEFAULT};
 use crate::resume_guard::tests::{both, fake_claude, first, ids, open, rusterm, said, tab, Home};
 use crate::resume_guard::tests::{moved, PROFILE};
@@ -180,10 +181,11 @@ fn a_folder_is_quoted_where_the_shell_needs_it() {
 fn the_copied_line_reaches_claude_with_the_whole_folder() {
     use std::process::{Command, Stdio};
     let mut shells = vec![PathBuf::from("/bin/zsh"), PathBuf::from("/bin/bash")];
-    let rush = std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/bin/rush"));
-    match rush.filter(|rush| rush.is_file()) {
-        Some(rush) => shells.push(rush),
-        None => eprintln!("without rush"),
+    let rush = crate::home::of_the_user().join(".local/bin/rush");
+    if rush.is_file() {
+        shells.push(rush);
+    } else {
+        eprintln!("without rush");
     }
     let base = Home::new();
     for name in ["plain", "it's a b"] {
@@ -209,7 +211,7 @@ fn the_copied_line_reaches_claude_with_the_whole_folder() {
             for shell in &shells {
                 let out = Command::new(shell)
                     .args(["-c", line.as_deref().unwrap()])
-                    .env_clear()
+                    .alone()
                     .env("HOME", &home)
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                     .stdin(Stdio::null())
@@ -545,6 +547,135 @@ fn a_reattached_waiting_tab_shows_the_notice() {
     state.1.update(|h| h.workspaces[0].selected = 1);
     redraw(&mut window);
     assert!(words(&window).contains("can be resumed"));
+}
+
+/// A window over a tab whose shell runs on.
+fn reattached(home: &Home, mut tab: crate::Session) -> (Harness, Shared, Rc<Sessions>) {
+    let (bin, _) = prompt_shell(home);
+    let (mut window, state, sessions) = open(rusterm(Vec::new()), Some(bin));
+    let started = sessions.start_in(&tab.tab_id, None, Some("home"), true, &binding(DEFAULT));
+    tab.live = started.live;
+    state.1.update(|h| {
+        *h = rusterm(vec![tab]);
+        h.resume_every_tab(&sessions);
+    });
+    redraw(&mut window);
+    (window, state, sessions)
+}
+
+/// Its Claude was seen in it, so nothing is over its terminal (#257).
+#[test]
+fn a_reattached_tab_whose_own_claude_runs_has_no_notice() {
+    for recent in [false, true] {
+        let home = Home::new();
+        home.said("own");
+        if recent {
+            // It is watched first, and its notice would come after that.
+            crate::resume_guard::tests::age(&home.said("x"), 1);
+        } else {
+            home.held("x");
+        }
+        let (window, state, _sessions) = reattached(&home, tab(Some("own"), Some("x")));
+        assert!(!has(&window, "resume-notice"), "{recent}");
+        let kept = state.0.with(|h| ids(first(h)));
+        assert_eq!(kept, both(Some("own"), Some("x")), "{recent}");
+    }
+}
+
+/// Neither runs in the tab, until the user resumes its own one there.
+#[test]
+fn the_notice_goes_when_the_own_conversation_of_the_tab_comes_up() {
+    let report = crate::terminal::ProgramStatus {
+        state: crate::terminal::State::Working,
+        app: Some("claude-code".to_owned()),
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
+    };
+    for reports_first in [false, true] {
+        let home = Home::new();
+        crate::resume_guard::tests::age(&home.said("own"), 3600);
+        home.held("x");
+        let body = r#"{"sessionId":"own"}"#;
+        home.process("default", 9002, body, &["claude"], Some("/p"));
+        let (mut window, state, ..) = window(&home, vec![tab(Some("own"), Some("x"))]);
+        let live = state.0.with(|h| first(h).live).unwrap();
+        assert!(has(&window, "resume-notice"), "{reports_first}");
+        let report = reports_first.then_some(&report);
+        if reports_first {
+            state
+                .1
+                .update(|h| h.session_changed(live, None, report, None, false));
+        }
+        let info = seen("own");
+        let outdated = |h: &Rusterm| h.is_outdated(live, None, report, Some(&info));
+        assert!(state.0.with(outdated), "{reports_first}");
+        state
+            .1
+            .update(|h| h.session_changed(live, None, report, Some(&info), false));
+        redraw(&mut window);
+        assert!(!has(&window, "resume-notice"), "{reports_first}");
+        assert!(!state.0.with(outdated), "{reports_first}");
+        let kept = state.0.with(|h| ids(first(h)));
+        assert_eq!(kept, both(Some("own"), Some("x")), "{reports_first}");
+    }
+}
+
+/// Also not after a restart of the window (#281).
+#[test]
+fn a_tab_that_took_up_its_second_conversation_has_no_notice_about_the_first() {
+    let home = Home::new();
+    crate::resume_guard::tests::age(&home.said("own"), 3600);
+    home.held("x");
+    let body = r#"{"sessionId":"own"}"#;
+    home.process("default", 9002, body, &["claude"], Some("/p"));
+    let (mut window, state, ..) = window(&home, vec![tab(Some("own"), Some("x"))]);
+    let live = state.0.with(|h| first(h).live).unwrap();
+    let info = seen("x");
+    state
+        .1
+        .update(|h| h.session_changed(live, None, None, Some(&info), false));
+    redraw(&mut window);
+    assert!(!has(&window, "resume-notice"));
+    let now = state.0.with(|h| first(h).clone());
+    assert_eq!(ids(&now), both(Some("x"), Some("own")));
+    let saved = state.0.with(Rusterm::saved);
+    let again = Rusterm::restored(&saved, |path| path.display().to_string());
+    let (window, state, _sessions) = reattached(&home, first(&again).clone());
+    assert!(!has(&window, "resume-notice"));
+    let kept = state.0.with(|h| ids(first(h)));
+    assert_eq!(kept, both(Some("x"), Some("own")));
+}
+
+/// "Resume" of the notice, whose Claude then ends at the sign-in.
+#[test]
+fn a_resume_of_the_notice_loses_no_id_before_the_sign_in() {
+    let home = Home::new();
+    home.said("own");
+    home.said("x");
+    for (id, other) in [("x", "own"), ("own", "x")] {
+        let mut two = tab(Some("own"), Some("x"));
+        two.live = Some(1);
+        let tab_id = two.tab_id.clone();
+        let mut shown = rusterm(vec![two]);
+        shown.profile.id = PROFILE.to_owned();
+        shown.resumes(&tab_id, id, id.to_owned());
+        shown.session_changed(1, None, None, Some(&seen(id)), false);
+        assert_eq!(ids(first(&shown)), both(Some(id), Some(other)));
+        shown.session_changed(1, None, None, None, false);
+        assert_eq!(ids(first(&shown)), both(Some(other), Some(id)));
+    }
+}
+
+/// A `claude --resume` of this conversation.
+fn seen(id: &str) -> crate::claude_session::ClaudeSessionInfo {
+    crate::claude_session::ClaudeSessionInfo {
+        id: id.to_owned(),
+        name: None,
+        resumed: Some(id.to_owned()),
+    }
 }
 
 #[test]
@@ -953,7 +1084,7 @@ fn the_command_of_a_profile_names_the_folder_that_its_launcher_sets() {
     if std::env::var_os(CHILD).is_none() {
         let base = Home::new();
         let mut child = Command::new(std::env::current_exe().unwrap());
-        child.env_clear().env("HOME", &base.root).env(CHILD, "yes");
+        child.alone().env("HOME", &base.root).env(CHILD, "yes");
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             child.env("LLVM_PROFILE_FILE", profile);
         }

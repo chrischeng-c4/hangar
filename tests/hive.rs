@@ -1,5 +1,9 @@
 //! Real CLI, daemon, SQLite and Git. Only providers are fixtures. No login,
 //! live Rusterm socket, external repository or hosted model is used.
+#[path = "support/home.rs"]
+mod home;
+
+use home::Alone;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -99,7 +103,7 @@ impl Fixture {
 
     fn git(&self, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
-            .env_clear()
+            .alone()
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .args(["-c", "user.name=Local", "-c", "user.email=test@example.org"])
@@ -117,7 +121,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rusterm"));
         c.current_dir(&self.repo)
-            .env_clear()
+            .alone()
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("RUSTERM_PTY_SOCKET", self.root.join("socket"))
@@ -240,6 +244,11 @@ impl Fixture {
     }
 
     fn mcp(&self, name: &str, arguments: Value) -> Value {
+        let result = self.mcp_result(name, arguments);
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    fn mcp_result(&self, name: &str, arguments: Value) -> Value {
         let mut child = self
             .command()
             .arg("mcp")
@@ -250,8 +259,7 @@ impl Fixture {
         writeln!(child.stdin.take().unwrap(),"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).unwrap();
         let response: Value =
             serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        response["result"].clone()
     }
 }
 impl Drop for Fixture {
@@ -296,6 +304,10 @@ fn parallel_cross_provider_dispatch_is_idempotent_and_detached() {
     f.start();
     assert_eq!(done, f.request(&["status", &id]));
     assert_eq!(f.mcp("rusterm_pipeline_list", json!({}))[0]["id"], id);
+    // An error does not claim that nothing was done: nobody has said so.
+    let error = f.mcp_result("rusterm_pipeline_cancel", json!({"id": "nothing"}));
+    assert_eq!(error["isError"], true, "{error}");
+    assert_eq!(error["structuredContent"], Value::Null, "{error}");
     assert!(f.call(&["resume", &id]).is_err());
 }
 
@@ -411,7 +423,7 @@ impl Fixture {
         let mut opts = rusterm::terminal::SpawnOptions::new("/bin/sh", &self.repo)
             .args(["-c", "read wait"])
             .env("PATH", "/usr/bin:/bin");
-        opts.inherit_env = false;
+        opts.alone();
         client
             .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
                 "fixture".into(),
@@ -827,7 +839,7 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
     let client = rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
     let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo)
         .args(["-c", "echo \"$RUSTERM_PTY_SOCKET\" > socket-name"]);
-    options.inherit_env = false;
+    options.alone();
     client
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "local".into(),
@@ -870,7 +882,7 @@ fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
         "-c",
         "echo \"${RUSTERM_PTY_SOCKET-unset} ${RUSTERM_TAB_PTY_SOCKET-unset}\" > names",
     ]);
-    options.inherit_env = false;
+    options.alone();
     client
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "local".into(),
@@ -1163,7 +1175,10 @@ fn hive_is_off_and_invisible_unless_the_process_enables_it() {
         assert!(ok && !said.contains("pipeline"), "{said}");
         let mut on = f.command();
         on.args(topic);
-        assert!(text(on).1.contains("rusterm pipeline"));
+        let (_, said) = text(on);
+        assert!(said.contains("rusterm pipeline"));
+        let codes = said.contains("'pipeline' ends with 1 for each error");
+        assert_eq!(codes, topic.len() == 1, "{said}");
     }
     let mcp = |mut c: Command| {
         let mut child = c
@@ -1238,7 +1253,7 @@ fn a_stop_while_hive_works_ends_the_worker_and_a_stubborn_tab() {
             tab.to_str().unwrap(),
         ])
         .env("PATH", "/usr/bin:/bin");
-    options.inherit_env = false;
+    options.alone();
     rusterm::daemon_client::DaemonClient::connect(f.root.join("socket"))
         .unwrap()
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(

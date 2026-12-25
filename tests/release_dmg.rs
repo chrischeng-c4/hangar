@@ -4,6 +4,9 @@
 //! stand-ins, the app is a small one made here. No network, no window, no
 //! disk image. The workflow itself runs the checks on a real DMG.
 
+#[path = "support/home.rs"]
+mod home;
+
 mod bundle_support;
 use bundle_support::{cargo_version, compile, repo_root, script, text, write_executable, Stand};
 

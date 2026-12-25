@@ -6,15 +6,17 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::{DaemonRequest, DaemonResponse};
 use crate::daemon_client::{DaemonClient, CLIENT_IO_TIMEOUT};
-use crate::deliver::{half_written_after, try_now, Answer, Message, Tab};
+use crate::deliver::{asks, half_written_after, try_now, Answer, Message, Tab};
+use crate::last_keys::LastKeys;
 use crate::live::SessionId;
 use crate::names::CLI;
+use crate::slow_record::lock;
 use crate::terminal::{Prompt, SearchMatch, INPUT_LIMIT};
 use crate::transport::{ClearDone, FollowDone, Hold, MakeSteps, Now, SentDone, Steps};
 
@@ -24,10 +26,6 @@ const LINGER: Duration = Duration::from_secs(2);
 const WAITS_LONG: Duration = Duration::from_secs(5);
 /// Why input is lost, for the log.
 const CLOSED: &str = "the tab was closed";
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// One change, in the order in which the window took it.
 pub(crate) enum Change {
@@ -174,6 +172,8 @@ struct Shared {
     stop: AtomicBool,
     /// The user's last key was not an Enter.
     half_written: AtomicBool,
+    /// Only the worker writes it.
+    last_keys: Mutex<LastKeys>,
     /// How often [`Queue::drop_input`] was called.
     drops: AtomicU64,
     heard: Arc<dyn Heard>,
@@ -190,6 +190,7 @@ impl Queue {
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
             half_written: AtomicBool::new(false),
+            last_keys: Mutex::default(),
             drops: AtomicU64::new(0),
             heard,
         }))
@@ -427,6 +428,7 @@ impl Shared {
                 let half = self.half_written.load(Ordering::Acquire);
                 let sent = self.write(&bytes, course);
                 self.half_written.store(half, Ordering::Release);
+                lock(&self.last_keys).no_text(&bytes);
                 sent
             }
             Change::Checked { make, done, .. } => {
@@ -497,6 +499,7 @@ impl Shared {
                 course.counted = None;
                 if matches!(typed, Ok(Prompt::Ready)) {
                     self.half_written.store(false, Ordering::Release);
+                    lock(&self.last_keys).are_drawn();
                 }
                 let _ = asked.reply.send(typed);
                 return (Ok(()), !refused);
@@ -525,7 +528,11 @@ impl Shared {
         if steps.is_empty() {
             return Ok(false);
         }
+        let last = steps.last().map(|(_, bytes)| bytes.clone());
         self.write_all(steps, course)?;
+        if let Some(last) = last.filter(|_| asks(&now)) {
+            lock(&self.last_keys).no_text(&last);
+        }
         if now.screen.scroll_offset > 0 {
             let _ = self.ask_again(&DaemonRequest::ScrollToBottom { id: self.id });
         }
@@ -656,6 +663,7 @@ impl Shared {
         if sent.is_ok() {
             let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
             self.half_written.store(half, Ordering::Release);
+            lock(&self.last_keys).note(bytes, Instant::now());
         }
         course.counted = match (&sent, course.counted) {
             (Ok(()), Some(before)) => Some(before + u64::from(!bytes.is_empty())),
@@ -696,6 +704,14 @@ impl Tab for InTurn<'_> {
 
     fn half_written(&self) -> bool {
         self.shared.half_written.load(Ordering::Acquire)
+    }
+
+    fn last_keys(&self) -> LastKeys {
+        lock(&self.shared.last_keys).clone()
+    }
+
+    fn keys_are_drawn(&mut self) {
+        lock(&self.shared.last_keys).are_drawn();
     }
 
     fn at_prompt(&mut self) -> bool {
@@ -792,6 +808,27 @@ mod tests {
             assert!(queue.flush(end()));
             assert_eq!(queue.0.half_written.load(Ordering::Acquire), half);
         }
+        server.shutdown();
+    }
+
+    /// The line was typed at an empty prompt, so nothing from before is left.
+    #[test]
+    fn a_line_at_an_empty_prompt_ends_what_was_typed_before() {
+        use crate::last_keys::Drawn;
+        let path = std::path::PathBuf::from(format!("/tmp/rt-in-{}-line.sock", std::process::id()));
+        let server = DaemonServer::start(&path).unwrap();
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let script = "stty raw -echo; printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'; cat";
+        let options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+        let request = SpawnSessionRequest::from_options("w".into(), options, false);
+        let id = client.spawn_session(request).unwrap().id;
+        let queue = Queue::new(&client, id, Arc::<Told>::default() as Arc<dyn Heard>);
+        lock(&queue.0.last_keys).note(b"old", Instant::now());
+        while queue.type_at_prompt("claude").unwrap() != Prompt::Ready {
+            assert!(Instant::now() < end(), "no prompt");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&queue.0.last_keys).drawn(""), Drawn::Yes);
         server.shutdown();
     }
 

@@ -4,19 +4,16 @@
 use super::tests::{info, listed, scanner_for, scratch, slot, value};
 use super::*;
 use crate::daemon::{DaemonServer, DaemonState, SpawnSessionRequest};
+use crate::home::Alone;
 use crate::terminal::{ExitStatus, SpawnOptions};
 use crate::{Program, Rusterm, Session, Status, Workspace};
 use std::fs;
 
 const ENDED: Option<ExitStatus> = Some(ExitStatus::Code(0));
 
-/// A shell with a home of its own, which keeps no history.
-fn sh(script: &str, home: &Path) -> SpawnSessionRequest {
-    let mut options = SpawnOptions::new("/bin/sh", "/")
-        .args(["-c", script])
-        .env("HOME", home)
-        .env("HISTFILE", "/dev/null");
-    options.inherit_env = false;
+fn sh(script: &str) -> SpawnSessionRequest {
+    let mut options = SpawnOptions::new("/bin/sh", "/").args(["-c", script]);
+    options.alone();
     SpawnSessionRequest::from_options("w".to_owned(), options, false)
 }
 
@@ -271,7 +268,7 @@ fn a_shell_that_ended_in_rustermd_gets_no_conversation() {
     let sock = dir.join("d.sock");
     let server = DaemonServer::start_with_state(&sock, Arc::new(DaemonState::new())).unwrap();
     let client = Arc::new(DaemonClient::connect(&sock).unwrap());
-    let shell = client.spawn_session(sh("read line", &dir)).unwrap();
+    let shell = client.spawn_session(sh("read line")).unwrap();
     let pid = shell.pid.unwrap();
     let asked = Arc::clone(&client);
     let shells: Shells = Arc::new(move || asked.status().ok().map(|s| shells_of(&s)));

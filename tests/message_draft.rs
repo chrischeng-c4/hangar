@@ -5,6 +5,7 @@ mod support;
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -24,18 +25,20 @@ fn stand_in() {
     let Ok(setup) = std::env::var("FAKE") else {
         return;
     };
-    let (mut claude, mut lag) = (FakeClaude::default(), 0);
+    let (mut claude, mut lag, mut gate) = (FakeClaude::default(), 0, None);
     for part in setup.split(';').filter(|part| !part.is_empty()) {
         match part.split_once('=') {
             Some(("draft", text)) => claude.paste(text),
             Some(("stash", text)) => claude.stash = Some((text.into(), false)),
             _ if part == "question" => claude.question = true,
             Some(("lag", text)) => lag = text.parse().expect("ms"),
+            Some(("gate", path)) => gate = Some(PathBuf::from(path)),
             _ if part == "working" => claude.working = true,
             _ if part == "inline" => claude.inline = true,
             _ => panic!("{part}"),
         }
     }
+    let mut late = Vec::new();
     let (send, keys) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = [0; 65536];
@@ -59,11 +62,15 @@ fn stand_in() {
         }
         match keys.recv_timeout(Duration::from_millis(100)) {
             Ok(bytes) => {
-                claude.key(&bytes);
+                late.push(bytes);
                 std::thread::sleep(Duration::from_millis(lag));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        // Until then it draws the box as it was, also in another size.
+        if gate.as_ref().is_none_or(|gate| gate.exists()) {
+            late.drain(..).for_each(|bytes| claude.key(&bytes));
         }
     }
 }
@@ -170,6 +177,20 @@ fn a_draft_stays_and_the_message_is_sent_alone_also_while_claude_works() {
     }
 }
 
+/// The clipboard of the test has no text, so ⌘V is an empty paste (#301).
+#[test]
+fn a_picture_that_was_pasted_is_a_draft() {
+    let mut app = open("picture", &[""]);
+    show(&mut app, 1);
+    support::slow_app::command(&mut app.harness, "v", false);
+    let sent = send(&mut app, 1, "the message").expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<the message>"), "{screen}");
+    assert_eq!(screen.matches("SENT<").count(), 1, "{screen}");
+    assert!(screen.contains("❯ [Image #1]"), "{screen}");
+}
+
 /// What is typed meanwhile goes on with the draft.
 #[test]
 fn keys_of_the_user_stay_behind_the_message() {
@@ -214,6 +235,89 @@ fn letters_typed_right_before_the_message_are_a_draft() {
     assert!(screen.contains("❯ ok"), "{screen}");
 }
 
+/// The stand-in takes and draws keys only when the test has opened it. So it
+/// is as late as the test says, on a fast machine and on a slow one.
+struct Gate(PathBuf);
+
+impl Gate {
+    fn closed(tag: &str) -> Self {
+        let name = format!("gate-{}-{tag}", std::process::id());
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn setup(&self) -> String {
+        format!("gate={}", self.0.display())
+    }
+
+    fn open(&self) {
+        std::fs::write(&self.0, "").expect("the gate");
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+const NOT_SEEN: &str = "not to be seen in the input box yet";
+
+/// Much later than two looks at the box are apart (#265).
+#[test]
+fn letters_that_are_drawn_much_later_are_a_draft() {
+    let gate = Gate::closed("late");
+    let mut app = open("late", &[&gate.setup()]);
+    show(&mut app, 1);
+    let writes = app.daemon.asked("write_user", Some(1));
+    key(&mut app, "ok");
+    let text = "a\nb\nc\nd\ne\nf";
+    let looks = app.daemon.asked("snapshot", Some(1));
+    let asked = ask(&app, "tab.send", json!({"session_id": 1, "text": text}));
+    // Two looks were enough when only their distance counted.
+    let (start, deadline) = (Instant::now(), Instant::now() + PATIENCE);
+    while app.daemon.asked("snapshot", Some(1)) < looks + 5
+        || start.elapsed() < Duration::from_millis(600)
+    {
+        assert!(Instant::now() < deadline, "nobody looks at the box");
+        app.harness.take_wake(Duration::from_millis(5));
+    }
+    let typed = app.daemon.asked("write_user", Some(1));
+    assert_eq!(typed, writes + 1, "typed behind letters that are not drawn");
+
+    gate.open();
+    let sent = answer(&mut app, &asked).or_else(|error| {
+        // The machine stood still for seconds: said, and sent again.
+        assert!(error.contains(NOT_SEEN), "{error}");
+        send(&mut app, 1, text)
+    });
+    let sent = sent.expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+    let screen = screen(&app, 1);
+    assert!(screen.contains("SENT<a|b|c|d|e|f>"), "{screen}");
+    assert!(screen.contains("❯ ok"), "{screen}");
+}
+
+#[test]
+fn a_claude_that_does_not_draw_gets_no_message_and_the_sender_hears_why() {
+    let gate = Gate::closed("never");
+    let mut app = open("never", &[&gate.setup()]);
+    show(&mut app, 1);
+    let writes = app.daemon.asked("write_user", Some(1));
+    key(&mut app, "ok");
+    let error = send(&mut app, 1, "the message").expect_err("not sent");
+    assert!(error.contains(NOT_SEEN), "{error}");
+    let typed = app.daemon.asked("write_user", Some(1));
+    assert_eq!(typed, writes + 1, "only the letters of the user");
+
+    gate.open();
+    until(&app, 1, "the letters", |s| s.contains("❯ ok"));
+    assert!(!screen(&app, 1).contains("the message"));
+    let sent = send(&mut app, 1, "the message").expect("sent");
+    assert_eq!(sent["draft"], "restored", "{sent}");
+}
+
 #[test]
 fn with_a_stash_of_the_user_nothing_is_touched_and_the_sender_hears_why() {
     let mut app = open("stash", &["draft=newer;stash=older"]);
@@ -254,6 +358,19 @@ fn a_message_waits_for_a_question_and_blocks_nobody() {
     answer(&mut app, &asked).expect("sent");
     let screen = screen(&app, 1);
     assert!(screen.contains("SENT<ANSWER '1'>"), "{screen}");
+    assert!(screen.contains("SENT<the message>"), "{screen}");
+}
+
+/// The box never shows an answer that another tab has sent.
+#[test]
+fn an_answer_of_another_tab_does_not_stop_the_next_message() {
+    let mut app = open("answer", &["question"]);
+    let params = json!({"session_id": 1, "text": "1", "enter": false});
+    let asked = ask(&app, "tab.send", params);
+    answer(&mut app, &asked).expect("typed");
+    until(&app, 1, "the answer", |s| s.contains("SENT<ANSWER '1'>"));
+    send(&mut app, 1, "the message").expect("sent");
+    let screen = screen(&app, 1);
     assert!(screen.contains("SENT<the message>"), "{screen}");
 }
 

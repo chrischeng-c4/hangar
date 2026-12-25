@@ -1,5 +1,6 @@
 //! Pins every present name value literally, so that moving the values into one
 //! module cannot change one of them.
+use crate::home::Alone;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -111,7 +112,7 @@ fn as_program(program: &str, child: &str) {
     std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
     let out = Command::new(&exe)
         .args(["--exact", "--include-ignored", child])
-        .env_clear()
+        .alone()
         .env("HOME", &dir)
         .env("PATH", "/usr/bin:/bin")
         .env("RUSTERM_HIVE", "1")

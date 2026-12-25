@@ -1,6 +1,9 @@
 //! Where a menu is drawn: near each edge of the window, with more entries than
 //! fit, and after scrolling (issue 133). Surface places the menus.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 

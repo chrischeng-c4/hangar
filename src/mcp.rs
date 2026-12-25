@@ -10,7 +10,8 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::cli::{send_request, socket_path};
+use crate::caller::{as_json, Failed, Patience};
+use crate::cli::{request, socket_path};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
 
@@ -189,18 +190,27 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
         Some(_) => {
             return jsonrpc_result(
                 id,
-                tool_error_result("Invalid tool arguments: 'arguments' must be a JSON object."),
+                tool_error_result(
+                    &"Invalid tool arguments: 'arguments' must be a JSON object.".into(),
+                ),
             );
         }
     };
 
     if let Err(validation_err) = validate_tool_args(tool_name, &args_obj) {
-        return jsonrpc_result(id, tool_error_result(&validation_err));
+        return jsonrpc_result(id, tool_error_result(&validation_err.into()));
     }
 
     let result = match pipeline {
-        Some(action) => crate::hive::cli::mcp(action, Value::Object(args_obj)),
-        None => send_request(socket, rpc_method, Value::Object(args_obj)),
+        // Its errors do not say whether the pipeline was changed.
+        Some(action) => match crate::hive::cli::mcp(action, Value::Object(args_obj)) {
+            Ok(result) => Ok(result),
+            Err(why) => return jsonrpc_result(id, tool_error(&why)),
+        },
+        None => {
+            let mut patience = Patience::of_a_tool();
+            request(socket, rpc_method, Value::Object(args_obj), &mut patience)
+        }
     };
     match result {
         Ok(result) => {
@@ -224,7 +234,7 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
 
 /// The tool that runs `wt new` in this process.
 fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
-    let done = (|| {
+    let done = (|| -> Result<_, Failed> {
         let args = match params.get("arguments") {
             Some(Value::Object(args)) => args,
             _ => return Err("Invalid tool arguments: 'arguments' must be a JSON object.".into()),
@@ -235,7 +245,7 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
         }
         let mut env = crate::new_work::Env::current()?;
         env.socket = socket.to_owned();
-        crate::new_work::run(&request, &env)
+        crate::new_work::start(&request, &env, &mut Patience::of_a_tool())
     })();
     match done {
         Ok(done) => json!({
@@ -246,7 +256,14 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
     }
 }
 
-fn tool_error_result(message: &str) -> Value {
+fn tool_error_result(failed: &Failed) -> Value {
+    let message = failed.for_tools();
+    let mut result = tool_error(&message);
+    result["structuredContent"] = as_json(failed.outcome, &message);
+    result
+}
+
+fn tool_error(message: &str) -> Value {
     json!({
         "content": [
             {

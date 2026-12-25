@@ -8,6 +8,7 @@ use weave_desktop::{Setup, WeaveApp};
 use weave_reactive::signal;
 
 use super::*;
+use crate::home::Alone;
 use crate::sessions::Sessions;
 use crate::{
     reopen_closed_tab_now, view_of, Clipboard, ClosedTab, Program, Session, Shared, Status,
@@ -71,7 +72,7 @@ fn open(shown: Rusterm) -> (Harness, Shared, Rc<Sessions>) {
                         // It knows no `claude`.
                         let mut options = crate::terminal::SpawnOptions::new("/bin/sh", "/tmp")
                             .env("PATH", "/usr/bin:/bin");
-                        options.inherit_env = false;
+                        options.alone();
                         Ok(crate::Launch {
                             options,
                             fallback: false,

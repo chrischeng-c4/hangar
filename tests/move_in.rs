@@ -3,6 +3,8 @@
 //! background program: nothing of the Mac's installation is looked at and no
 //! process is signalled.
 
+#[path = "support/home.rs"]
+mod home;
 #[path = "support/start_host.rs"]
 mod start_host;
 
@@ -16,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
+use home::Alone;
 use rusterm::move_in::*;
 use rusterm::names;
 use rusterm::old_install::{Old, Process, Processes};
@@ -4486,7 +4489,7 @@ fn the_report_keeps_the_keys_from_the_tabs_and_the_window_can_be_closed() {
                 let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", "/")
                     .args(["-c", "echo ready; exec cat"])
                     .env("PATH", "/usr/bin:/bin");
-                options.inherit_env = false;
+                options.alone();
                 Ok(rusterm::Launch {
                     options,
                     fallback: false,
@@ -4550,7 +4553,7 @@ fn the_report_comes_after_the_page_of_the_wait() {
     let mut shell = rusterm::terminal::SpawnOptions::new("/bin/sh", "/")
         .args(["-c", "echo ready; exec cat"])
         .env("PATH", "/usr/bin:/bin");
-    shell.inherit_env = false;
+    shell.alone();
     let mut host = start_host::Host::open(socket, shell, Some(arrival));
     assert_eq!(host.texts(), "", "the report did not wait");
     host.command(",");

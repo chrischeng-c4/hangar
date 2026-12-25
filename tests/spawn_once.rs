@@ -3,6 +3,12 @@
 
 mod support;
 
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rusterm::daemon::SpawnSessionRequest;
@@ -82,6 +88,29 @@ fn an_error_of_rustermd_is_not_asked_for_again() {
     assert_eq!(daemon.asked("spawn_session", None), 1);
 }
 
+/// A program that needs a while to start. Until then it has a copy of each
+/// connection that is open now, as when another test starts a shell just then.
+/// For macOS a connection has ended only when no copy is left.
+fn a_slow_start() -> JoinHandle<()> {
+    let (mut here, there) = UnixStream::pair().expect("a pair");
+    let start = thread::spawn(move || {
+        let mut slow = Command::new("/usr/bin/true");
+        let started = there.as_raw_fd();
+        // SAFETY: `write` and `usleep` may be called between fork and exec.
+        // The descriptor is open there, because `there` is open here.
+        unsafe {
+            slow.pre_exec(move || {
+                libc::write(started, [0u8].as_ptr().cast(), 1);
+                libc::usleep(300_000);
+                Ok(())
+            });
+        }
+        assert!(slow.status().expect("a program").success());
+    });
+    here.read_exact(&mut [0]).expect("a start");
+    start
+}
+
 #[test]
 fn a_connection_that_ended_meanwhile_is_replaced() {
     let daemon = SlowDaemon::start("spawn-idle");
@@ -89,9 +118,11 @@ fn a_connection_that_ended_meanwhile_is_replaced() {
     // Also when the tab has a shell already: nothing was sent, so nothing has
     // to be looked up.
     for n in 1..=2 {
+        let slow = a_slow_start();
         daemon.end_connections();
         window.spawn_session(request()).expect("the shell");
         assert_eq!(direct.status().unwrap().sessions.len(), n);
+        slow.join().expect("the program");
     }
 }
 

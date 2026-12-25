@@ -148,14 +148,12 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
             }
             let _auto_nudge = attach_auto_nudge(server.state().clone(), AutoNudgeConfig::default());
             let state = server.state().clone();
-            let watch_socket = socket.clone();
             let _watcher = std::thread::Builder::new()
                 .name("rustermd-signal".into())
                 .spawn(move || {
                     while !state.is_shutting_down() {
                         if DAEMON_STOP_SIGNAL.load(Ordering::SeqCst) {
                             state.shutdown();
-                            let _ = std::os::unix::net::UnixStream::connect(&watch_socket);
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(50));
@@ -293,6 +291,9 @@ fn run_gui(window: &WindowArgs) -> Result<ExitCode, HostError> {
                 rusterm::use_context_folders(std::path::Path::new(&home));
             }
             rusterm::awake::hold_with(rusterm::awake::MacOs::default(), rusterm::awake::AFTER);
+            let seen = rusterm::seen::Seen::default();
+            rusterm::seen::watch(&seen);
+            rusterm::seen::tell_next_window(&seen);
             rusterm::open_window(
                 wake,
                 launch,
@@ -323,6 +324,10 @@ fn kept_file(window: &WindowArgs, home: Option<OsString>) -> Option<PathBuf> {
             .join("workspaces.json"),
     )
 }
+
+#[cfg(test)]
+#[path = "../tests/support/home.rs"]
+mod home;
 
 #[cfg(test)]
 mod tests {

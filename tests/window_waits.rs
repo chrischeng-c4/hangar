@@ -6,9 +6,11 @@ mod support;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rusterm::daemon::{DaemonServer, SpawnSessionRequest};
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
-use support::slow_app::{command, grid, prompt, wait, App};
-use support::slow_daemon::SlowDaemon;
+use support::slow_app::{command, grid, prompt, wait, App, ECHO};
+use support::slow_daemon::{Cut, SlowDaemon};
+use support::{sh, PATIENCE};
 use surface::Rect;
 use surface_app::{Modifiers, PointerButton, PointerInput, PointerPhase};
 use weave_desktop::testing::Harness;
@@ -310,6 +312,201 @@ fn a_quit_sends_the_last_layout() {
     assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
 }
 
+/// A restart of the window ends it in the middle of a wake. What else came with
+/// this wake is applied after the end has waited, and is sent too. That the
+/// window waits for it is in `src/layouts_tests.rs`, with a clock of the test.
+#[test]
+fn what_changes_after_the_wait_of_a_quit_is_sent_too() {
+    let mut app = App::open("quit-after");
+    app.second_tab();
+    app.settle();
+    quit(&mut app);
+    let before = app.daemon.asked("save_layout", None);
+    command(&mut app.harness, "[", true);
+    // The window goes, and `rustermd` stays.
+    drop(app.harness);
+    let selected = || {
+        let layout = app.direct.status().expect("status").layout;
+        layout.expect("a layout").workspaces[0].selected
+    };
+    let end = Instant::now() + PATIENCE;
+    while selected() != 0 {
+        assert!(Instant::now() < end, "the last layout was not sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.daemon.asked("save_layout", None), before + 1);
+}
+
+/// Both waits of a window that ends, the one of the quit and the one when the
+/// window goes, share one second.
+#[test]
+fn a_quit_waits_one_second_in_all_for_a_late_rustermd() {
+    let took = [0, 1, 2].map(|round| {
+        let mut app = App::open(&format!("quit-late-{round}"));
+        app.second_tab();
+        app.settle();
+        app.daemon.hold(&["save_layout"], Duration::from_secs(60));
+        command(&mut app.harness, "[", true);
+        let start = Instant::now();
+        quit(&mut app);
+        command(&mut app.harness, "]", true);
+        drop(app.harness);
+        start.elapsed()
+    });
+    // A busy machine is not late three times. Two waits would take 2 s.
+    assert!(
+        took.iter().min() < Some(&Duration::from_millis(1800)),
+        "{took:?}"
+    );
+}
+
+#[test]
+fn a_quit_that_was_called_off_takes_nothing_from_the_next_one() {
+    let mut app = App::open("quit-cancel");
+    app.second_tab();
+    app.settle();
+    let runtime = app.harness.runtime_mut();
+    assert!(!runtime.request_close().expect("a question"));
+    app.harness.draw();
+    let runtime = app.harness.runtime_mut();
+    runtime.activate("quit-cancel").expect("a press");
+    // Longer than a quit waits.
+    app.serve(Duration::from_millis(1200));
+    app.daemon
+        .hold(&["save_layout"], Duration::from_millis(300));
+    command(&mut app.harness, "[", true);
+    quit(&mut app);
+    let layout = app.direct.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+/// Changes the shown tab while the layout cannot arrive.
+fn lose_a_layout(app: &mut App) {
+    // The window tries twice.
+    app.daemon.cut("save_layout", Cut::Before);
+    app.daemon.cut("save_layout", Cut::Before);
+    let before = app.daemon.asked("save_layout", None);
+    command(&mut app.harness, "[", true);
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.asked("save_layout", None) < before + 2 {
+        assert!(Instant::now() < end, "the layout was not sent twice");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_layout_that_did_not_arrive_is_sent_again_at_the_quit() {
+    let mut app = App::open("quit-again");
+    app.second_tab();
+    app.settle();
+    lose_a_layout(&mut app);
+    quit(&mut app);
+    drop(app.harness);
+    let layout = app.direct.status().expect("status").layout;
+    assert_eq!(layout.expect("a layout").workspaces[0].selected, 0);
+}
+
+fn wait_for_the_subscription(app: &mut App) {
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.last("subscribe").is_none() {
+        assert!(Instant::now() < end, "no subscription");
+        app.serve(Duration::from_millis(5));
+    }
+    app.settle();
+}
+
+/// Stops `rustermd`, which the window hears of, and starts another one.
+fn start_another(app: &mut App) -> DaemonServer {
+    app.daemon.server.shutdown();
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.direct.exists() || !app.daemon.said_end() {
+        assert!(Instant::now() < end, "the old rustermd is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.settle();
+    let another = DaemonServer::start(&app.daemon.direct).expect("another");
+    // The threads of the old one are in this process and would still answer.
+    app.daemon.end_connections();
+    another
+}
+
+/// Another window has stopped `rustermd`, and a new one has started another. The
+/// tabs of this window are not there, and their numbers are used again.
+#[test]
+fn another_rustermd_keeps_its_own_layout() {
+    let mut app = App::open("quit-another");
+    app.second_tab();
+    wait_for_the_subscription(&mut app);
+    let layout = app.direct.status().expect("status").layout;
+    let another = start_another(&mut app);
+    let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
+    let mut newer = layout.expect("a layout");
+    newer.workspaces[0].name = "of the new window".to_owned();
+    client.save_layout(newer.clone()).expect("saved");
+    let stored = || client.status().expect("status").layout;
+    // A click in the old window.
+    command(&mut app.harness, "[", true);
+    app.settle();
+    assert_eq!(stored().as_ref(), Some(&newer), "after a change");
+    // And its quit, with a change right before it.
+    command(&mut app.harness, "]", true);
+    quit(&mut app);
+    drop(app.harness);
+    assert_eq!(stored().as_ref(), Some(&newer), "after the quit");
+    another.shutdown();
+}
+
+/// The time before the window hears of it: its next connection is one to the
+/// new `rustermd`.
+#[test]
+fn another_rustermd_gets_no_layout_before_the_window_has_noticed_it() {
+    let mut app = App::open("quit-unnoticed");
+    app.second_tab();
+    wait_for_the_subscription(&mut app);
+    let before = app.direct.status().expect("status").layout;
+    app.daemon.replace();
+    let asked = app.daemon.asked("save_layout", None);
+    command(&mut app.harness, "[", true);
+    quit(&mut app);
+    drop(app.harness);
+    assert_eq!(app.direct.status().expect("status").layout, before);
+    assert_eq!(app.daemon.asked("save_layout", None), asked);
+}
+
+/// Turns Auto-Ask on in the window and ends the window. Returns how often a
+/// `rustermd` was told of the switches.
+fn turn_auto_ask_on(mut app: App) -> usize {
+    let before = app.daemon.asked("set_auto_nudge", None);
+    app.call("config.auto_nudge", serde_json::json!({"enabled": true}));
+    app.settle();
+    quit(&mut app);
+    drop(app.harness);
+    app.daemon.asked("set_auto_nudge", None) - before
+}
+
+/// Its tabs have the same numbers, and Auto-Ask types into them.
+#[test]
+fn another_rustermd_keeps_its_own_auto_ask_switches() {
+    // This is how it is with the right one.
+    let mut app = App::open("ask-same");
+    wait_for_the_subscription(&mut app);
+    assert_eq!(turn_auto_ask_on(app), 1);
+
+    let mut app = App::open("ask-another");
+    wait_for_the_subscription(&mut app);
+    let another = start_another(&mut app);
+    assert_eq!(turn_auto_ask_on(app), 0);
+    another.shutdown();
+}
+
+#[test]
+fn another_rustermd_gets_no_auto_ask_switch_before_the_window_has_noticed_it() {
+    let mut app = App::open("ask-unnoticed");
+    wait_for_the_subscription(&mut app);
+    app.daemon.replace();
+    assert_eq!(turn_auto_ask_on(app), 0);
+}
+
 #[test]
 fn a_quit_sends_the_end_of_a_closed_tab() {
     let mut app = App::open("quit-closed");
@@ -325,4 +522,28 @@ fn a_quit_sends_the_end_of_a_closed_tab() {
     let status = app.direct.status().expect("status");
     let ids: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
     assert_eq!(ids, [0]);
+}
+
+/// It has other tabs with the same numbers. The closed one ended with the
+/// `rustermd` that had it.
+#[test]
+fn another_rustermd_keeps_the_tab_with_the_number_of_a_closed_one() {
+    let mut app = App::open("closed-another");
+    app.second_tab();
+    wait_for_the_subscription(&mut app);
+    let closed = app.call("tab.close", serde_json::json!({"session_id": 1}));
+    assert_eq!(closed["parked"], true);
+    let another = start_another(&mut app);
+    let client = DaemonClient::connect(&app.daemon.direct).expect("connect");
+    let ids = [0, 1].map(|_| {
+        let tab = SpawnSessionRequest::from_options("w".into(), sh(ECHO), false);
+        client.spawn_session(tab).expect("a tab").id
+    });
+    assert_eq!(ids, [0, 1]);
+    quit(&mut app);
+    drop(app.harness);
+    let status = client.status().expect("status");
+    let left: Vec<u64> = status.sessions.iter().map(|tab| tab.id).collect();
+    assert_eq!(left, ids, "after the quit");
+    another.shutdown();
 }

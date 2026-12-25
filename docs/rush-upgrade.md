@@ -59,6 +59,34 @@ Rush 也在 app 內（`Contents/Helpers/rush`，見 [bundled-rush.md](bundled-ru
 
 ## 後續自動更新
 
-RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒有及時回答版本時，保留原本的升級狀態，2 秒後再問，之後間隔加倍，最長 30 秒。還沒有狀態，或連續約 30 秒都沒有回答時，顯示 Unavailable。Update pending 表示等待連續閒置 10 秒。若缺少相符的 rush.previous、協定或 schema 不相容，顯示 Restart required。候選程序在 5 秒內通過版本與 checkpoint 驗證後才接受工作。失敗時嘗試啟動上一版 daemon，安裝的 client 保留新版，面板顯示 Mismatch。查看 runtime 內的 upgrade-error 記錄。排除問題後重新部署新的 SHA，保留錯誤記錄供追查。
+RushBridge 每 30 秒比對已安裝版本、發行清單與 daemon。Rush 沒有及時回答版本時，保留原本的升級狀態，2 秒後再問，之後間隔加倍，最長 30 秒。還沒有狀態，或連續約 30 秒都沒有回答時，顯示 Unavailable。Update pending 表示等待連續閒置 10 秒、正在交接，或上次交接太晚、稍後再試。若缺少相符的 rush.previous、協定或 schema 不相容，顯示 Restart required。候選程序通過版本與 checkpoint 驗證後才接受工作。失敗時啟動上一版 daemon，安裝的 client 保留新版，面板顯示 Mismatch。太晚不是失敗，見[太晚與失敗](#太晚與失敗)。執行中的 daemon 狀態正常且就是要用的 commit 時，升級狀態一律是 Synced。App Settings 開啟時也會問新分頁使用的 Rush 是哪一版。daemon 已有升級狀態，而這個 Rush 已知不是配對的 commit 時，顯示 Mismatch。還在詢問，或問了兩次都沒有及時回答時，顯示上述已知的升級狀態（#338）。查看 runtime 內的 upgrade-error 記錄。排除問題後重新部署新的 SHA，保留錯誤記錄供追查。
 
 遙測面板只在開啟時查詢歷史，預設最近 30 個 UTC 分鐘，每 10 秒更新。亮色標示升級，陰影標示缺口。Gate 和 session 為即時值，命令形式為累計值。較舊的 daemon 只提供累計統計。
+
+### 太晚與失敗
+
+交接由持有 Rush bridge 的程序執行，也就是 `rustermd`。一次輪詢最多處理約 5 秒，沒完成就由下一次輪詢（0.5 秒後）接著做。
+
+| 步驟 | 太晚時 | 失敗時 | 面板 | `rustermd` 在這時結束或當機 |
+|---|---|---|---|---|
+| 1. 請舊 daemon 準備 | 沒有回答：請它取消，30 秒後再試 | 忙碌不算失敗 | Update pending | 舊 daemon 10 秒後自己恢復 |
+| 2. 請舊 daemon 停止 | 沒有回答：請它取消。它答應取消，就會繼續服務；否則當成正在停止，進入步驟 3，每次輪詢再問 | 無 | Update pending | 同步驟 1 或 3 |
+| 3. 等舊程序結束 | 不啟動任何 daemon，也不計次數，每次輪詢再看。結束後若程式約 5 秒內都沒有回答版本、已換成別的 commit，或無法啟動，就不判定它，直接進入步驟 5 | 無 | Update pending，30 秒後 Unavailable | 沒有 daemon，直到下一個 `rustermd` 直接啟動新版，與重開機後相同 |
+| 4. 等新 daemon 就緒 | 啟動後 10 秒仍未就緒、自己以 exit 0 結束，或被外來的 signal 結束（例如 Mac 關機時的 TERM、KILL）。從未送出 `activate`，或 `activate` 被拒絕時，停止它並進入步驟 5。`activate` 送出後沒有回答時，它可能已在工作，**不停止它**，每次輪詢再問，直到它啟用或結束 | 其他 exit code、當機的 signal（ABRT、SEGV、BUS、ILL、TRAP、FPE、SYS），或回答了但狀態、commit 不對（之後不論怎麼結束都算）：進入步驟 5 | Update pending，30 秒後 Unavailable | 它 10 秒後自己結束，或已啟用並繼續服務 |
+| 5. 舊版重新啟動 | 不停止它，每次輪詢再看 | 它結束：由例行檢查直接啟動新版 | Unavailable；舊版回答後，太晚顯示 Update pending，失敗顯示 Mismatch | 舊版繼續啟動 |
+
+- 舊 daemon 以**程序已結束**為準，不看 `daemon.pid`：Rush 先刪除這個檔案，之後才放開 `daemon.lock` 與 `state/state.lock`。它的 pid 可能已被別的程式重用，所以 `daemon.lock` 連續 1 秒沒有人持有，也算結束；這個檔案不在時無法判斷，就繼續等。
+- 任何時候都不會有兩個 daemon 服務同一個資料夾：Rush 以 `daemon.lock` 保證。步驟 3 至 5 若有其他程序在這個資料夾回答，這次交接就結束，不判定成敗；步驟 4 已判定的失敗仍然算數。
+- **太晚之後**：從那次嘗試結束算起，1 分鐘後再試，再來 10 分鐘，之後每小時一次，直到成功或 `rustermd` 結束。每次仍要等 Rush 連續閒置 10 秒。太晚不寫 `upgrade-error`，只在 stderr 留一行。
+- **失敗之後**：同一個 commit 不再嘗試，`rustermd` 重新啟動後也一樣。`upgrade-error` 的格式是 `Failed <新版>, rollback <舊版>, restored=<true|false>, reason=<原因>`。
+- **沒有 `reason` 的舊記錄不算數**：0.8.1 與更早的版本把太晚也寫成失敗，檔案看不出差別。新版會再試一次；Rush 若真的壞了，這次會寫下原因，之後不再嘗試。
+
+交接期間沒有人等待它。`rustermd` 只記下「正在交接」，例行檢查看到這個標記就只修 shim，不啟動 daemon。開新分頁、狀態查詢都不受影響。停止 `rustermd` 時最多等目前這一次輪詢，並停止還不可能啟用的新 daemon。這時開的分頁與 daemon 不在時相同：重型指令最多等 6 秒，之後不佔名額直接執行。舊 daemon 若卡在步驟 3 而 socket 還在，重型指令會一直等它；這是 Rush 原有的行為，與以前相同。
+
+已知限制：
+
+- **更新 App 後，仍在執行的舊 `rustermd` 用舊的規則交接**（各步驟 5 秒，太晚就寫成失敗）。新規則從新版 `rustermd` 第一次啟動起生效，那時沒有 `reason` 的記錄會再試一次。
+- 永遠卡住的 daemon 會一直佔著 `daemon.lock`，其他 daemon 無法接手。新的 daemon 也一樣：它收到 `activate` 後沒有回答，又永遠卡住時，因為可能已在工作，所以不會被停止，`rustermd` 結束時也不會。在它的程序結束前沒有 daemon 服務。
+- 每次嘗試都會讓閒置的舊 daemon 重新啟動一次，太晚的那幾次也是。Rush 只放在記憶體裡的內容會不見，例如各 session 的項目與 debug 開關。
+- 新的 Rush 因為機器的問題而以 exit 1 結束時（例如讀不到要還原的狀態），無法與 Rush 本身的錯誤分辨，仍算失敗。
+- 例行檢查不看 `upgrade-error`：已記為失敗的 Rush，在沒有任何 daemon 時仍會被直接啟動。

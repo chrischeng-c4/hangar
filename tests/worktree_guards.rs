@@ -1,6 +1,9 @@
 //! How a worktree is made when git is slow, is stopped, or is asked twice at
 //! once (#174, `docs/window-and-rustermd.md`).
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;

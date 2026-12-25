@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use rusterm::daemon::{SpawnSessionRequest, DAEMON_PROTOCOL_VERSION};
 use rusterm::daemon_client::DaemonClient;
 use rusterm::old_install::MacProcesses;
-use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use support::slow_app::{empty_home, grid, wait, ECHO};
 use support::slow_daemon::{Cut, SlowDaemon};
@@ -26,13 +25,6 @@ use weave_desktop::testing::Harness;
 /// Longer than the window asks, and with an end.
 const FROZEN: Duration = Duration::from_secs(45);
 
-/// The shell of each tab here, with nothing of the user's home.
-fn shell() -> SpawnOptions {
-    sh(ECHO)
-        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
-        .env("HISTFILE", "/dev/null")
-}
-
 /// The window as `main` opens it, and how many shells it wanted to start.
 fn open(socket: &Path) -> (Harness, Arc<AtomicUsize>) {
     let launched = Arc::new(AtomicUsize::new(0));
@@ -43,7 +35,7 @@ fn open(socket: &Path) -> (Harness, Arc<AtomicUsize>) {
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 Ok(Launch {
-                    options: shell(),
+                    options: sh(ECHO),
                     fallback: false,
                 })
             },
@@ -74,14 +66,20 @@ fn with_a_tab(tag: &str) -> (SlowDaemon, DaemonClient) {
     empty_home();
     let daemon = SlowDaemon::start(tag);
     let direct = DaemonClient::connect(&daemon.direct).unwrap();
-    let tab = SpawnSessionRequest::from_options("w".into(), shell(), false);
+    let tab = SpawnSessionRequest::from_options("w".into(), sh(ECHO), false);
     direct.spawn_session(tab).unwrap();
+    printed(&direct, "ready");
+    (daemon, direct)
+}
+
+/// Waits until the tab has printed `text`, whatever the window knows.
+#[track_caller]
+fn printed(direct: &DaemonClient, text: &str) {
     let end = Instant::now() + PATIENCE;
-    while !direct.tail_lines(0, 20).unwrap().concat().contains("ready") {
-        assert!(Instant::now() < end, "the tab does not get ready");
+    while !direct.tail_lines(0, 20).unwrap().concat().contains(text) {
+        assert!(Instant::now() < end, "the tab does not print {text}");
         std::thread::sleep(Duration::from_millis(10));
     }
-    (daemon, direct)
 }
 
 #[track_caller]
@@ -146,24 +144,39 @@ fn the_saved_tabs_stay_as_they_are_when_the_status_does_not_come() {
 #[test]
 fn a_second_greeting_that_fails_changes_nothing() {
     let (daemon, direct) = with_a_tab("second");
-    daemon.hold(&["status"], Duration::from_secs(8));
+    daemon.hold(&["status"], FROZEN);
     let (mut harness, launched) = std::thread::scope(|scope| {
         scope.spawn(|| {
             let end = Instant::now() + PATIENCE;
             while daemon.asked("status", None) == 0 && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // The second greeting waits too, so the third one is late.
+            daemon.hold(&["hello"], FROZEN);
             daemon.cut("hello", Cut::Before);
-            daemon.release();
+            daemon.let_through("status");
         });
         open(&daemon.socket)
     });
     wait(&mut harness, "the tab", |h| grid(h, 0).contains("ready"));
     direct.write_user(0, b"later\r").unwrap();
-    wait(&mut harness, "its news", |h| {
+    printed(&direct, "got-later");
+    // The answer to a new size has the screen, without a subscription. So this
+    // text says nothing about the greetings.
+    harness.resize(1100., 700.);
+    wait(&mut harness, "the screen", |h| {
         grid(h, 0).contains("got-later")
     });
-    assert!(daemon.asked("hello", None) > 2, "no greeting failed");
+    // Nobody tells the window about this one before it has subscribed.
+    direct.write_user(0, b"news\r").unwrap();
+    printed(&direct, "got-news");
+    daemon.release();
+    wait(&mut harness, "a third greeting", |_| {
+        daemon.asked("hello", None) > 2
+    });
+    wait(&mut harness, "its news", |h| {
+        grid(h, 0).contains("got-news")
+    });
     assert_eq!(launched.load(Ordering::SeqCst), 0);
     assert_eq!(daemon.asked("spawn_session", None), 0);
 }

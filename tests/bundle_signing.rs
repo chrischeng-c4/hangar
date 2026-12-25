@@ -6,6 +6,9 @@
 //! of identities that the test writes. The script runs with `--print-sign-identity`
 //! or `--sign-only`, which never build.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

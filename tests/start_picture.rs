@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::old_install::MacProcesses;
-use rusterm::terminal::SpawnOptions;
 use support::slow_app::{empty_home, ECHO};
 use support::slow_daemon::SlowDaemon;
 use support::start_host::Host;
@@ -27,19 +26,12 @@ const QUIET: Duration = Duration::from_millis(300);
 
 const WAITING: &str = "Waiting for your tabs";
 
-/// The shell of each tab here, with nothing of the user's home.
-fn shell() -> SpawnOptions {
-    sh(ECHO)
-        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
-        .env("HISTFILE", "/dev/null")
-}
-
 /// A `rustermd` with one tab that has printed "ready", and without a layout.
 fn with_a_tab(tag: &str) -> (SlowDaemon, DaemonClient) {
     empty_home();
     let daemon = SlowDaemon::start(tag);
     let direct = DaemonClient::connect(&daemon.direct).unwrap();
-    let tab = SpawnSessionRequest::from_options("w".into(), shell(), false);
+    let tab = SpawnSessionRequest::from_options("w".into(), sh(ECHO), false);
     direct.spawn_session(tab).unwrap();
     let end = Instant::now() + PATIENCE;
     while !direct.tail_lines(0, 20).unwrap().concat().contains("ready") {
@@ -50,7 +42,7 @@ fn with_a_tab(tag: &str) -> (SlowDaemon, DaemonClient) {
 }
 
 fn open(daemon: &SlowDaemon) -> Host {
-    Host::open(daemon.socket.clone(), shell(), None)
+    Host::open(daemon.socket.clone(), sh(ECHO), None)
 }
 
 /// The fastest of three windows has its picture at once. A wait for `rustermd`
@@ -263,7 +255,7 @@ fn a_stop_that_has_begun_is_told_after_the_wait() {
         .unwrap();
     let started = MacProcesses.one(ending.id()).unwrap().started_us;
     std::fs::write(&record, format!("daemon {} {started}\n", ending.id())).unwrap();
-    let mut host = Host::open(socket.clone(), shell(), None);
+    let mut host = Host::open(socket.clone(), sh(ECHO), None);
     let first = host.texts();
     host.wait("page of the stop", |h| {
         h.texts().contains("Your tabs are still ending")
@@ -337,7 +329,7 @@ fn the_whole_way_in_pictures() {
 
     let (daemon, _direct) = with_a_tab("pictures");
     daemon.hold(&["hello"], HELD);
-    let mut host = Host::measured(text, daemon.socket.clone(), shell(), None);
+    let mut host = Host::measured(text, daemon.socket.clone(), sh(ECHO), None);
     assert_eq!(host.texts(), "");
     picture(&mut host, "1-empty.bmp");
     host.wait("page of the wait", |h| h.texts().contains(WAITING));

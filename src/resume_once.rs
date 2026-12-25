@@ -11,6 +11,7 @@ use crate::claude_session::{is_valid_session_id, ClaudeSessionInfo};
 use crate::held_text::{NO_PROMPT, TAKEN};
 use crate::profiles::{Binding, DEFAULT};
 use crate::resume_guard::{Answer, Free, Guard, Places, Why, WATCH};
+use crate::resume_look::Held;
 use crate::resume_notice::State;
 use crate::sessions::Sessions;
 use crate::terminal::Prompt;
@@ -38,6 +39,10 @@ pub(crate) enum Look {
         free: Free,
         /// The waiting id that the tab gets with it.
         waiting: Option<String>,
+        /// The tab's own conversation, when `saved` is one that it waits for:
+        /// it is asked about when `saved` is not free any more.
+        own: Option<String>,
+        held: HashSet<String>,
         /// As in [`Look::First`]; its prompt is looked at again.
         left: Option<Arc<dyn SessionTransport>>,
     },
@@ -128,10 +133,13 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                     }),
                     Ok((saved, free)) => {
                         let waiting = tab.waiting_claude_session_id.clone();
+                        let own = wait.seen.clone().filter(|own| *own != saved);
                         wait.look = Look::Again {
                             saved,
                             free,
                             waiting,
+                            own: own.filter(|own| is_valid_session_id(own)),
+                            held: std::mem::take(held),
                             left: left.take(),
                         };
                         None
@@ -146,21 +154,32 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
             None => again.push(wait),
         }
     }
-    if again.is_empty() {
-        return ready;
+    // At most twice: the second time for the own conversations of tabs whose
+    // other one was not free any more.
+    while !again.is_empty() {
+        again = look_again(again, &mut ready);
     }
+    ready
+}
+
+/// Watches what was written lately, and puts what it finds into `ready`. The
+/// tabs whose own conversation has to be watched too are returned.
+fn look_again(again: Vec<Pending>, ready: &mut Vec<(Pending, Found)>) -> Vec<Pending> {
+    let mut later = Vec::new();
     std::thread::sleep(WATCH);
     #[cfg(test)]
     crate::resume_guard::test::WAITS.with(|waits| waits.set(waits.get() + 1));
     // All asked before any line is typed, so none is among the processes.
     let mut guards: HashMap<String, Guard> = HashMap::new();
-    for wait in again {
+    for mut wait in again {
         let Look::Again {
             saved,
             free,
             waiting,
+            own,
+            held,
             left,
-        } = &wait.look
+        } = &mut wait.look
         else {
             continue;
         };
@@ -177,11 +196,47 @@ pub(crate) fn look(pending: Vec<Pending>) -> Vec<(Pending, Found)> {
                 end: free.end.clone(),
                 waiting: waiting.clone(),
             },
-            _ => Found::Kept(saved.clone(), guard.state(&answer)),
+            _ => {
+                // The notice is about this one, also when the own one is not
+                // free either.
+                let state = guard.state(&answer);
+                let own = own.take().and_then(|own| match guard.ask(&own) {
+                    Answer::Free(free) if !held.contains(&free.end) => Some((own, free)),
+                    _ => None,
+                });
+                match own {
+                    Some((own, free)) if bring(guard, &wait.places, &wait.binding, &free) => {
+                        let other = std::mem::replace(saved, own);
+                        *waiting = Some(other);
+                        if free.written.is_some() {
+                            wait.look = Look::Again {
+                                saved: std::mem::take(saved),
+                                free,
+                                waiting: waiting.take(),
+                                own: None,
+                                held: HashSet::new(),
+                                left: left.take(),
+                            };
+                            later.push(wait);
+                            continue;
+                        }
+                        if left.as_deref().is_some_and(|left| !at_prompt(left)) {
+                            Found::InUse
+                        } else {
+                            Found::Free {
+                                saved: saved.clone(),
+                                end: free.end,
+                                waiting: waiting.clone(),
+                            }
+                        }
+                    }
+                    _ => Found::Kept(saved.clone(), state),
+                }
+            }
         };
         ready.push((wait, found));
     }
-    ready
+    later
 }
 
 /// Whether nobody has typed into the tab since `seq`. The holder of the
@@ -276,8 +331,8 @@ pub(crate) fn keep(tab: &mut Session, id: &str) {
 /// Asks the guard for the conversation of `tab`, of two the newer one. When it
 /// is free, its end is the tab's saved id; else the tab is a plain shell that
 /// keeps the id, and the reason is returned. `taken` says that another tab gets
-/// the end. When the newer one is one that the tab waits for, and it is held or
-/// taken, the tab's own is resumed, if that is free, and the other one waits.
+/// the end. When the newer one is one that the tab waits for, and it is not free
+/// or taken, the tab's own is resumed, if that is free, and the other one waits.
 pub(crate) fn decide(
     tab: &mut Session,
     guard: &mut Guard,
@@ -313,10 +368,10 @@ pub(crate) fn decide(
         Answer::Free(_) | Answer::Held => Why::Held,
         Answer::Unknown => Why::Unknown,
     };
-    if let Some(own) = own.filter(|_| why == Why::Held) {
-        // What holds the first one is named in the notice, so it stays when
+    if let Some(own) = own {
+        // The notice is about the first one, so what is known of it stays when
         // the own one is not free either.
-        let job = guard.job.take();
+        let (job, by_hand) = (guard.job.take(), guard.by_hand.take());
         if let Answer::Free(free) = guard.ask(&own) {
             if !taken(&free.end) {
                 tab.claude_session_id = Some(free.end.clone());
@@ -325,7 +380,7 @@ pub(crate) fn decide(
                 return Ok((own, free));
             }
         }
-        guard.job = job;
+        (guard.job, guard.by_hand) = (job, by_hand);
     }
     keep(tab, &first);
     Err(Some((first, why)))
@@ -347,6 +402,20 @@ pub(crate) fn bring(guard: &mut Guard, places: &Places, binding: &Binding, free:
             eprintln!("{CLI}: cannot copy the conversation {}: {error}", free.end);
             false
         }
+    }
+}
+
+impl Session {
+    /// Rusterm resumes `end` in the tab, while `other` waits. In a profile that
+    /// was not seen signed in, `end` waits again when its Claude ends at once.
+    pub(crate) fn resumes_one_of_two(
+        &mut self,
+        end: &str,
+        other: Option<&String>,
+        signed_in: bool,
+    ) {
+        let two = other.is_some_and(|other| other != end);
+        self.taken_up_early = (two && !signed_in).then(|| end.to_owned());
     }
 }
 
@@ -430,8 +499,36 @@ impl Rusterm {
     }
 
     /// Types what was found free, into a tab that the user has not used since.
-    /// The others keep their id.
+    /// The others keep their id. While the ids of a tab wait for the disk, what
+    /// was found waits too: it is about those ids.
     pub(crate) fn resume_confirmed(&mut self, found: Vec<(Pending, Found)>, sessions: &Sessions) {
+        let mut now = Vec::new();
+        for found in found {
+            let tab_id = found.0.tab_id.clone();
+            match self.hold(&tab_id, Held::Found(Box::new(found))) {
+                Some(Held::Found(found)) => now.push(*found),
+                _ => self.start_was_checked(&tab_id),
+            }
+        }
+        self.resume_is_confirmed(now, sessions);
+    }
+
+    /// A Claude was seen in the tab, so its screen is shown when it is there.
+    fn start_was_checked(&mut self, tab_id: &str) {
+        let all = self.profiles.iter_mut().flat_map(|p| &mut p.workspaces);
+        let mut all = all.flat_map(|w| &mut w.sessions);
+        let tab = all.find(|tab| tab.tab_id == tab_id);
+        if let Some(start) = tab.and_then(|tab| tab.starting.as_mut()) {
+            start.checked = true;
+        }
+    }
+
+    /// The same, for tabs whose ids are decided.
+    pub(crate) fn resume_is_confirmed(
+        &mut self,
+        found: Vec<(Pending, Found)>,
+        sessions: &Sessions,
+    ) {
         let mut sent = Vec::new();
         for (wait, found) in found {
             if let Found::Sent {
@@ -443,11 +540,12 @@ impl Rusterm {
             let elsewhere = |end: &str| {
                 self.profiles.iter().flat_map(|p| &p.workspaces).any(|w| {
                     w.sessions.iter().any(|tab| {
-                        tab.tab_id != wait.tab_id && tab.claude_session_id.as_deref() == Some(end)
+                        tab.tab_id != wait.tab_id && crate::resume_look::has_by_now(tab, end)
                     })
                 })
             };
             let taken = matches!(&found, Found::Free { end, .. } if elsewhere(end));
+            let signed_in = self.is_signed_in(&wait.binding.profile_id);
             let Some(tab) = self
                 .profiles
                 .iter_mut()
@@ -559,8 +657,9 @@ impl Rusterm {
                     let running = live
                         .claude_session()
                         .is_some_and(|info| took_up(&info, &saved, &end));
-                    tab.waiting_claude_session_id = waiting;
                     if typed {
+                        tab.resumes_one_of_two(&end, waiting.as_ref(), signed_in);
+                        tab.waiting_claude_session_id = waiting;
                         tab.claude_session_id = Some(end);
                         tab.program = Program::Claude;
                         tab.resume_pending = !running;
@@ -596,16 +695,14 @@ impl Rusterm {
         &self.profiles[p].workspaces[w].sessions[t]
     }
 
-    /// Whether any tab holds the conversation `id`, or waits for it.
-    pub(crate) fn holds(&self, id: &str) -> bool {
+    /// Whether any tab has the conversation `id`. One that only waits for it
+    /// has not.
+    pub(crate) fn shows_in_a_tab(&self, id: &str) -> bool {
         self.profiles
             .iter()
             .flat_map(|profile| &profile.workspaces)
             .flat_map(|workspace| &workspace.sessions)
-            .any(|tab| {
-                tab.claude_session_id.as_deref() == Some(id)
-                    || tab.waiting_claude_session_id.as_deref() == Some(id)
-            })
+            .any(|tab| crate::resume_look::has_by_now(tab, id))
     }
 }
 

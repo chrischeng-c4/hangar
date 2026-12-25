@@ -93,6 +93,8 @@ struct Open {
 struct Found {
     cwd: Option<PathBuf>,
     shell: Shell,
+    /// The worktree that is there now, for an error.
+    made: Option<String>,
 }
 
 pub(crate) fn tab_open(
@@ -192,6 +194,7 @@ fn look_and_start(
             .map(canonical_or_self)
             .or_else(|| home.map(canonical_or_self)),
     };
+    let mut left = None;
     if let Some(name) = &open.worktree {
         let repo = cwd
             .as_deref()
@@ -220,11 +223,10 @@ fn look_and_start(
             open.base.as_deref(),
             open.layout,
         )?;
-        call.exists(format!(
-            "the worktree {} with branch {branch} is there. {NO_TAB_YET}",
-            made.display()
-        ));
+        let there = format!("worktree {} with branch {branch} is there", made.display());
+        call.exists(format!("the {there}. {NO_TAB_YET}"));
         cwd = Some(made);
+        left = Some(there);
     }
     let there = cwd
         .as_ref()
@@ -233,7 +235,11 @@ fn look_and_start(
         Some(ready) if !there && !call.timed_out() => Some(ready.ask(cwd.as_deref(), None)),
         _ => None,
     };
-    Ok(Found { cwd, shell })
+    Ok(Found {
+        cwd,
+        shell,
+        made: left,
+    })
 }
 
 /// The third step of `tab open`.
@@ -244,18 +250,26 @@ fn add_tab(
     found: Result<Found, String>,
     call: &Call,
 ) -> Result<Reply, String> {
-    let Found { cwd, shell } = found?;
+    let Found { cwd, shell, made } = found?;
+    let named = |why: String| match &made {
+        Some(there) => format!("{why}. The {there}"),
+        None => why,
+    };
     let Some(profile) = shared.0.with(|h| h.profile_of_workspace(open.workspace)) else {
         unused(sessions, &shell);
-        return Err("the workspace was closed meanwhile; no tab was opened".to_owned());
+        return Err(named(
+            "the workspace was closed meanwhile; no tab was opened".to_owned(),
+        ));
     };
     if call.timed_out() {
         unused(sessions, &shell);
         return Err(NO_TAB_YET.to_owned());
     }
+    let worktree = made.clone();
     in_profile(shared, sessions, profile, move || {
-        add_tab_here(shared, sessions, open, cwd, shell, call)
+        add_tab_here(shared, sessions, open, cwd, shell, worktree, call)
     })
+    .map_err(named)
 }
 
 /// With the profile of the workspace as the one that is looked at.
@@ -265,6 +279,7 @@ fn add_tab_here(
     open: Open,
     cwd: Option<PathBuf>,
     shell: Shell,
+    made: Option<String>,
     call: &Call,
 ) -> Result<Reply, String> {
     let (state, set_state) = shared;
@@ -291,7 +306,7 @@ fn add_tab_here(
             let found = ready.map(|ready| {
                 let ready = ready.filter(|_| !call.timed_out());
                 let shell = ready.map(|ready| ready.ask(cwd.as_deref(), None));
-                Found { cwd, shell }
+                Found { cwd, shell, made }
             });
             Box::new(move |shared, sessions, call| {
                 drop(counted);
@@ -376,7 +391,20 @@ fn type_then_answer(
     let (Some(cmd), Some((id, live))) = (cmd, live) else {
         return Ok(Reply::Now(answer));
     };
-    let written = live.type_line(format!("{cmd}\r"))?;
+    // The tab stays without its line, so a second try makes a second tab.
+    let without = {
+        let call = call.clone();
+        move |why: &str| {
+            call.is_in_doubt();
+            format!("{why}. But the tab is open as session {id}")
+        }
+    };
+    let written = match live.type_line(format!("{cmd}\r")) {
+        Ok(written) => written,
+        // It is not in the queue, and the tab was there before.
+        Err(why) if answer["reused"] == true => return Err(why),
+        Err(why) => return Err(without(&why)),
+    };
     call.exists(format!(
         "the tab is open as session {}, and the line of --cmd is still on its way into it. A \
          second try can make a second tab",
@@ -384,7 +412,9 @@ fn type_then_answer(
     ));
     Ok(Reply::Later(Box::new(move |_| match written.recv() {
         Ok(true) => Ok(answer),
-        _ => Err("failed to write to terminal: the line of --cmd was not typed".to_owned()),
+        _ => Err(without(
+            "failed to write to terminal: nobody knows whether the line of --cmd was typed",
+        )),
     })))
 }
 
@@ -645,10 +675,12 @@ pub(crate) fn workspace_update(
         return rpc_workspace_update(shared, sessions, params).map(with_kinds);
     };
     let mut params = params.clone();
-    call.exists("the workspace was not changed");
+    call.nothing_yet("the workspace was not changed");
     Ok(Reply::Then(Box::new(move |_| {
         params["name"] = discover::real_name(&folder).into();
         Box::new(move |shared, sessions, call| {
+            // Taken away first: a time-out that still had it has set its flag.
+            call.exists("");
             if call.timed_out() {
                 return Err("the caller did not wait; the workspace was not changed".to_owned());
             }

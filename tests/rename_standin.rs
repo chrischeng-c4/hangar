@@ -1,6 +1,9 @@
 //! The stand-in for `claude` of the trial: what it notes at a start, and what
 //! it does on the hangup of its terminal.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

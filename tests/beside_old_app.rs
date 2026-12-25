@@ -2,6 +2,9 @@
 //! line 9): a tab gets no name of it, also when Rusterm was opened from one of
 //! its tabs, and an install changes nothing of it.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 mod bundle_support;
 use bundle_support::Stand;
 
+use home::Alone;
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
@@ -71,7 +75,7 @@ fn a_tab_has_no_name_of_the_old_app_when_rusterm_was_opened_from_an_old_tab() {
         Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
-            .env_clear()
+            .alone()
             .env("HOME", home)
             .env("TMPDIR", home)
             .env("PATH", path)
@@ -113,7 +117,10 @@ fn a_tab_has_no_name_of_the_old_app_when_rusterm_was_opened_from_an_old_tab() {
             .unwrap();
         wait_until("the tab did not start", || seen.exists());
         let seen = fs::read_to_string(&seen).unwrap();
-        assert!(seen.contains("RUSTERM_"), "fallback {fallback}: {seen}");
+        // One that Rusterm gives the tab, not one of tests/support/home.rs.
+        let of_the_app =
+            |line: &str| line.starts_with("RUSTERM_") && !line.starts_with("RUSTERM_TEST_");
+        assert!(seen.lines().any(of_the_app), "fallback {fallback}: {seen}");
         for line in seen.lines() {
             assert!(!line.starts_with("HANGAR_"), "fallback {fallback}: {line}");
             assert!(

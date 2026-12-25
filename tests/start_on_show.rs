@@ -18,6 +18,7 @@ use rusterm::daemon_client::{requests_of_this_thread, DaemonClient};
 use rusterm::Launch;
 use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
+use support::home::Alone;
 use support::sh;
 use support::slow_daemon::{Cut, SlowDaemon};
 use surface_app::{Event, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
@@ -56,8 +57,15 @@ fn tab_id(n: usize) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
 }
 
+/// The conversation `n` of this test. The tests run side by side with one home
+/// folder, so the same number is another conversation in each of them.
 fn conversation(n: usize) -> String {
-    format!("00000000-0000-4000-9000-{n:012x}")
+    static TESTS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static TEST: usize = TESTS.fetch_add(1, Ordering::Relaxed);
+    }
+    let test = TEST.with(|test| *test);
+    format!("00000000-0000-4000-9{test:03x}-{n:012x}")
 }
 
 /// A saved Claude tab with the number `n`.
@@ -635,6 +643,33 @@ fn showing_a_tab_starts_it_once_and_the_window_does_not_wait() {
     desk.wait("the typed text", |d| d.typed(0) == line);
 }
 
+/// ⌘ held over the place of a terminal that is not there yet (#117).
+#[test]
+fn a_tab_that_starts_takes_the_keys_that_are_held_over_it() {
+    let mut desk = Desk::open(&one_workspace(3, 0));
+    desk.only([2]);
+    desk.daemon
+        .hold(&["spawn_session"], Duration::from_secs(60));
+    desk.press("session-0");
+    let command = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
+    for (x, y) in [(700., 120.), (700., 400.), (700., 700.)] {
+        let runtime = desk.window().runtime_mut();
+        runtime.dispatch(Event::PointerMove { x, y }).unwrap();
+        runtime.dispatch_modifiers(command).unwrap();
+        desk.window().draw();
+        assert!(desk.texts().contains("Starting this tab…"));
+        assert!(!desk.has("terminal-grid-0"));
+        let runtime = desk.window().runtime_mut();
+        runtime.dispatch_modifiers(Modifiers::default()).unwrap();
+        desk.window().draw();
+    }
+    desk.daemon.release();
+    desk.wait("the resume", |d| d.typed(0) == Desk::resumed(0));
+}
+
 /// As a click in the switcher does (docs/profile-shortcuts.md).
 #[test]
 fn a_switch_to_a_profile_starts_its_selected_tab_alone_and_once() {
@@ -987,7 +1022,7 @@ fn cli(desk: &mut Desk, args: &[&str]) -> (String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rusterm"));
     command
         .args(args)
-        .env_clear()
+        .alone()
         .env("HOME", home())
         .env("RUSTERM_SOCKET", &desk.control)
         .env("RUSTERM_WORKSPACE", "home");

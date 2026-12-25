@@ -24,13 +24,18 @@ fn home() -> &'static PathBuf {
     HOME.get_or_init(|| {
         let home = std::env::temp_dir().join(format!("rusterm-start-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let project = home.join(".claude/projects/-");
-        std::fs::create_dir_all(&project).unwrap();
         let lines = concat!(
-            "{\"type\":\"user\",\"cwd\":\"/\"}\n",
+            "{\"type\":\"user\",\"cwd\":\"CWD\"}\n",
             "{\"type\":\"custom-title\",\"customTitle\":\"fix/cart-total\"}\n",
         );
-        std::fs::write(project.join("abc-123.jsonl"), lines).unwrap();
+        // One for each test that looks for one: `/` and `/usr` are the folders
+        // of their shells.
+        for (project, id, cwd) in [("-", "abc-123", "/"), ("-usr", "abc-456", "/usr")] {
+            let project = home.join(".claude/projects").join(project);
+            std::fs::create_dir_all(&project).unwrap();
+            let lines = lines.replace("CWD", cwd);
+            std::fs::write(project.join(format!("{id}.jsonl")), lines).unwrap();
+        }
         std::env::set_var("HOME", &home);
         // Never the control socket of a running Rusterm.
         std::env::set_var("RUSTERM_SOCKET", home.join("ctl.sock"));
@@ -286,13 +291,13 @@ fn a_session_of_another_tab_is_listed_only_after_that_tab_lets_it_go() {
     };
     let saved = format!(
         "{{\"version\":1,\"selected\":0,\"inspector_open\":true,\"workspaces\":[{{\"name\":\"w\",\"folder\":null,\"selected\":0,\"tabs\":[{},{}]}}]}}",
-        tab(1, "/", ""),
-        tab(2, "/tmp", ",\"claude_session_id\":\"abc-123\""),
+        tab(1, "/usr", ""),
+        tab(2, "/tmp", ",\"claude_session_id\":\"abc-456\""),
     );
     std::fs::write(&layout, saved).unwrap();
-    // The shell tab is in `/`. The other one ends when the flag is there.
+    // The shell tab is in `/usr`. The other one ends when the flag is there.
     let script = format!(
-        r#"if [ "$PWD" != / ]; then while [ ! -e '{flag}' ]; do sleep 0.1; done; exit 0; fi
+        r#"if [ "$PWD" != /usr ]; then while [ ! -e '{flag}' ]; do sleep 0.1; done; exit 0; fi
 stty raw -echo
 printf '\r\n$ \033]133;B\007\033[?2004h'
 exec cat >>'{log}'"#,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use surface::{CellCursor, CellCursorShape, CellFlags, CellGrid, CellMetrics, Color, FontFamily};
 
+use crate::links::LinkCells;
 use crate::look;
 use crate::terminal::{self, CursorShape, Position, SearchMatch, Snapshot};
 
@@ -253,16 +254,19 @@ pub(crate) fn grid(snapshot: &Snapshot, selection: Option<Selection>) -> Option<
         snapshot,
         selection,
         SearchHighlight::default(),
+        &[],
         look::FONT_SIZE,
     )
 }
 
 /// The grid for one screen with dynamic font size and optional search match
-/// highlights. `None` for a screen without cells.
+/// highlights. The cells of `link` are underlined. `None` for a screen without
+/// cells.
 pub(crate) fn grid_with_options(
     snapshot: &Snapshot,
     selection: Option<Selection>,
     search: SearchHighlight<'_>,
+    link: &[LinkCells],
     font_size: f32,
 ) -> Option<CellGrid> {
     let columns = snapshot.size.columns;
@@ -334,6 +338,13 @@ pub(crate) fn grid_with_options(
                 hit
             };
             cells.push(convert(cell, selected, search_hit));
+        }
+    }
+    for part in link {
+        let row = usize::from(part.row) * usize::from(columns);
+        let part = row + usize::from(part.start)..=row + usize::from(part.end);
+        for cell in cells.get_mut(part).into_iter().flatten() {
+            cell.flags |= CellFlags::UNDERLINE;
         }
     }
     // A program that ended takes no keys, so there is no cursor to show.
@@ -538,7 +549,7 @@ mod tests {
         };
         // Overlap selection on line 7 col 1..=2 (`中`) and line 8 col 0 (`c`).
         let sel = Some(selection((7, 1), (7, 1)));
-        let grid = grid_with_options(&screen, sel, search, 16.0).unwrap();
+        let grid = grid_with_options(&screen, sel, search, &[], 16.0).unwrap();
         // Line 7 col 0: non-current search match -> subtle amber tint.
         assert_eq!(grid.row(0)[0].background, SEARCH_MATCH);
         // Line 7 col 1..=2: selection overlaps active match -> selection wins!
@@ -549,7 +560,7 @@ mod tests {
         assert_eq!(grid.row(1)[1].background, SEARCH_MATCH);
 
         // Without selection, current match (wide char `中`) gets bright gold on both halves.
-        let grid_no_sel = grid_with_options(&screen, None, search, 16.0).unwrap();
+        let grid_no_sel = grid_with_options(&screen, None, search, &[], 16.0).unwrap();
         assert_eq!(grid_no_sel.row(0)[1].background, SEARCH_CURRENT);
         assert_eq!(grid_no_sel.row(0)[1].foreground, look::TERMINAL_BACKGROUND);
         assert_eq!(grid_no_sel.row(0)[2].background, SEARCH_CURRENT);
@@ -562,7 +573,8 @@ mod tests {
         assert_eq!(line_height(9.0), 12.0);
         assert_eq!(line_height(26.0), 34.0);
         assert_eq!(line_height(4.0), 11.0);
-        let grid = grid_with_options(&snapshot(), None, SearchHighlight::default(), 20.0).unwrap();
+        let grid =
+            grid_with_options(&snapshot(), None, SearchHighlight::default(), &[], 20.0).unwrap();
         assert_eq!(grid.size(), 20.0);
         assert_eq!(grid.row_height(), 26.0);
     }

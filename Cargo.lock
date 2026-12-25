@@ -1981,6 +1981,7 @@ version = "0.8.1"
 dependencies = [
  "alacritty_terminal",
  "base64",
+ "block2 0.6.2",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

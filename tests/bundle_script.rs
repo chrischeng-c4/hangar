@@ -2,6 +2,9 @@
 //! the script would use for each checkout. The script exits before it builds,
 //! so these tests run on any macOS machine without compiling anything.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

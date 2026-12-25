@@ -1,3 +1,6 @@
+#[path = "support/home.rs"]
+mod home;
+
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -5,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use home::Alone;
 use rusterm::cli::{parse_command, run_with_io, Command, HelpTopic};
 use rusterm::mcp::serve_io;
 use serde_json::{json, Value};
@@ -1652,7 +1656,7 @@ fn a_tab_is_an_external_client_of_another_instance() {
     );
     let run = |owner: &std::path::Path, args: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_rusterm"))
-            .env_clear()
+            .alone()
             .env("RUSTERM_SOCKET", &mock.path)
             .env("RUSTERM_TAB_SOCKET", owner)
             .env("RUSTERM_PROFILE_ID", "default")
@@ -1744,8 +1748,9 @@ fn a_rusterm_started_by_a_test_gets_nothing_of_the_tab_that_runs_the_tests() {
 }
 
 /// Every start of the built `rusterm` in `tests/` either clears the environment
+/// with `alone()` (`tests/support/home.rs`)
 /// or goes through the helper, so none gets the variables of the tab around it.
-/// It does not see a start by way of a copy or a link. After `env_clear` a test
+/// It does not see a start by way of a copy or a link. After `alone` a test
 /// that uses the control socket has to name one itself.
 #[test]
 fn every_test_starts_rusterm_apart_from_the_running_app() {
@@ -1786,12 +1791,12 @@ fn every_test_starts_rusterm_apart_from_the_running_app() {
             }
             // The statement and the 12 lines after it.
             let window = lines[i..lines.len().min(i + 13)].join("\n");
-            let clears = window.contains("env_clear()");
+            let clears = window.contains(".alone()");
             if starts && !clears {
                 found.push(format!("{file}:{}", i + 1));
             }
             if uses_helper && clears {
-                found.push(format!("{file}:{} (helper, then env_clear)", i + 1));
+                found.push(format!("{file}:{} (helper, then alone)", i + 1));
             }
         }
     }
