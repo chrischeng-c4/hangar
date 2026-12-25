@@ -161,6 +161,10 @@ enum Step {
         failed: Option<String>,
     },
 }
+/// What the end of a new daemon says against it.
+fn fault(status: ExitStatus) -> Option<String> {
+    (!status.success()).then(|| status.to_string())
+}
 /// How a handover ended.
 enum End {
     Synced,
@@ -247,9 +251,7 @@ impl Handover {
                     if seen.is_some_and(|s| !mine(&s)) {
                         return Some(End::NotNow);
                     }
-                    let failed = (!status.success())
-                        .then(|| status.to_string())
-                        .or_else(|| no.map(str::to_owned));
+                    let failed = fault(status).or_else(|| no.map(str::to_owned));
                     return self.go_back(dir, failed);
                 }
                 if let Some(s) = seen.filter(mine) {

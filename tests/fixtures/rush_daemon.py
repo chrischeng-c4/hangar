@@ -15,6 +15,7 @@ file `held-<what>-<x>`, so a test need not guess how fast the stand-in is:
     slow-end        it was told to stop and has not removed anything yet
     slow-unlock     it has removed its files and still holds the locks
     exit-0, exit-1  it ends right after its start with this code
+    killed          SIGTERM ends it at its start, or with bad-state after it said so
     bad-state       its state is not in order
     mute-<op>       it does what `<op>` asks and never answers
     drop-<op>       it neither does it nor answers
@@ -29,6 +30,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sys
 import time
@@ -83,6 +85,8 @@ state_lock = lock(root / "state" / "state.lock", 1)
 for code in (0, 1):
     if told(f"exit-{code}"):
         sys.exit(code)
+if told("killed") and not told("bad-state"):
+    os.kill(pid, signal.SIGTERM)
 pidfile.write_text(str(pid))
 wait_while("slow-start")
 busy = not told("idle")
@@ -157,6 +161,8 @@ with socket.socket(socket.AF_UNIX) as server:
                 client.sendall(json.dumps(reply).encode() + b"\n")
                 if op == "status":
                     held("bad-state")
+                    if told("killed") and told("bad-state"):
+                        os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass  # The client did not wait for it.
             client.close()

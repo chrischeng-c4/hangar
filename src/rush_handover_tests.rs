@@ -343,17 +343,93 @@ fn a_new_daemon_that_refuses_to_become_active_is_only_late() {
     assert_eq!(handover.starts(), starts);
 }
 
-/// It ends with 0 when nobody wants it, but it was not wanted because of what
-/// it said about itself.
+/// Whatever ends it then, it was not wanted because of what it said about
+/// itself. It ends with 0 when nobody wants it.
 #[test]
-fn a_new_daemon_that_is_broken_and_gives_up_by_itself_has_failed() {
-    let handover = Handover::new("gives-up", &["bad-state-b"]);
+fn a_new_daemon_that_is_broken_has_failed_however_it_ends() {
+    for controls in [&["bad-state-b"][..], &["bad-state-b", "killed-b"]] {
+        let handover = Handover::new("gives-up", controls);
+        let mut supervisor = Supervisor::default();
+        // Nobody stops it: the time of a step is never over.
+        HELD.set(Some(handover.root.join("never")));
+        handover.until(&mut supervisor, "Mismatch");
+        let record = handover.record().unwrap();
+        assert!(record.contains(", reason=its state"), "{record}");
+        assert_eq!(handover.starts(), "a plain, b candidate, a plain");
+    }
+}
+
+/// The Mac shuts down, or somebody ends it. The Rush is not to blame.
+#[test]
+fn a_new_daemon_that_is_ended_from_outside_is_only_late() {
+    let handover = Handover::new("killed", &["killed-b"]);
     let mut supervisor = Supervisor::default();
-    // Nobody stops it: the time of a step is never over.
-    HELD.set(Some(handover.root.join("never")));
-    handover.until(&mut supervisor, "Mismatch");
-    assert!(handover.record().unwrap().contains(", reason="));
-    assert_eq!(handover.starts(), "a plain, b candidate, a plain");
+    handover.comes("the old daemon never came back", |h| {
+        h.poll(&mut supervisor);
+        h.starts() == "a plain, b candidate, a plain" && h.serves() == "a"
+    });
+    assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    assert_eq!(handover.record(), None);
+    handover.unset("killed-b");
+    AHEAD.set(Duration::from_secs(61));
+    handover.until(&mut supervisor, "Synced");
+}
+
+/// Without a real crash, because macOS keeps a report of each.
+#[test]
+fn only_a_crash_or_an_exit_code_speaks_against_a_new_daemon() {
+    use std::os::unix::process::ExitStatusExt;
+    let fault = |raw| super::fault(ExitStatus::from_raw(raw));
+    for signal in [
+        libc::SIGABRT,
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGTRAP,
+        libc::SIGFPE,
+        libc::SIGSYS,
+    ] {
+        assert!(fault(signal).is_some(), "{signal}");
+    }
+    for signal in [
+        libc::SIGTERM,
+        libc::SIGKILL,
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGXCPU,
+    ] {
+        assert_eq!(fault(signal), None, "{signal}");
+    }
+    assert_eq!(fault(1 << 8).as_deref(), Some("exit status: 1"));
+    assert_eq!(fault(0), None);
+}
+
+/// The old one is gone and could serve, so nobody waits long for a program that
+/// does not say its version. The step before can have taken any time.
+#[test]
+fn a_new_rush_that_does_not_say_its_version_lets_the_old_one_come_back_soon() {
+    let handover = Handover::new("version", &["slow-end-a"]);
+    let mut supervisor = Supervisor::default();
+    handover.until_held(&mut supervisor, "slow-end-a");
+    let late = handover.program.with_file_name("rush-b.late");
+    fs::write(&late, "").unwrap();
+    // The time to ask is over after the first late answer. Each poll looks once
+    // from then on, so the number of polls says how long it waits.
+    let was_late = handover.program.with_file_name("rush-b.was-late");
+    HELD.set(Some(was_late.clone()));
+    handover.unset("slow-end-a");
+    while !was_late.exists() {
+        handover.poll(&mut supervisor);
+    }
+    handover.poll(&mut supervisor);
+    handover.comes("the old daemon was not started", |h| {
+        h.starts() == "a plain, a plain"
+    });
+    fs::remove_file(&late).unwrap();
+    no_hurry();
+    AHEAD.set(Duration::from_secs(61));
+    handover.until(&mut supervisor, "Synced");
+    assert_eq!(handover.record(), None);
 }
 
 /// The old one can take long to end. What was wanted then is no longer there,
@@ -493,7 +569,23 @@ fn a_daemon_that_works_and_is_the_wanted_one_is_synced_whatever_the_record_says(
 /// Another program can start a daemon in the folder when the old one is gone.
 #[test]
 fn a_daemon_of_somebody_else_ends_the_handover() {
-    let handover = Handover::new("other", &["slow-end-a"]);
+    somebody_else_starts_one("other", None);
+}
+
+/// The same when the number of the old one belongs to a process that lives.
+#[test]
+fn a_daemon_of_somebody_else_ends_the_handover_when_the_number_is_used_again() {
+    let mut other = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+    somebody_else_starts_one("other-number", Some(other.id()));
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
+fn somebody_else_starts_one(name: &str, number: Option<u32>) {
+    let handover = Handover::new(name, &["slow-end-a"]);
+    if let Some(number) = number {
+        fs::write(handover.run.join("other-pid-a"), number.to_string()).unwrap();
+    }
     let mut supervisor = Supervisor::default();
     handover.until_held(&mut supervisor, "slow-end-a");
     no_hurry();
@@ -509,10 +601,11 @@ fn a_daemon_of_somebody_else_ends_the_handover() {
 }
 
 /// The repair starts a daemon where none answers. During a handover that goes
-/// on for longer than one poll, it would take the place of the next one.
+/// on for longer than one poll, it would take the place of the next one. The old
+/// daemon has no socket any more, or the repair would take it for a working one.
 #[test]
 fn the_repair_starts_no_daemon_during_a_long_handover() {
-    let handover = Handover::new("repair", &["slow-end-a"]);
+    let handover = Handover::new("repair", &["slow-unlock-a"]);
     let (told, states) = std::sync::mpsc::channel();
     let bridge = RushBridge::start_with(
         handover.program.clone(),
@@ -524,12 +617,12 @@ fn the_repair_starts_no_daemon_during_a_long_handover() {
     )
     .unwrap();
     handover.comes("the old daemon was not told to stop", |h| {
-        h.run.join("held-slow-end-a").exists()
+        h.run.join("held-slow-unlock-a").exists()
     });
     // More than the time that one poll works on it.
     thread::sleep(Duration::from_secs(7));
     assert_eq!(handover.starts(), "a plain");
-    handover.unset("slow-end-a");
+    handover.unset("slow-unlock-a");
     handover.comes("the new daemon never came", |h| h.serves() == "b");
     let until = Instant::now() + COMES;
     while states.recv_timeout(until - Instant::now()).unwrap() != "Synced" {}
