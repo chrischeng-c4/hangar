@@ -4,6 +4,9 @@
 //! Each test starts the real program as a child process with its own `HOME`
 //! and socket, so no other `rustermd` of this Mac is touched.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
@@ -43,7 +47,7 @@ impl Daemon {
             .arg(env!("CARGO_BIN_EXE_rusterm"))
             .args(["daemon", "serve", "--socket"])
             .arg(&socket)
-            .env_clear()
+            .alone()
             .env("HOME", &dir)
             .env("TMPDIR", &dir)
             .env("PATH", "/usr/bin:/bin")
@@ -64,7 +68,7 @@ impl Daemon {
         let mut options = SpawnOptions::new(program, "/")
             .args(["-c", TELLS_LIMITS, "sh", file.to_str().unwrap()])
             .env("PATH", "/usr/bin:/bin");
-        options.inherit_env = false;
+        options.alone();
         let request = SpawnSessionRequest::from_options("files".into(), options, false);
         client
             .spawn_session(request)

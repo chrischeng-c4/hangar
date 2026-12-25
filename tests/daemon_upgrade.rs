@@ -1,5 +1,8 @@
 //! The window that a new Rusterm shows while the rustermd of the previous
 //! version still runs the tabs.
+#[path = "support/home.rs"]
+mod home;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -55,8 +58,9 @@ fn old_daemon(tag: &str, tabs: usize) -> (PathBuf, Arc<AtomicUsize>) {
 /// A file of the previous version: two tabs with a Claude id and one without.
 fn saved(tag: &str) -> PathBuf {
     let file = PathBuf::from(format!("/tmp/hg-up-{}-{tag}.json", std::process::id()));
+    // The tests run side by side, so each has conversations of its own.
     let tab = |id: Option<&str>| match id {
-        Some(id) => json!({"folder":"/tmp","claude_session_id":id}),
+        Some(id) => json!({"folder":"/tmp","claude_session_id":format!("{tag}-{id}")}),
         None => json!({"folder":"/tmp"}),
     };
     let value = json!({"version":1,"selected":0,"workspaces":[{"name":"home","folder":"/tmp",

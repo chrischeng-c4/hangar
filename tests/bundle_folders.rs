@@ -2,6 +2,9 @@
 //! only folders that no other account can write. Every run here ends before an
 //! app is assembled or installed.
 
+#[path = "support/home.rs"]
+mod home;
+
 mod bundle_support;
 use bundle_support::Stand;
 

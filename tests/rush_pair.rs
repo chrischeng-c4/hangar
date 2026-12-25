@@ -4,6 +4,9 @@
 //! no real HOME, no keychain: every run gets its own HOME, its own cache folder
 //! and stub `security`, `codesign` and `cargo` programs.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

@@ -2,6 +2,9 @@
 //! decisions are in `scripts/ci-*.sh`, so they are tried here without GitHub.
 //! What only GitHub can evaluate is compared with its exact text.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};

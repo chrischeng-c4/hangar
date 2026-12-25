@@ -5,6 +5,9 @@
 //! Nothing here installs into the real home folder, registers an app or signs
 //! with a real identity: every run uses its own HOME and a stage folder.
 
+#[path = "support/home.rs"]
+mod home;
+
 mod bundle_support;
 use bundle_support::Stand;
 

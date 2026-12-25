@@ -3,6 +3,9 @@
 //! Each test starts the real program as a child process with its own `HOME`
 //! and socket, so no other `rustermd` of this Mac is touched.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,6 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::daemon::SpawnSessionRequest;
 use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
@@ -30,6 +34,8 @@ const CLAUDE: &str = "trap '' HUP; f=\"${@: -1}\"; echo $$ > \"$f.new\"; mv \"$f
 
 /// A conversation id in the form that Claude Code uses.
 const ID: &str = "00000000-0000-4000-8000-000000000175";
+/// The one of a job in the background: the tests run side by side.
+const JOB: &str = "00000000-0000-4000-8000-000000000176";
 
 /// Ignores the hangup, so a stop takes its whole grace time.
 const STUBBORN: &str = "trap '' HUP; echo $$ > \"$1.new\"; mv \"$1.new\" \"$1\"; \
@@ -39,7 +45,7 @@ fn serve(dir: &Path, socket: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "serve", "--socket"])
         .arg(socket)
-        .env_clear()
+        .alone()
         .env("HOME", dir)
         .env("TMPDIR", dir)
         .env("PATH", "/usr/bin:/bin")
@@ -95,7 +101,7 @@ impl Daemon {
         let mut options = SpawnOptions::new(program, "/")
             .args(args.iter().copied().chain([file]))
             .env("PATH", "/usr/bin:/bin");
-        options.inherit_env = false;
+        options.alone();
         let request = SpawnSessionRequest::from_options("reopen".into(), options, false);
         DaemonClient::connect(&self.socket)
             .unwrap()
@@ -402,7 +408,7 @@ fn the_service_and_the_jobs_of_claude_are_not_waited_for() {
         let file = sessions.join(format!("{pid}.json"));
         if job {
             fs::create_dir_all(&sessions).unwrap();
-            fs::write(&file, format!(r#"{{"kind":"bg","sessionId":"{ID}"}}"#)).unwrap();
+            fs::write(&file, format!(r#"{{"kind":"bg","sessionId":"{JOB}"}}"#)).unwrap();
         }
         daemon.stop();
         let (mut window, relaunched) = waiting(&daemon.socket, PATIENCE);
@@ -462,7 +468,7 @@ fn a_record_that_cannot_be_written_is_said() {
     let done = Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .args(["daemon", "stop", "--socket"])
         .arg(&daemon.socket)
-        .env_clear()
+        .alone()
         .env("HOME", &daemon.dir)
         .output()
         .unwrap();
@@ -503,7 +509,7 @@ fn the_conversation_of_a_program_that_lives_on_is_not_resumed() {
             move || wake.wake(),
             move || {
                 let mut options = SpawnOptions::new("/bin/sh", &home).env("PATH", "/usr/bin:/bin");
-                options.inherit_env = false;
+                options.alone();
                 Ok(rusterm::Launch {
                     options,
                     fallback: false,

@@ -1,5 +1,8 @@
 //! The width of the sidebar's contents, measured with the fonts of the app.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::sync::Once;
 
 use rusterm::{Program, Rusterm, Session, Status, Workspace};
