@@ -97,6 +97,8 @@ fn wait_for_layout(harness: &mut Harness, direct: &DaemonClient) -> DaemonLayout
 fn a_layout_that_is_held_does_not_hold_the_first_picture() {
     let (daemon, direct) = with_a_tab("held");
     daemon.hold(&["save_layout"], HELD);
+    // Each window attaches to the same tab, so a layout that arrives late from
+    // one of the three says the same.
     let mut harness = opens_at_once(&daemon.socket);
     wait(&mut harness, "the text of the tab", |h| {
         grid(h, 0).contains("ready")
