@@ -67,6 +67,8 @@ pub(crate) trait Processes: Send + Sync {
     fn table(&self) -> Vec<(u32, u32)>;
     fn args(&self, pid: u32) -> Vec<String>;
     fn cwd(&self, pid: u32) -> Option<PathBuf>;
+    /// When it started, in seconds since 1970. `None` when that is not known.
+    fn start(&self, pid: u32) -> Option<i64>;
 }
 
 /// Validates that `id` is a safe Claude Code session identifier:
@@ -112,6 +114,9 @@ impl Processes for Live {
     }
     fn cwd(&self, pid: u32) -> Option<PathBuf> {
         crate::folder::of_process(pid)
+    }
+    fn start(&self, pid: u32) -> Option<i64> {
+        starts_of(process_start)(pid)
     }
 }
 
@@ -480,9 +485,33 @@ impl Folder {
     /// Whether the process that has `pid` now can be the one that wrote `file`.
     /// The id can have been free when the file was read, or since the table was.
     fn wrote(&self, pid: u32, file: &SessionFile) -> bool {
-        (self.starts)(pid)
-            .and_then(|start| u64::try_from(start).ok())
-            .is_some_and(|start| !is_of_before(&file.path, Some(&file.json), start))
+        (self.starts)(pid).and_then(|start| file.fits(start)) == Some(true)
+    }
+
+    /// Asks each process in `alive` that has a file here when it started, after
+    /// the process table was read. A file that another process wrote is taken
+    /// for absent from now on. Returns the processes that have not been shown
+    /// to be the writers of their files.
+    pub(crate) fn check_writers(
+        &mut self,
+        alive: &HashSet<u32>,
+        start: &mut dyn FnMut(u32) -> Option<i64>,
+    ) -> Vec<(u32, Doubt)> {
+        let mut doubts = Vec::new();
+        self.files.retain(|&pid, file| {
+            let Ok(Some(file)) = file else { return true };
+            if !alive.contains(&pid) {
+                return true;
+            }
+            let doubt = match start(pid).and_then(|start| file.fits(start)) {
+                Some(true) => return true,
+                Some(false) => Doubt::Another,
+                None => Doubt::NotKnown,
+            };
+            doubts.push((pid, doubt));
+            doubt == Doubt::NotKnown
+        });
+        doubts
     }
 
     /// Whether the terminal of `pid` shows a conversation that cannot be told.
@@ -505,6 +534,15 @@ impl Folder {
             .filter_map(|file| file.as_ref().ok()?.as_ref())
             .filter(|file| file.background && !file.spare)
     }
+}
+
+/// Why the process that has an id now may not be the writer of its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Doubt {
+    /// It started at another time.
+    Another,
+    /// Its start is not known.
+    NotKnown,
 }
 
 /// Whether `from`, as `--resume` takes it, is the session `id`: the id, or
@@ -556,6 +594,15 @@ struct SessionFile {
     parked: Option<String>,
     /// A background process that waits for work and has no conversation.
     spare: bool,
+}
+
+impl SessionFile {
+    /// Whether a process that started at `start` can have written it. `None`
+    /// when `start` is no time.
+    fn fits(&self, start: i64) -> Option<bool> {
+        let start = u64::try_from(start).ok()?;
+        Some(!is_of_before(&self.path, Some(&self.json), start))
+    }
 }
 
 /// The JSON at `path`, from `kept` when the file is still that one. With its
@@ -1722,6 +1769,27 @@ mod tests {
             .unwrap()
             .trim()
             .to_owned()
+    }
+
+    /// The system says 0 when it does not tell the start.
+    #[test]
+    fn a_start_of_zero_makes_no_file_one_of_an_earlier_process() {
+        let dir = claude_folder("zero-start", &[(1, "{}")], &[]);
+        let path = dir.join("1.json");
+        let old = std::time::Duration::from_secs(1_000_000_000);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + old).unwrap();
+        for json in [
+            r#"{"procStart":"Mon Jan  1 00:00:00 2001"}"#,
+            r#"{"startedAt":1000000000001}"#,
+            "{}",
+        ] {
+            let json: Value = serde_json::from_str(json).unwrap();
+            assert!(!is_of_before(&path, Some(&json), 0), "{json}");
+            // A known start tells them.
+            assert!(is_of_before(&path, Some(&json), 1_700_000_000), "{json}");
+        }
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]
