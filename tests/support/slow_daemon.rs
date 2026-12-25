@@ -28,9 +28,16 @@ struct Held {
     /// The next request of this kind loses its connection.
     cut: Vec<(String, Cut)>,
     subscribers: Vec<UnixStream>,
-    clients: Vec<UnixStream>,
+    clients: Vec<Client>,
     /// How many connections are open.
     open: usize,
+}
+
+/// A connection that is open.
+struct Client {
+    number: u64,
+    subscribed: bool,
+    stream: UnixStream,
 }
 
 /// When a connection ends.
@@ -72,12 +79,14 @@ impl SlowDaemon {
         let held = Shared::default();
         let (shared, upstream) = (Arc::clone(&held), direct.clone());
         std::thread::spawn(move || {
-            for client in listener.incoming().flatten() {
+            for (number, client) in (0..).zip(listener.incoming().flatten()) {
                 let (shared, upstream) = (Arc::clone(&shared), upstream.clone());
                 shared.0.lock().unwrap().open += 1;
                 std::thread::spawn(move || {
-                    relay(client, &upstream, &shared);
-                    shared.0.lock().unwrap().open -= 1;
+                    relay(client, number, &upstream, &shared);
+                    let mut held = shared.0.lock().unwrap();
+                    held.clients.retain(|client| client.number != number);
+                    held.open -= 1;
                 });
             }
         });
@@ -128,17 +137,29 @@ impl SlowDaemon {
         self.held.0.lock().unwrap().said_end
     }
 
-    /// Who connects from now on greets another process. The subscription stays,
-    /// so the window has not noticed it.
+    /// Another process takes the place of `rustermd`: every connection ends,
+    /// and who connects from now on greets the other one. The subscription
+    /// stays, so the window has not noticed it.
     pub fn replace(&self) {
-        self.held.0.lock().unwrap().replaced = true;
+        let mut held = self.held.0.lock().unwrap();
+        held.replaced = true;
+        let mut old = Vec::new();
+        for client in held.clients.iter().filter(|client| !client.subscribed) {
+            let _ = client.stream.shutdown(std::net::Shutdown::Both);
+            old.push(client.number);
+        }
+        while held.clients.iter().any(|c| old.contains(&c.number)) {
+            drop(held);
+            std::thread::sleep(Duration::from_millis(1));
+            held = self.held.0.lock().unwrap();
+        }
     }
 
     /// Ends every connection, as a `rustermd` that has gone. A new one works.
     pub fn end_connections(&self) {
         let clients = std::mem::take(&mut self.held.0.lock().unwrap().clients);
-        for stream in clients {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        for client in clients {
+            let _ = client.stream.shutdown(std::net::Shutdown::Both);
         }
         // An end that is still open here is not gone for the client.
         while self.held.0.lock().unwrap().open > 0 {
@@ -174,7 +195,7 @@ impl Drop for SlowDaemon {
     }
 }
 
-fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
+fn relay(client: UnixStream, number: u64, upstream: &Path, held: &Shared) {
     let Ok(server) = UnixStream::connect(upstream) else {
         return;
     };
@@ -182,7 +203,11 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
     let known = client.try_clone().expect("clone");
     let replaced = {
         let mut held = held.0.lock().unwrap();
-        held.clients.push(known);
+        held.clients.push(Client {
+            number,
+            subscribed: false,
+            stream: known,
+        });
         held.replaced
     };
     let mut answers = BufReader::new(server.try_clone().expect("clone"));
@@ -193,7 +218,12 @@ fn relay(client: UnixStream, upstream: &Path, held: &Shared) {
         let op = request["op"].as_str().unwrap_or_default().to_owned();
         if op == "subscribe" {
             let stream = to_client.try_clone().expect("clone");
-            held.0.lock().unwrap().subscribers.push(stream);
+            let mut held = held.0.lock().unwrap();
+            held.subscribers.push(stream);
+            let own = held.clients.iter_mut().find(|c| c.number == number);
+            if let Some(own) = own {
+                own.subscribed = true;
+            }
         }
         wait(held, &op, request["id"].as_u64());
         let cut = {

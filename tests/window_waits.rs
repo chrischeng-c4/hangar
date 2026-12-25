@@ -451,20 +451,20 @@ fn another_rustermd_keeps_its_own_layout() {
 fn another_rustermd_gets_no_layout_before_the_window_has_noticed_it() {
     let mut app = App::open("quit-unnoticed");
     app.second_tab();
+    let end = Instant::now() + PATIENCE;
+    while app.daemon.last("subscribe").is_none() {
+        assert!(Instant::now() < end, "no subscription");
+        app.serve(Duration::from_millis(5));
+    }
     app.settle();
     let before = app.direct.status().expect("status").layout;
     app.daemon.replace();
-    app.daemon.cut("save_layout", Cut::Before);
     let asked = app.daemon.asked("save_layout", None);
     command(&mut app.harness, "[", true);
-    let end = Instant::now() + PATIENCE;
-    while app.daemon.asked("save_layout", None) == asked {
-        assert!(Instant::now() < end, "the layout was not sent");
-        std::thread::sleep(Duration::from_millis(5));
-    }
     quit(&mut app);
     drop(app.harness);
     assert_eq!(app.direct.status().expect("status").layout, before);
+    assert_eq!(app.daemon.asked("save_layout", None), asked);
 }
 
 #[test]
