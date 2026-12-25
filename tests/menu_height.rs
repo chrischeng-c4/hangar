@@ -229,6 +229,10 @@ fn a_menu_with_an_entry_of_two_lines_scrolls_to_its_last_entry() {
 #[test]
 fn a_menu_with_an_entry_of_two_lines_shows_its_last_entry() {
     for pinned in [false, true] {
+        // 200 wide, so that an entry needs two lines. 600 high, so that all
+        // its rows fit below the point of the menu (y 168). In a window of 400
+        // there are 224 below the point and 160 above, too few for the rows,
+        // and the menu scrolls.
         let mut window = Window::open((200., 600.), pinned);
         window.show(WORKSPACE);
         let texts = window.texts(WORKSPACE);

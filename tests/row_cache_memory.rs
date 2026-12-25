@@ -2,6 +2,9 @@
 //! (#321, #382). The renderer keeps the shaped rows of a terminal. It counts
 //! bytes and rows, not time. The window is drawn on the GPU into a picture, so
 //! no window opens. The programs are scripts with made-up text.
+//!
+//! It needs a GPU, so CI does not run it:
+//! `cargo test --test row_cache_memory -- --ignored`.
 
 #[path = "support/heap.rs"]
 mod heap;
@@ -28,13 +31,12 @@ const COLUMNS: u32 = 200;
 const ROWS: u32 = 60;
 /// Each has a full screen that no other tab has.
 const TABS: usize = 24;
-/// What one more tab of this test holds whatever it prints: its terminal, which
-/// is in the test program here, its screen and its grid. 3.3 MiB were measured
-/// with empty screens.
-const TAB: usize = 4 << 20;
-/// What showing all the other tabs may add: the tabs, and the cache of shaped
-/// rows, which has a limit of 64 MiB.
-const MOST: usize = (TABS - 1) * TAB + (80 << 20);
+/// What the renderer may hold after all the tabs were shown. 64 MiB of it are
+/// the limit of the cache of shaped rows. The rest of the 128 is room for its
+/// fonts, glyphs and device, which differ from one GPU to another. Measured on
+/// an Apple GPU: 71 MiB with Surface v0.22.0, 280 MiB with
+/// the revision before, whose cache was limited to 4096 rows.
+const MOST: usize = 128 << 20;
 
 /// A screen of lines in which every second word is Chinese, so no row is one run.
 fn screen(seed: usize) -> String {
@@ -238,6 +240,7 @@ impl Window {
 }
 
 #[test]
+#[ignore = "requires a native GPU; run explicitly, never skip a missing adapter"]
 fn tabs_that_were_shown_once_keep_their_rows_within_a_limit() {
     let scratch = Scratch::new("row-cache");
     let folder: PathBuf = scratch.0.clone();
@@ -247,12 +250,10 @@ fn tabs_that_were_shown_once_keep_their_rows_within_a_limit() {
     let mut window = Window::open(&folder);
     window.fit();
     window.until("the screen of the first tab", |w| w.shows(0));
-    let first = heap::held();
     for id in 1..TABS {
         window.new_tab();
         window.until("the screen of a new tab", |w| w.shows(id));
     }
-    let more = heap::held().saturating_sub(first);
     // The tab that was shown ten tabs ago shapes no row again.
     let back = TABS - 11;
     let shaped = window.renderer.cell_grid_rows_shaped();
@@ -267,10 +268,22 @@ fn tabs_that_were_shown_once_keep_their_rows_within_a_limit() {
         0,
         "tab {back} was shaped again"
     );
+    // What the renderer holds is what goes when it goes. The terminals of the
+    // tabs, which are in this test program, stay and do not count.
+    let with = heap::held();
+    let Window {
+        renderer,
+        target,
+        runtime,
+        ..
+    } = window;
+    drop(target);
+    drop(renderer);
+    let kept = with.saturating_sub(heap::held());
+    drop(runtime);
     assert!(
-        more < MOST,
-        "{} more tabs keep {} MiB",
-        TABS - 1,
-        more >> 20
+        kept < MOST,
+        "after {TABS} tabs were shown the renderer holds {} MiB",
+        kept >> 20
     );
 }
