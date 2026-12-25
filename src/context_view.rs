@@ -185,6 +185,10 @@ pub(crate) fn chip(app: &Rusterm, index: usize, session: &Session) -> Option<V> 
 /// that nobody looks at. `home` is the user's folder.
 pub(crate) fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
     let inspected = app.inspected().map(|session| &session.tab_id);
+    let shown: HashSet<&str> = app
+        .current()
+        .map(|ws| ws.sessions.iter().map(|s| s.tab_id.as_str()).collect())
+        .unwrap_or_default();
     let tabs = app.profiles.iter().flat_map(|desk| {
         let sessions = desk.workspaces.iter().flat_map(|w| &w.sessions);
         sessions.map(move |session| (desk, session))
@@ -200,7 +204,7 @@ pub(crate) fn wanted(app: &Rusterm, home: &std::path::Path) -> Vec<Want> {
                 session_id: session.claude_session_id.clone()?,
                 projects: binding.config(home).join("projects"),
                 inspected: inspected == Some(&session.tab_id),
-                shown: true,
+                shown: shown.contains(session.tab_id.as_str()),
             })
         })
         .collect()
@@ -232,9 +236,12 @@ impl Rusterm {
                 continue;
             };
             let record = usage.record.as_ref().filter(|r| r.session_id == id);
+            // An answer that was in the file before fills an empty place only:
+            // it can be from before `/effort`.
+            let may_change = usage.fresh || !tab.efforts.contains_key(id);
             let known = match (record.filter(|r| r.model.is_some()), &usage.answer) {
                 (Some(record), _) => &record.effort,
-                (None, Some(answer)) if answer.model.is_some() => &answer.effort,
+                (None, Some(answer)) if answer.model.is_some() && may_change => &answer.effort,
                 _ => continue,
             };
             match known.as_deref().and_then(crate::effort::level) {

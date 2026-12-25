@@ -534,6 +534,11 @@ impl Rusterm {
             _ if pressed => self.press_failed(&told.tab_id),
             _ => {}
         }
+        // A conversation that moved keeps its level under the id it goes on
+        // with.
+        if let Outcome::Typed(end) = &told.outcome {
+            self.keep_effort(&told.tab_id, &told.id, end);
+        }
         let Some((desk, tab)) = self.tab(&told.tab_id) else {
             return;
         };
@@ -601,6 +606,21 @@ impl Rusterm {
             notice.listed = listed;
             notice.dismissed = dismissed;
             notice.checked = same.then(clock);
+        }
+    }
+
+    /// The level of the conversation `id` of a tab is that of `end` too, when
+    /// that one has none.
+    fn keep_effort(&mut self, tab_id: &str, id: &str, end: &str) {
+        let tab = self
+            .profiles
+            .iter_mut()
+            .flat_map(|desk| &mut desk.workspaces)
+            .flat_map(|workspace| &mut workspace.sessions)
+            .find(|tab| tab.tab_id == tab_id);
+        let Some(tab) = tab else { return };
+        if let Some(effort) = crate::effort::of(&tab.efforts, &[end, id]) {
+            tab.efforts.insert(end.to_owned(), effort.to_owned());
         }
     }
 

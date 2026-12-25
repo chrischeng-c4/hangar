@@ -1413,8 +1413,13 @@ fn reports_only_the_effort(label: &str, write: impl Fn(&Path, u64, &str)) {
     write(&data, 99, "low");
     let changed = of_unseen(&next());
     assert_ne!(changed, first);
-    // Once its workspace is shown, everything is there at once.
-    worker.want(vec![want(TAB, true), want(UNSEEN, true)]);
+    // Once its workspace is shown and the Inspector shows it, everything is
+    // there at once.
+    let inspected = Want {
+        inspected: true,
+        ..want(UNSEEN, true)
+    };
+    worker.want(vec![want(TAB, true), inspected]);
     let found = next();
     let usage = &found[UNSEEN];
     let tokens = usage.record.as_ref().and_then(|r| r.tokens);
