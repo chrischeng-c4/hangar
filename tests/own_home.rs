@@ -346,13 +346,18 @@ fn the_home_is_removed_when_the_test_program_ends() {
 // ----- the guard ------------------------------------------------------------------
 
 /// Words that take the home of the test away from a program, or can.
-const WORDS: [&str; 6] = [
+const WORDS: [&str; 11] = [
     "env_clear",
     "inherit_env",
     "env_remove(\"HOME\")",
+    "env_remove(\"HOME\".",
+    "env_remove.push(",
     "remove_var(\"HOME\")",
     "env -i",
+    "env -u HOME",
+    "unset HOME",
     "getpwuid",
+    "::of_the_user",
 ];
 
 /// The files that may use one of the words, how often, and why.
@@ -376,6 +381,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "starts only /usr/bin/env, to read what a tab would get",
     ),
     (
+        "src/claude_tab.rs",
+        "env_remove.push(",
+        2,
+        "the app: what a tab with Claude Code does not get",
+    ),
+    (
         "src/daemon.rs",
         "inherit_env",
         5,
@@ -388,6 +399,18 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "the app: it hands HOME on itself",
     ),
     (
+        "src/resume_notice_tests.rs",
+        "::of_the_user",
+        1,
+        "looks for an installed rush",
+    ),
+    (
+        "src/rush_bridge.rs",
+        "env_remove.push(",
+        3,
+        "the app: what a tab without rush does not get",
+    ),
+    (
         "src/terminal/mod.rs",
         "inherit_env",
         2,
@@ -398,6 +421,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "env_clear",
         1,
         "the app: what the option does",
+    ),
+    (
+        "src/terminal/pty.rs",
+        "env_remove.push(",
+        1,
+        "looks at the options only; it starts nothing",
     ),
     (
         "src/terminal/pty.rs",
@@ -428,6 +457,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "env_remove(\"HOME\")",
         1,
         "asks what a start does without a HOME; it starts nothing",
+    ),
+    (
+        "tests/start_claude_shells.rs",
+        "::of_the_user",
+        1,
+        "looks for an installed rush",
     ),
     ("tests/support/home.rs", "env_clear", 1, "`alone()` itself"),
     (
@@ -470,14 +505,20 @@ fn uses(source: &str) -> BTreeMap<&'static str, usize> {
 
 /// Whether Cargo makes a program of a file in `tests/`.
 fn is_a_program(file: &str) -> bool {
-    file.ends_with(".rs") && file.matches('/').count() == 1
+    let name = file.strip_prefix("tests/").unwrap_or(file);
+    match name.split_once('/') {
+        Some((_, rest)) => rest == "main.rs",
+        None => name.ends_with(".rs"),
+    }
 }
 
 /// Whether a file in `tests/` includes `support/home.rs`.
 fn has_a_home(source: &str) -> bool {
     let mut lines = source.lines().map(str::trim);
     lines.clone().any(|line| line == "mod support;")
-        || lines.any(|line| line == "#[path = \"support/home.rs\"]")
+        || lines.any(|line| {
+            line == "#[path = \"support/home.rs\"]" || line == "#[path = \"../support/home.rs\"]"
+        })
 }
 
 fn read(file: &str) -> String {
@@ -514,7 +555,14 @@ fn wrong(file: &str, source: &str) -> Vec<String> {
             .find(|(path, allowed, ..)| *path == file && *allowed == word)
             .map_or(0, |(_, _, count, _)| *count);
         if is != allowed {
-            wrong.push(format!("{file}: `{word}` {is} times, {allowed} allowed"));
+            let what = if is > allowed {
+                "use `alone()`"
+            } else {
+                "correct ALLOWED"
+            };
+            wrong.push(format!(
+                "{file}: `{word}` {is} times, {allowed} allowed: {what}"
+            ));
         }
     }
     wrong
@@ -536,9 +584,10 @@ fn no_test_starts_a_program_without_a_home() {
     }
     assert!(
         found.is_empty(),
-        "Start a program with `alone()` of tests/support/home.rs in place of `env_clear()` or \
-         `inherit_env = false`: without a HOME a shell writes into the real home. If a place is \
-         right as it is, put it into ALLOWED with the reason.\n{}",
+        "Too many: start a program with `alone()` of tests/support/home.rs in place of \
+         `env_clear()` or `inherit_env = false`, because without a HOME a shell writes into the \
+         real home. If a place is right as it is, put it into ALLOWED with the reason.\n\
+         Too few: the use is gone, so lower its number in ALLOWED or take it out.\n{}",
         found.join("\n")
     );
 }

@@ -17,17 +17,31 @@ use std::sync::OnceLock;
 
 use rusterm::terminal::SpawnOptions;
 
-/// Set for a test program that has its home. A test program that inherits this
-/// from another one keeps what it is given, also when that is no home at all.
-/// One that is started with `alone()` keeps a temporary home.
+/// Set for a test program that has its home, and for what it starts. It counts
+/// in two cases: a test started this program with a temporary home, or it took
+/// the `HOME` away. Then the program keeps all that the test gave it. With any
+/// other home, the variable came from somewhere else and changes nothing.
 const KEPT: &str = "RUSTERM_TEST_HOME";
 /// A made-up folder that stands for the home of the user.
 pub const USER: &str = "RUSTERM_TEST_USER_HOME";
 
+/// What a tab of Rusterm hands down: the socket of the running app, the folder
+/// of its rush, the settings of Claude Code. A test that forgot one of them
+/// could reach the window of the user. By prefix, so a new one is covered.
+const OF_THE_TAB: &[&str] = &["RUSTERM_", "RUSH_", "CLAUDE_", "CLAUDECODE"];
+/// The exceptions, also by prefix.
+const ON_PURPOSE: &[&str] = &[
+    // Between a test and the program that it starts, KEPT and USER too.
+    "RUSTERM_TEST_",
+    // A person asks tests/rush_pair.rs for more rounds,
+    "RUSTERM_RACE_ROUNDS",
+    // and the window tests for the numbers that they count.
+    "RUSTERM_COUNT_REDRAWS",
+];
+
 /// They name files of the user, wherever the home is.
 const NAMES_FILES_OF_THE_USER: &[&str] = &[
     "BASH_ENV",
-    "CLAUDE_CONFIG_DIR",
     "ENV",
     "GIT_CONFIG_GLOBAL",
     "INPUTRC",
@@ -47,12 +61,23 @@ static MADE: OnceLock<PathBuf> = OnceLock::new();
 static BEFORE_MAIN: extern "C" fn() = make;
 
 extern "C" fn make() {
-    if std::env::var_os(KEPT).is_some() {
+    let given = std::env::var_os("HOME");
+    let is_temporary = given.as_ref().is_some_and(is_temporary);
+    if std::env::var_os(KEPT).is_some() && (is_temporary || given.is_none()) {
         return;
     }
+    for (name, _) in std::env::vars_os() {
+        let is_one_of = |prefixes: &[&str]| {
+            let name = name.as_bytes();
+            prefixes.iter().any(|one| name.starts_with(one.as_bytes()))
+        };
+        if is_one_of(OF_THE_TAB) && !is_one_of(ON_PURPOSE) {
+            std::env::remove_var(&name);
+        }
+    }
     let user = of_the_user();
-    if std::env::var_os("HOME").is_some_and(is_temporary) {
-        // A test, or the person, chose it. Only what is in the real one goes.
+    if is_temporary {
+        // The person chose it. Only what is in the real one goes.
         for name in NAMES_FILES_OF_THE_USER {
             if std::env::var_os(name).is_some_and(|file| Path::new(&file).starts_with(&user)) {
                 std::env::remove_var(name);
@@ -75,7 +100,6 @@ extern "C" fn make() {
             std::env::set_var(name, folder);
         }
     }
-    std::env::set_var(KEPT, &home);
     for (name, value) in variables(home.clone()) {
         std::env::set_var(name, value);
     }
@@ -94,10 +118,11 @@ extern "C" fn remove() {
 /// in the home folder, whatever this says. Without the last one, a program that
 /// uses CoreFoundation reads a file in the home of the user when it starts, and
 /// takes that home from the user database.
-fn variables(home: PathBuf) -> [(&'static str, OsString); 3] {
+fn variables(home: PathBuf) -> [(&'static str, OsString); 4] {
     // SAFETY: the call takes nothing and cannot fail.
     let user = unsafe { libc::getuid() };
     [
+        (KEPT, home.clone().into()),
         ("HOME", home.into()),
         ("HISTFILE", "/dev/null".into()),
         (
@@ -154,10 +179,10 @@ pub fn home() -> PathBuf {
 /// Starting a program with an environment of its own.
 pub trait Alone {
     /// The program inherits nothing. It gets only what the test gives it, the
-    /// home of the test program, no history file and the usual text encoding. Without a `HOME` a shell
-    /// takes the home of the user from the user database. What the test sets
-    /// itself, before or after this for a tab and after it for a [`Command`],
-    /// wins.
+    /// home of the test program, no history file and the usual text encoding.
+    /// Without a `HOME` a shell takes the home of the user from the user
+    /// database. What the test sets itself, before or after this for a tab and
+    /// after it for a [`Command`], wins.
     fn alone(&mut self) -> &mut Self;
 }
 
