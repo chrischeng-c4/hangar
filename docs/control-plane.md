@@ -83,7 +83,7 @@ An answer can be missing although the command was carried out: the window or the
 | Not carried out | 1, or 2 for a command line that is wrong | nothing | `error: …` | `isError: true`, `structuredContent.outcome` is `not_done` |
 | Not known | 3 | `{"outcome": "unknown", "error": "…"}` | `error: …`, and how to look | `isError: true`, `structuredContent.outcome` is `unknown` |
 
-`structuredContent` also has the text as `error`. The `rusterm_pipeline_*` tools do not have it: `rustermd` answers them, and its errors do not say whether it has begun. Before #354 the case "not known" was exit code 1 without output on stdout; the rest is as it was.
+`structuredContent` also has the text as `error`. The errors that a `rusterm_pipeline_*` tool gets from `rustermd` do not have it, because they do not say whether it has begun. Before #354 the case "not known" was exit code 1 without output on stdout; the rest is as it was.
 
 **Not known** means: look before you send it again. It is one of these:
 
