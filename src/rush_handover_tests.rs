@@ -1,9 +1,11 @@
 //! A handover from one Rush to the next in which something is late (#364). The
-//! stand-ins wait for a file and not for a time, so nothing here makes load.
+//! stand-ins wait for a file and not for a time, so nothing here makes load, and
+//! only the step that is meant is late, however slow the machine is.
 use super::*;
 
-/// How long a test waits for something that has to come.
-const COMES: Duration = Duration::from_secs(30);
+/// How long a test waits for something that has to come. A real supervisor asks
+/// again after 30 s when a daemon was slow to answer.
+const COMES: Duration = Duration::from_secs(100);
 
 /// The runtime folder of a daemon `a`, with a program `b` that takes its place.
 struct Handover {
@@ -69,7 +71,7 @@ impl Handover {
         build["build_id"].as_str().map_or("-", |id| &id[..1]).into()
     }
 
-    fn comes(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+    fn comes(&self, what: &str, mut ready: impl FnMut(&Self) -> bool) {
         let until = Instant::now() + COMES;
         while !ready(self) {
             assert!(Instant::now() < until, "{what}; starts: {}", self.starts());
@@ -99,6 +101,27 @@ impl Handover {
                 self.record()
             );
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Polls until `control` holds a stand-in back. Only this is late: every
+    /// other step has the time that it needs. Returns the last state.
+    fn until_held(&self, supervisor: &mut Supervisor, control: &str) -> String {
+        let held = self.run.join(format!("held-{control}"));
+        HELD.set(Some(held.clone()));
+        // An answer that never comes. One that is slow is asked for again.
+        TEST_LIMIT.set(Some(Duration::from_secs(2)));
+        let until = Instant::now() + COMES;
+        loop {
+            let state = self.poll(supervisor);
+            if held.exists() {
+                return state;
+            }
+            assert!(
+                Instant::now() < until,
+                "{control} holds nobody; {state}; starts: {}",
+                self.starts()
+            );
         }
     }
 
@@ -134,18 +157,12 @@ impl Drop for Handover {
     }
 }
 
-/// So short that what a file holds back is late, and long enough for the rest.
-fn short() {
-    TEST_LIMIT.set(Some(Duration::from_secs(2)));
-}
-
 #[test]
 fn an_old_daemon_that_ends_late_is_waited_for() {
     let handover = Handover::new("old-end", &["slow-end-a"]);
     let mut supervisor = Supervisor::default();
-    short();
     for _ in 0..2 {
-        let state = handover.poll(&mut supervisor);
+        let state = handover.until_held(&mut supervisor, "slow-end-a");
         assert_eq!(state, "Update pending");
         assert_eq!(handover.record(), None);
     }
@@ -162,8 +179,8 @@ fn an_old_daemon_that_ends_late_is_waited_for() {
 fn the_new_daemon_starts_only_when_the_locks_are_free() {
     let handover = Handover::new("unlock", &["slow-unlock-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    let state = handover.until_held(&mut supervisor, "slow-unlock-a");
+    assert_eq!(state, "Update pending");
     assert_eq!(handover.starts(), "a plain");
     no_hurry();
     handover.unset("slow-unlock-a");
@@ -178,9 +195,11 @@ fn the_new_daemon_starts_only_when_the_locks_are_free() {
 fn a_new_daemon_that_is_ready_late_is_tried_again_after_the_next_start() {
     let handover = Handover::new("candidate", &["slow-start-b"]);
     let mut supervisor = Supervisor::default();
-    short();
-    handover.poll(&mut supervisor);
-    handover.comes("the old daemon never came back", |h| h.serves() == "a");
+    handover.until_held(&mut supervisor, "slow-start-b");
+    handover.comes("the old daemon never came back", |h| {
+        h.poll(&mut supervisor);
+        h.serves() == "a"
+    });
     handover.until(&mut supervisor, "Update pending");
     assert_eq!(handover.starts(), "a plain, b candidate, a plain");
     assert_eq!(handover.record(), None, "late is no failure");
@@ -208,8 +227,8 @@ fn a_new_daemon_that_gave_up_by_itself_is_tried_again_after_the_next_start() {
 fn a_new_daemon_that_may_be_active_is_not_stopped() {
     let handover = Handover::new("active", &["mute-active-b"]);
     let mut supervisor = Supervisor::default();
-    short();
-    assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    let state = handover.until_held(&mut supervisor, "mute-active-b");
+    assert_eq!(state, "Update pending");
     assert_eq!(handover.starts(), "a plain, b candidate");
     no_hurry();
     handover.unset("mute-active-b");
@@ -223,8 +242,7 @@ fn a_new_daemon_that_may_be_active_is_not_stopped() {
 fn an_old_daemon_that_stops_and_does_not_say_so_gets_a_successor() {
     let handover = Handover::new("mute-stop", &["mute-shutdown_for_upgrade-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    handover.poll(&mut supervisor);
+    handover.until_held(&mut supervisor, "mute-shutdown_for_upgrade-a");
     no_hurry();
     handover.until(&mut supervisor, "Synced");
     assert_eq!(handover.starts(), "a plain, b candidate");
@@ -234,8 +252,8 @@ fn an_old_daemon_that_stops_and_does_not_say_so_gets_a_successor() {
 fn an_old_daemon_that_never_got_the_stop_goes_on() {
     let handover = Handover::new("drop-stop", &["drop-shutdown_for_upgrade-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    let state = handover.until_held(&mut supervisor, "drop-shutdown_for_upgrade-a");
+    assert_eq!(state, "Update pending");
     no_hurry();
     assert_eq!(handover.status().daemon_pid, handover.old.daemon_pid);
     assert_eq!(handover.starts(), "a plain");
@@ -249,8 +267,8 @@ fn an_old_daemon_that_never_got_the_stop_goes_on() {
 fn an_old_daemon_that_is_prepared_and_does_not_say_so_is_let_go() {
     let handover = Handover::new("mute-prepare", &["mute-prepare_upgrade-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    let state = handover.until_held(&mut supervisor, "mute-prepare_upgrade-a");
+    assert_eq!(state, "Update pending");
     no_hurry();
     let pid = handover.old.daemon_pid;
     let ends = rpc(&handover.run, "shutdown_for_upgrade", pid);
@@ -263,8 +281,8 @@ fn an_old_daemon_that_is_prepared_and_does_not_say_so_is_let_go() {
 fn a_failure_stays_one_when_the_old_daemon_comes_back_late() {
     let handover = Handover::new("late-back", &["exit-1-b", "slow-start-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    assert_eq!(handover.poll(&mut supervisor), "Unavailable");
+    let state = handover.until_held(&mut supervisor, "slow-start-a");
+    assert_eq!(state, "Unavailable");
     let record = handover.record().unwrap();
     assert!(record.starts_with(&format!("Failed {},", "b".repeat(40))));
     no_hurry();
@@ -279,8 +297,8 @@ fn a_new_daemon_that_is_broken_is_not_tried_again() {
     for broken in ["exit-1-b", "bad-state-b"] {
         let handover = Handover::new(broken, &[broken]);
         let mut supervisor = Supervisor::default();
-        // Its answer is there in time, and it is a no.
-        TEST_LIMIT.set(Some(Duration::from_secs(10)));
+        // Its time is over when it has given its answer, which is a no.
+        HELD.set(Some(handover.run.join(format!("held-{broken}"))));
         handover.until(&mut supervisor, "Mismatch");
         no_hurry();
         handover.unset(broken);
@@ -300,10 +318,11 @@ fn a_new_daemon_that_is_broken_is_not_tried_again() {
 fn an_old_daemon_that_hangs_is_unavailable_after_half_a_minute() {
     let handover = Handover::new("hangs", &["slow-end-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    assert_eq!(handover.poll(&mut supervisor), "Update pending");
+    let state = handover.until_held(&mut supervisor, "slow-end-a");
+    assert_eq!(state, "Update pending");
     AHEAD.set(Duration::from_secs(31));
-    assert_eq!(handover.poll(&mut supervisor), "Unavailable");
+    let state = handover.until_held(&mut supervisor, "slow-end-a");
+    assert_eq!(state, "Unavailable");
     no_hurry();
     handover.unset("slow-end-a");
     handover.until(&mut supervisor, "Synced");
@@ -372,8 +391,7 @@ fn a_daemon_that_works_and_is_the_wanted_one_is_synced_whatever_the_record_says(
 fn a_daemon_of_somebody_else_ends_the_handover() {
     let handover = Handover::new("other", &["slow-end-a"]);
     let mut supervisor = Supervisor::default();
-    short();
-    handover.poll(&mut supervisor);
+    handover.until_held(&mut supervisor, "slow-end-a");
     no_hurry();
     handover.unset("slow-end-a");
     handover.comes("the old daemon never ended", |h| {
@@ -401,7 +419,9 @@ fn the_repair_starts_no_daemon_during_a_long_handover() {
         },
     )
     .unwrap();
-    handover.comes("the old daemon was not told to stop", |h| !h.status().ok);
+    handover.comes("the old daemon was not told to stop", |h| {
+        h.run.join("held-slow-end-a").exists()
+    });
     // More than the time that one poll works on it.
     thread::sleep(Duration::from_secs(7));
     assert_eq!(handover.starts(), "a plain");
@@ -420,31 +440,23 @@ fn nobody_waits_for_a_handover_that_hangs() {
     use crate::daemon::{DaemonState, SpawnSessionRequest, STOP_LIMIT};
     use crate::home::Alone;
     let run = default_dirs().unwrap().daemon;
-    for (control, starts) in [
-        ("slow-end-a", "a plain"),
-        ("slow-start-b", "a plain, b candidate"),
-    ] {
+    for control in ["slow-end-a", "slow-start-b"] {
         let root = PathBuf::from(format!("/tmp/hv2-{control}-{}", std::process::id()));
         let handover = Handover::in_folder(root, run.clone(), &[control]);
         let state = Arc::new(DaemonState::new());
         let new_tab = || {
             let mut options = SpawnOptions::new(&handover.program, "/").args(["--version"]);
-            options.inherit_env = false;
-            options
-                .env
-                .push(("HOME".into(), handover.root.clone().into()));
-            options.env.push(("HISTFILE".into(), "/dev/null".into()));
+            options.alone();
             let request = SpawnSessionRequest::from_options("ws".into(), options, false);
             let asked = Instant::now();
             state.spawn_session(request).unwrap();
             asked.elapsed()
         };
         new_tab();
-        handover.comes("the handover never began", |h| {
-            !h.status().ok && h.starts() == starts
-        });
+        let held = format!("held-{control}");
+        handover.comes("the handover never began", |h| h.run.join(&held).exists());
         // It hangs for as long as the file is there, so whoever waits for it
-        // comes back only after the 120 s of the stand-in.
+        // comes back only after the 300 s of the stand-in.
         assert!(new_tab() < STOP_LIMIT, "{control}: a tab waited");
         state.telemetry_snapshot();
         let asked = Instant::now();

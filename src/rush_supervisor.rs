@@ -20,9 +20,19 @@ fn now() -> Instant {
     #[cfg(not(test))]
     Instant::now()
 }
+/// Whether the time of a step is over. With [`HELD`] it is over when that file
+/// is there, and not before, so that a test does not depend on the machine.
+fn over(until: Instant) -> bool {
+    #[cfg(test)]
+    if let Some(held) = HELD.with_borrow(Clone::clone) {
+        return held.exists();
+    }
+    now() >= until
+}
 #[cfg(test)]
 thread_local! {
     static AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    static HELD: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -56,8 +66,8 @@ fn start(dir: &Path, path: &Path, sha: &str, candidate: bool) -> bool {
     let Ok(mut child) = command.spawn() else {
         return false;
     };
-    let until = Instant::now() + limit(Duration::from_secs(5));
-    while Instant::now() < until {
+    let until = now() + limit(Duration::from_secs(5));
+    while !over(until) {
         if !matches!(child.try_wait(), Ok(None)) {
             return false;
         }
@@ -185,8 +195,8 @@ impl Supervisor {
             still?;
             return Ok("Update pending");
         }
-        let until = Instant::now() + limit(Duration::from_secs(5));
-        while dir.join("daemon.pid").exists() && Instant::now() < until {
+        let until = now() + limit(Duration::from_secs(5));
+        while dir.join("daemon.pid").exists() && !over(until) {
             thread::sleep(Duration::from_millis(25))
         }
         if !dir.join("daemon.pid").exists() && start(dir, program, &new, true) {
@@ -233,6 +243,7 @@ fn real_upgrade_and_rollback() {
 /// gets to run: the limits only end a test that hangs.
 #[cfg(test)]
 fn no_hurry() {
+    HELD.set(None);
     TEST_LIMIT.set(Some(Duration::from_secs(60)));
 }
 

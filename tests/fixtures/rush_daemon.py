@@ -7,7 +7,8 @@ nobody activates ends with 0 after 10 s.
 
 A test makes one build late or broken with an empty file `<what>-<x>` in the
 folder, where `<x>` is the letter that the commit of the build is made of. What
-waits goes on when the test removes the file:
+waits goes on when the test removes the file. When it takes effect, there is a
+file `held-<what>-<x>`, so a test need not guess how fast the stand-in is:
 
     idle            it is not busy at the first `prepare_upgrade`
     slow-start      it has the locks and does not answer yet
@@ -39,14 +40,20 @@ pidfile = root / "daemon.pid"
 gatefile = root / "limit"
 endpoint = root / "rpc.sock"
 # A test that failed must not leave a process behind for long.
-ends_at = time.monotonic() + 120
+ends_at = time.monotonic() + 300
 
 
 def told(what):
     return (root / f"{what}-{build_id[0]}").exists()
 
 
+def held(what):
+    if told(what):
+        (root / f"held-{what}-{build_id[0]}").touch()
+
+
 def wait_while(what):
+    held(what)
     while told(what) and time.monotonic() < ends_at:
         time.sleep(0.01)
 
@@ -96,6 +103,7 @@ with socket.socket(socket.AF_UNIX) as server:
         request = json.loads(line)
         op = request["op"]
         if told(f"drop-{op}"):
+            held(f"drop-{op}")
             silent.append(client)
             continue
         ends = False
@@ -126,10 +134,14 @@ with socket.socket(socket.AF_UNIX) as server:
         else:
             reply["ok"] = False
         if told(f"mute-{op}") or (activated and told("mute-active")):
+            held(f"mute-{op}")
+            held("mute-active")
             silent.append(client)
         else:
             try:
                 client.sendall(json.dumps(reply).encode() + b"\n")
+                if op == "status":
+                    held("bad-state")
             except OSError:
                 pass  # The client did not wait for it.
             client.close()
