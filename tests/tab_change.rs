@@ -427,6 +427,11 @@ fn tab_change() {
         )
     });
     window.until("the first tab", |w| w.shows(0, "ready"));
+    // A program starts with 80x24 cells and gets the size of the window later.
+    window.until("the size of the window", |w| {
+        w.grid(0).is_some_and(|grid| grid.columns() != 80)
+    });
+    window.rest(Duration::from_millis(500));
     if !big {
         // The size at which the grid has 200x60 cells.
         for _ in 0..4 {
@@ -465,6 +470,12 @@ fn tab_change() {
     for id in 0..tabs {
         window.change(id, &end(id));
         window.rest(Duration::from_millis(30));
+        let grid = window.grid(id).unwrap();
+        let size = (grid.columns() as usize, grid.rows() as usize);
+        assert_eq!(size, (columns, rows), "tab {id}");
+        // The screen is full but for the last line and the cursor.
+        let filled = grid.text().lines().filter(|l| !l.trim().is_empty()).count();
+        assert!(kind == "claude" || filled >= rows - 2, "{filled} of {rows}");
     }
     println!(
         "{kind}, {columns}x{rows}, window {:?}, {tabs} tabs",
