@@ -1161,6 +1161,29 @@ mod tests {
         server.shutdown();
     }
 
+    /// The state reader can have looked just before. From now on it is the one
+    /// to read the state of the tab in view.
+    #[test]
+    fn a_window_that_is_not_seen_any_more_wakes_the_state_reader() {
+        let (server, _client, tab, seen) = covered("wakes-state");
+        for says in [true, false] {
+            let shared = Arc::clone(&tab.readers.shared);
+            let (tell, waits) = std::sync::mpsc::channel();
+            let waiter = thread::spawn(move || {
+                let work = lock(&shared.work);
+                tell.send(()).unwrap();
+                let end = shared.changed.wait_timeout(work, Duration::from_secs(2));
+                !end.unwrap().1.timed_out()
+            });
+            waits.recv().unwrap();
+            // The waiter gives the lock back only when it waits.
+            drop(lock(&tab.readers.shared.work));
+            seen.set(says);
+            assert!(waiter.join().unwrap(), "seen: {says}");
+        }
+        server.shutdown();
+    }
+
     /// macOS can be wrong, or its message can be lost.
     #[test]
     fn a_key_shows_that_the_window_is_in_use() {
