@@ -1,6 +1,9 @@
 //! When the shell of a terminal is at an empty prompt (#75). The scripts act
 //! as rush does: a raw tty, `A`, the prompt, `B`, bracketed paste.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};

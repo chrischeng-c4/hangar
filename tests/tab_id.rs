@@ -18,6 +18,7 @@ use rusterm::daemon_client::DaemonClient;
 use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use serde_json::{json, Value};
+use support::home::Alone;
 use support::PATIENCE;
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
@@ -50,7 +51,7 @@ fn shell() -> Launch {
     let mut options = SpawnOptions::new("/bin/sh", "/tmp")
         .env("PATH", "/usr/bin:/bin")
         .env("PS1", "$ ");
-    options.inherit_env = false;
+    options.alone();
     Launch {
         options,
         fallback: false,

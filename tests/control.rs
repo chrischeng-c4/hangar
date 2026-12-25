@@ -1,6 +1,9 @@
 //! End-to-end integration tests for Rusterm's Unix-socket control plane and
 //! workspace/worktree discovery.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use home::Alone;
 use rusterm::control::send_request;
 use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
@@ -100,7 +104,7 @@ impl ControlWindow {
                     let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
                         .env("PATH", "/usr/bin:/bin")
                         .env("PS1", "$ ");
-                    opts.inherit_env = false;
+                    opts.alone();
                     Ok(Launch {
                         options: opts,
                         fallback: false,
@@ -1404,7 +1408,7 @@ fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std:
     );
     Command::new(env!("CARGO_BIN_EXE_rusterm"))
         .current_dir(cwd)
-        .env_clear()
+        .alone()
         .env("PATH", "/usr/bin:/bin")
         .env("RUSTERM_SOCKET", &win.socket)
         .env("RUSTERM_SESSION_ID", caller.to_string())
@@ -1783,7 +1787,7 @@ esac
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
-            .env_clear()
+            .alone()
             .env("HOME", home.path())
             .env("PATH", "/usr/bin:/bin")
             .env("RUSTERM_TEST_ISOLATED_HOME", "1");
@@ -2049,7 +2053,7 @@ esac
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let run = |args: &[&str]| {
         let mut cmd = Command::new(&shim);
-        cmd.env_clear()
+        cmd.alone()
             .env("HOME", home.path())
             .env("RUSTERM_PROFILE_ID", "c".repeat(32))
             .env("RUSTERM_AUTH_SOURCE", "oauth");
@@ -2131,7 +2135,7 @@ esac
         .join("claude");
     let cmd = || {
         let mut cmd = Command::new(&shim);
-        cmd.env_clear()
+        cmd.alone()
             .env("HOME", home.path())
             .env("METHOD", "claude.ai")
             .env("RUSTERM_PROFILE_ID", &id)

@@ -6,6 +6,9 @@
 //! the identities that `find-identity -v` lists, the certificates that `find-certificate`
 //! prints, and whether `add-trusted-cert` succeeds.
 
+#[path = "support/home.rs"]
+mod home;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

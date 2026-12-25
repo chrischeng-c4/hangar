@@ -2,6 +2,10 @@
 //! section 2.2), run as the real binary with a made-up home and config folder.
 //! Nothing here reads the real `~/.claude` (#183).
 
+#[path = "support/home.rs"]
+mod home;
+
+use home::Alone;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -71,7 +75,7 @@ impl World {
     fn command(&self, tab: Option<&str>) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rusterm"));
         c.arg("statusline-tap")
-            .env_clear()
+            .alone()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.config)

@@ -1,5 +1,9 @@
 //! Real CLI, daemon, SQLite and Git. Only providers are fixtures. No login,
 //! live Rusterm socket, external repository or hosted model is used.
+#[path = "support/home.rs"]
+mod home;
+
+use home::Alone;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -99,7 +103,7 @@ impl Fixture {
 
     fn git(&self, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
-            .env_clear()
+            .alone()
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .args(["-c", "user.name=Local", "-c", "user.email=test@example.org"])
@@ -117,7 +121,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rusterm"));
         c.current_dir(&self.repo)
-            .env_clear()
+            .alone()
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("RUSTERM_PTY_SOCKET", self.root.join("socket"))
@@ -419,7 +423,7 @@ impl Fixture {
         let mut opts = rusterm::terminal::SpawnOptions::new("/bin/sh", &self.repo)
             .args(["-c", "read wait"])
             .env("PATH", "/usr/bin:/bin");
-        opts.inherit_env = false;
+        opts.alone();
         client
             .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
                 "fixture".into(),
@@ -835,7 +839,7 @@ fn workers_cannot_reenter_the_pipeline_client_and_unsafe_sockets_are_left_alone(
     let client = rusterm::daemon_client::DaemonClient::connect(f.root.join("socket")).unwrap();
     let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", &f.repo)
         .args(["-c", "echo \"$RUSTERM_PTY_SOCKET\" > socket-name"]);
-    options.inherit_env = false;
+    options.alone();
     client
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "local".into(),
@@ -878,7 +882,7 @@ fn a_tab_gets_no_daemon_socket_variables_while_hive_is_off() {
         "-c",
         "echo \"${RUSTERM_PTY_SOCKET-unset} ${RUSTERM_TAB_PTY_SOCKET-unset}\" > names",
     ]);
-    options.inherit_env = false;
+    options.alone();
     client
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
             "local".into(),
@@ -1246,7 +1250,7 @@ fn a_stop_while_hive_works_ends_the_worker_and_a_stubborn_tab() {
             tab.to_str().unwrap(),
         ])
         .env("PATH", "/usr/bin:/bin");
-    options.inherit_env = false;
+    options.alone();
     rusterm::daemon_client::DaemonClient::connect(f.root.join("socket"))
         .unwrap()
         .spawn_session(rusterm::daemon::SpawnSessionRequest::from_options(
