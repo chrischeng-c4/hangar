@@ -81,9 +81,20 @@ extern "C" fn remove() {
 }
 
 /// bash and ksh write their history to `HISTFILE`. The one of zsh and tcsh is
-/// in the home folder, whatever this says.
-fn variables(home: PathBuf) -> [(&'static str, OsString); 2] {
-    [("HOME", home.into()), ("HISTFILE", "/dev/null".into())]
+/// in the home folder, whatever this says. Without the last one, a program that
+/// uses CoreFoundation reads a file in the home of the user when it starts, and
+/// takes that home from the user database.
+fn variables(home: PathBuf) -> [(&'static str, OsString); 3] {
+    // SAFETY: the call takes nothing and cannot fail.
+    let user = unsafe { libc::getuid() };
+    [
+        ("HOME", home.into()),
+        ("HISTFILE", "/dev/null".into()),
+        (
+            "__CF_USER_TEXT_ENCODING",
+            format!("0x{user:X}:0x0:0x0").into(),
+        ),
+    ]
 }
 
 fn temporary() -> PathBuf {
@@ -133,7 +144,7 @@ pub fn home() -> PathBuf {
 /// Starting a program with an environment of its own.
 pub trait Alone {
     /// The program inherits nothing. It gets only what the test gives it, the
-    /// home of the test program and no history file. Without a `HOME` a shell
+    /// home of the test program, no history file and the usual text encoding. Without a `HOME` a shell
     /// takes the home of the user from the user database. What the test sets
     /// itself, before or after this for a tab and after it for a [`Command`],
     /// wins.

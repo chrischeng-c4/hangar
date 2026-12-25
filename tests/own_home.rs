@@ -88,6 +88,10 @@ fn use_a_shell(program: &str, options: SpawnOptions) {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
+    // tcsh drops what comes before its prompt.
+    wait("prompt", &|| {
+        shell.tail_lines(20).iter().any(|line| !line.is_empty())
+    });
     shell.write(b"echo typed-42\r").unwrap();
     wait("answer", &|| {
         shell.tail_lines(20).iter().any(|line| line == "typed-42")
@@ -177,9 +181,12 @@ fn a_program_that_is_alone_gets_the_home_and_nothing_else() {
     };
     let home = home::home();
     let ours = format!("HOME={}", home.display());
+    // SAFETY: the call takes nothing and cannot fail.
+    let user = unsafe { libc::getuid() };
+    let encoding = format!("__CF_USER_TEXT_ENCODING=0x{user:X}:0x0:0x0");
     assert_eq!(
         env(Command::new("/usr/bin/env").env("GONE", "1").alone()),
-        BTreeSet::from([ours, "HISTFILE=/dev/null".to_owned()])
+        BTreeSet::from([ours, "HISTFILE=/dev/null".to_owned(), encoding])
     );
     // The test has the last word.
     assert!(env(Command::new("/usr/bin/env").alone().env("HOME", "/mine")).contains("HOME=/mine"));

@@ -57,8 +57,15 @@ fn tab_id(n: usize) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
 }
 
+/// The conversation `n` of this test. The tests run side by side with one home
+/// folder, so the same number is another conversation in each of them.
 fn conversation(n: usize) -> String {
-    format!("00000000-0000-4000-9000-{n:012x}")
+    static TESTS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static TEST: usize = TESTS.fetch_add(1, Ordering::Relaxed);
+    }
+    let test = TEST.with(|test| *test);
+    format!("00000000-0000-4000-9{test:03x}-{n:012x}")
 }
 
 /// A saved Claude tab with the number `n`.
