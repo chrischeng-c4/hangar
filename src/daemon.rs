@@ -1945,6 +1945,10 @@ fn write_json_line<T: Serialize>(writer: &mut UnixStream, value: &T) -> io::Resu
 }
 
 #[cfg(test)]
+#[path = "daemon_subscribe_tests.rs"]
+mod subscribe_tests;
+
+#[cfg(test)]
 #[path = "daemon_accept_tests.rs"]
 mod accept_tests;
 
