@@ -1,5 +1,6 @@
 //! Every control that takes the keyboard focus shows it (#390): its ring has
-//! at least 3:1 against what is beside it. The controls are found by moving
+//! at least 3:1 against what is outside it, and a ring in the Secondary color
+//! against what is inside it too. The controls are found by moving
 //! the focus with Tab and the arrow keys, and the tree is read afterwards, so
 //! that a new control needs no line here.
 
@@ -17,9 +18,14 @@ use weave_desktop::WeaveApp;
 const SIZE: (f32, f32) = (1280., 800.);
 /// The least contrast of a ring with what is beside it (WCAG 1.4.11).
 const LEAST: f64 = 3.;
-/// The Secondary color of the theme: the one color of all rings. On a fill
-/// that this color has less than `LEAST` against, a ring takes another one.
+/// The Secondary color of the theme: the one color of all rings, but for a
+/// control with a fill that this color has less than `LEAST` against.
 const SECONDARY: Color = Color(0x38, 0xbd, 0xf8, 255);
+/// The ring of such a control, the light color of text. The fill of such a
+/// button is light too, so this ring is told from what is around the button,
+/// and only that is measured. A dark ring would be told from the fill alone:
+/// it looks like the button got smaller.
+const ON_A_LIGHT_FILL: Color = Color(0xe1, 0xe8, 0xec, 255);
 /// The sort bar of the list of all tabs takes no key: Tab closes the menu and
 /// the arrows stay in the rows. A ring is drawn for the keyboard only.
 const NOT_BY_KEY: &str = "tab-sort-";
@@ -208,25 +214,50 @@ fn contrast(one: Color, other: Color) -> f64 {
     (one.max(other) + 0.05) / (one.min(other) + 0.05)
 }
 
-/// The least contrast of the ring with what is just inside its four edges:
-/// that is what it has to be told from.
-fn ring_contrast(ops: &[ExtendedPaintOp], ring: Outline) -> (f64, Color) {
+/// The least contrast of the ring with what is beside its four edges, and
+/// that color. `out` is how far from the edge of the ring to look: below zero
+/// is outside it. Points outside the window are left out.
+fn least_beside(ops: &[ExtendedPaintOp], ring: Outline, end: usize, out: f32) -> (f64, Color) {
     let r = ring.rect;
-    let deep = ring.width + 0.5;
     let (cx, cy) = (r.x + r.width / 2., r.y + r.height / 2.);
     [
-        (r.x + deep, cy),
-        (r.x + r.width - deep, cy),
-        (cx, r.y + deep),
-        (cx, r.y + r.height - deep),
+        (r.x + out, cy),
+        (r.x + r.width - out, cy),
+        (cx, r.y + out),
+        (cx, r.y + r.height - out),
     ]
     .into_iter()
+    .filter(|(x, y)| (0. ..SIZE.0).contains(x) && (0. ..SIZE.1).contains(y))
     .map(|(x, y)| {
-        let beside = color_at(ops, ring.at, x, y);
+        let beside = color_at(ops, end, x, y);
         (contrast(over(ring.color, beside, 1.), beside), beside)
     })
     .min_by(|a, b| a.0.total_cmp(&b.0))
-    .expect("four edges")
+    .expect("an edge in the window")
+}
+
+/// Why the ring cannot be seen, or has not the color it is to have.
+fn fault(ops: &[ExtendedPaintOp], ring: Outline) -> Option<String> {
+    // Inside: what the ring was drawn on. Outside: all that the frame paints
+    // there, also what comes after the ring.
+    let (inner, inside) = least_beside(ops, ring, ring.at, ring.width + 0.5);
+    let (outer, outside) = least_beside(ops, ring, ops.len(), -1.5);
+    let Color(r, g, b, _) = ring.color;
+    let at = |what: &str, ratio: f64, Color(br, bg, bb, _): Color| {
+        Some(format!(
+            "ring rgb({r},{g},{b}) {what} rgb({br},{bg},{bb}) is {ratio:.2}:1"
+        ))
+    };
+    if outer < LEAST {
+        return at("beside", outer, outside);
+    }
+    let dark_for_secondary = contrast(SECONDARY, inside) < LEAST;
+    match ring.color {
+        SECONDARY if inner < LEAST => at("on", inner, inside),
+        SECONDARY => None,
+        ON_A_LIGHT_FILL if dark_for_secondary => None,
+        _ => at("is another color, on", inner, inside),
+    }
 }
 
 /// What is wrong with the controls of one scene, by control.
@@ -274,15 +305,8 @@ fn judge(stop: &Stop, before: &[ExtendedPaintOp], only: bool, found: &mut Found)
             found.wrong.insert(stop.id.clone(), "no ring".to_owned());
         }
         Some(ring) => {
-            let (ratio, beside) = ring_contrast(&stop.ops, ring);
-            let another = ring.color != SECONDARY && contrast(SECONDARY, beside) >= LEAST;
-            if ratio < LEAST || another {
-                let Color(r, g, b, _) = ring.color;
-                let Color(br, bg, bb, _) = beside;
-                found.wrong.insert(
-                    stop.id.clone(),
-                    format!("ring rgb({r},{g},{b}) on rgb({br},{bg},{bb}) is {ratio:.2}:1"),
-                );
+            if let Some(why) = fault(&stop.ops, ring) {
+                found.wrong.insert(stop.id.clone(), why);
             }
         }
     }
