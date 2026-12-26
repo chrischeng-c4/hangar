@@ -284,6 +284,9 @@ pub(crate) struct Sessions {
     control_server: Option<ControlServer>,
     /// Optional connection to a `rustermd` background PTY daemon.
     daemon: Option<DaemonRuntime>,
+    /// Why there is none although a `rustermd` was given: a thread for its
+    /// tabs could not be started.
+    no_threads: Option<std::io::Error>,
     /// Pending inline Auto-Ask notices pushed by `rustermd` awaiting GUI pickup.
     auto_nudge_notices: Arc<Mutex<BTreeMap<SessionId, AutoNudgeNotice>>>,
     /// Finds the Claude session of the daemon-backed tabs.
@@ -529,6 +532,7 @@ impl Sessions {
         // when the window is not woken for them.
         let looking = Arc::<OnceLock<Weak<ScanLoop>>>::default();
         let looked = Arc::clone(&looking);
+        let mut no_threads = None;
         let daemon = daemon_client.and_then(|(client, daemon_pid)| {
             // Another one at the same socket has other tabs with these numbers.
             client.only(daemon_pid);
@@ -541,6 +545,7 @@ impl Sessions {
             let readers = Readers::start(&client, look, move |id| {
                 let _ = read_woken.send(id);
             })
+            .map_err(|error| no_threads = Some(error))
             .ok()?;
             let sub_readers = Arc::clone(&readers);
             let sub_woken = woken.clone();
@@ -574,6 +579,7 @@ impl Sessions {
                 }
                 DaemonPush::Shutdown => {}
             })
+            .map_err(|error| no_threads = Some(error))
             .ok()?;
             let (layout_client, nudge_client) = (Arc::clone(&client), Arc::clone(&client));
             Some(DaemonRuntime {
@@ -647,6 +653,7 @@ impl Sessions {
             font_size: Cell::new(look::FONT_SIZE),
             control_server: None,
             daemon,
+            no_threads,
             auto_nudge_notices,
             claude_scan,
             claude_unread: RefCell::default(),
@@ -677,6 +684,12 @@ impl Sessions {
         self.rush_dirs
             .as_ref()
             .map_or_else(|| PathBuf::from("/dev/null"), |dirs| dirs.daemon.clone())
+    }
+
+    /// Set when the `rustermd` that was given is not connected. A window with
+    /// these tabs must not start shells of its own then (#355).
+    pub(crate) fn no_threads(&self) -> Option<&std::io::Error> {
+        self.no_threads.as_ref()
     }
 
     pub fn is_daemon_connected(&self) -> bool {

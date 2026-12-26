@@ -181,6 +181,8 @@ The questions of the start (is a stop under way, the greeting, the status, the e
 
 **A question that ends with a panic** counts as a `rustermd` that does not answer: nothing is started, and the page offers "Try again". When no thread can be started, the window asks by itself, as it did before.
 
+**A window that cannot start a thread for its tabs** (the readers or the subscription, #355) shows the same page as for a `rustermd` that does not answer, with the error of the system below: it starts no shell beside the ones that run, stores no layout and leaves the file of saved tabs. The log has the cause. The text of the page says "does not answer", which is not exactly it; a text of its own would need a design.
+
 **No late moment.** The wait gives no line in [the record of slow moments](slow-record.md). The thread of the window is free, the window says itself what it waits for, and the reason for a page that follows goes to stderr. The record begins with the window that has the tabs, so the turn in which the page gives way to it is not measured, as the start was not before.
 
 **A window that nobody sees** (#329) is told so from the start: what macOS says during the wait counts for the window with the tabs.
@@ -594,6 +596,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - Nobody sees the window: a tab that prints all the time gets about one screen in a second, its state arrives at once, and the newest screen is there right after the window is seen again (`src/window_transport.rs`, `tests/seen.rs`).
 - A stand-in that takes a subscription and never answers, that answers in pieces, late, or together with the first news, and that ends each subscription (`src/subscription_tests.rs`). A window whose subscription is not answered shows its tabs, and later what they printed meanwhile (`tests/subscription_late.rs`).
 - A `rustermd` that greets the window and then does not answer, or is stopped: nothing is started, no layout is stored, and the next start has the tabs (`tests/start_silent.rs`).
+- A window whose thread for the readers or the subscription cannot be started: the same, and the threads that did start end (`src/start_threads_tests.rs`).
 - `rustermd` does not look for connections while nobody connects, never looks in vain, waits after an error that stays, and a stop ends the loop without the socket file and leaves another `rustermd` at that path alone (`src/daemon_accept_tests.rs`, `tests/daemon_stop.rs`).
 - The first layout is held: the first picture and the text of the shown tab come at once, a new tab starts, and the layout arrives later, also after a connection that ended and at a quit right after the first picture. The window thread asks nothing after the status (`tests/start_held_layout.rs`).
 - The greeting and the status are held, one after the other: the first picture is there within 1 s, it has no text at first and then the page of the wait, and a late answer brings the tabs without a click. No key of the wait reaches a tab, ⌘, opens the settings once, closing works at once, and the thread of the window asks nothing at all. Closed tabs that end late show the page too, and hold nothing (`tests/start_picture.rs`). A restart whose window is closed before it had its tabs has failed (`tests/start_restart.rs`).
