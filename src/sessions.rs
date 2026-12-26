@@ -1212,22 +1212,19 @@ impl Sessions {
 
     /// Closes a shell that arrived for no tab, unless somebody typed into it.
     /// After a lost answer, two starts of one tab can find the same shell.
-    pub(crate) fn close_unused(&self, id: SessionId) {
+    pub(crate) fn close_unused(&self, id: SessionId) -> Option<std::thread::JoinHandle<()>> {
         if self.tabs.borrow().contains_key(&id) || self.parked.borrow().contains_key(&id) {
-            return;
+            return None;
         }
-        let Some(daemon) = &self.daemon else {
-            return;
-        };
-        let client = Arc::clone(&daemon.client);
-        std::thread::spawn(move || {
+        let client = Arc::clone(&self.daemon.as_ref()?.client);
+        Some(std::thread::spawn(move || {
             if client
                 .program_status(id)
                 .is_ok_and(|now| now.user_input_seq == 0)
             {
                 let _ = client.close_session(id);
             }
-        });
+        }))
     }
 
     /// The tab for the answer to an [`Asker`]. An error is shown in the tab.
@@ -1903,6 +1900,10 @@ impl Sessions {
             })
     }
 }
+
+#[cfg(test)]
+#[path = "other_rustermd_tests.rs"]
+mod other_rustermd;
 
 #[cfg(test)]
 mod tests {
