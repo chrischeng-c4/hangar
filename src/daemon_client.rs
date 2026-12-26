@@ -633,9 +633,10 @@ impl DaemonClient {
             Ok(resp) => return Ok(resp),
             Err(err) => err,
         };
-        // The others are as old as the one that failed. A greeting was on a
-        // connection of its own kind and says nothing of them.
-        if !matches!(req, DaemonRequest::Hello { .. }) {
+        // The others are as old as the one that failed. A greeting that only
+        // took too long says nothing of them; one that found the other end
+        // gone does.
+        if !matches!(req, DaemonRequest::Hello { .. }) || closed(&first_err) {
             self.idle().clear();
         }
         // Retry once on transient broken-pipe / reconnect, except for what
@@ -660,7 +661,9 @@ impl DaemonClient {
     /// An idle connection. One that was greeted is for a request that needs
     /// to know who answers, so that it waits for no greeting. The others take
     /// one that was not, or a greeted one while another of these stays. A
-    /// greeting asks who answers now, which an old connection cannot say.
+    /// greeting takes none that was greeted: those stay for the tabs. The one
+    /// it takes may be as old as they are; when `rustermd` is gone it finds
+    /// the end, and [`Self::request`] drops them all.
     fn take_idle(&self, want: Want) -> Option<RpcConn> {
         let mut idle = self.idle();
         if self.only.load(Ordering::Acquire) == 0 {
