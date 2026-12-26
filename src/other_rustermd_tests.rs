@@ -9,7 +9,7 @@ use super::*;
 use crate::daemon::{DaemonServer, DaemonState};
 use crate::home::Alone;
 use crate::tab_input::{Change, Heard, Queue};
-use crate::terminal::SpawnOptions;
+use crate::terminal::{Position, SearchMatch, SpawnOptions};
 
 /// What the test shares with the window.
 struct Other {
@@ -105,6 +105,20 @@ fn sent(live: &Live) {
     assert!(live.transport().flush(end), "the queue of the tab");
 }
 
+fn found() -> SearchMatch {
+    let start = Position { line: 0, column: 0 };
+    let end = Position { line: 0, column: 5 };
+    SearchMatch { start, end }
+}
+
+/// A request that the window did not send, as if its `rustermd` were gone.
+fn kept<T: std::fmt::Debug>(what: &str, answer: std::io::Result<T>) {
+    match answer {
+        Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {}
+        answer => panic!("{what}: {answer:?}"),
+    }
+}
+
 #[test]
 fn a_tab_that_ends_after_its_time_is_not_ended_there() {
     replaced("parked", |other| {
@@ -156,6 +170,22 @@ fn nothing_is_typed_or_changed_there() {
         let lines = other.direct.tail_lines(id, 10).expect("lines").join("\n");
         assert!(!lines.contains("typed"), "{lines}");
         assert!(!lines.contains("control"), "{lines}");
+
+        // Each request of its own, so that none can lose its check unseen.
+        let window = &other.window;
+        kept("write", window.write_user(id, b"typed\r"));
+        kept("control", window.send_control_input(id, "control", true));
+        kept("resize", window.resize(id, 41, 11, 8, 16));
+        kept("scroll", window.scroll(id, 1));
+        kept("to the bottom", window.scroll_to_bottom(id));
+        kept("to a match", window.scroll_to_match(id, "marker", found()));
+        kept("clear", window.clear_scrollback(id));
+        kept("acknowledge", window.acknowledge_status(id));
+        kept("type at a prompt", window.type_at_prompt(id, "line"));
+        kept("close", window.close_session(id));
+        let request = SpawnSessionRequest::from_options("ws".into(), shell(), false);
+        kept("spawn", window.spawn_session(request));
+        assert_eq!(tabs(&other.direct), [id]);
     });
 }
 
@@ -166,6 +196,13 @@ fn nothing_is_read_there() {
         let live = other.sessions.live(other.tab.id).expect("attached");
         let lines = live.transport().tail_lines(5);
         assert_eq!(lines, Vec::<String>::new());
+
+        let (window, id) = (&other.window, other.tab.id);
+        kept("lines", window.tail_lines(id, 5));
+        let SearchMatch { start, end } = found();
+        kept("copy", window.text_between(id, start, end));
+        kept("search", window.search(id, "marker"));
+        kept("prompt", window.prompt(id));
     });
 }
 
