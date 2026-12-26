@@ -1857,6 +1857,23 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// A bound window keeps greeted connections for the requests of its tabs,
+    /// and its other requests use them too instead of a new one each (#378).
+    #[test]
+    fn a_read_reuses_a_greeted_connection() {
+        let path = PathBuf::from(format!("/tmp/rt-pool-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let server = crate::daemon::DaemonServer::start(&path).expect("daemon");
+        let client = DaemonClient::connect(&path).expect("connect");
+        client.only(std::process::id());
+        client.hello(DAEMON_PROTOCOL_VERSION).expect("a second one");
+        assert_eq!(client.idle().len(), 2);
+        client.status().expect("status");
+        assert_eq!(client.idle().len(), 2);
+        server.shutdown();
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn client_handles_unexpected_responses_reconnect_and_transport_fallbacks() {
         let sock = PathBuf::from(format!("/tmp/hg-dc-mock-{}.sock", std::process::id()));
