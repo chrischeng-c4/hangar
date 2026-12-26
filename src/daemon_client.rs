@@ -1881,6 +1881,63 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// The connections that are idle when a `rustermd` goes are as gone as the
+    /// one that a greeting finds so. One greeting notices it, not one for each.
+    #[test]
+    fn a_greeting_that_finds_the_end_drops_all_idle_connections() {
+        use std::io::{BufRead, Write};
+
+        let path = PathBuf::from(format!("/tmp/rt-gone-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let accepted = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+        let all = Arc::clone(&accepted);
+        // Answers each greeting.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                all.lock().unwrap().push(stream.try_clone().expect("clone"));
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().expect("clone");
+                    let mut line = String::new();
+                    let mut requests = BufReader::new(stream);
+                    while requests.read_line(&mut line).is_ok_and(|count| count > 0) {
+                        let hello = DaemonResponse::Hello(HelloInfo {
+                            protocol_version: DAEMON_PROTOCOL_VERSION,
+                            daemon_pid: 7,
+                            session_count: 0,
+                            uptime_secs: 0,
+                        });
+                        let mut answer = serde_json::to_vec(&hello).expect("json");
+                        answer.push(b'\n');
+                        if writer.write_all(&answer).is_err() {
+                            break;
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        let client = DaemonClient::connect(&path).expect("connect");
+        client.only(7);
+        for _ in 0..3 {
+            let conn = RpcConn::connect(&path).expect("another");
+            client.idle().push(conn);
+        }
+        // All of them end, as with a `rustermd` that is gone.
+        while accepted.lock().unwrap().len() < 4 {
+            std::thread::yield_now();
+        }
+        for stream in accepted.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+
+        let greetings = (1..=5)
+            .find(|_| client.hello(DAEMON_PROTOCOL_VERSION).is_ok())
+            .expect("an answer");
+        assert_eq!(greetings, 2);
+        let _ = fs::remove_file(path);
+    }
+
     /// A bound window keeps greeted connections for the requests of its tabs,
     /// and its other requests use them too instead of a new one each (#378).
     #[test]
