@@ -14,6 +14,7 @@ use rusterm::terminal::SpawnOptions;
 use serde_json::{json, Value};
 use support::fake_claude::FakeClaude;
 use support::slow_app::{empty_home, App, ECHO};
+use support::slow_daemon::Cut;
 use support::{sh, PATIENCE};
 use surface_app::Event;
 use surface_platform::Clipboard;
@@ -26,6 +27,7 @@ fn stand_in() {
         return;
     };
     let (mut claude, mut lag, mut gate) = (FakeClaude::default(), 0, None);
+    let (mut deaf, mut paste) = (false, true);
     for part in setup.split(';').filter(|part| !part.is_empty()) {
         match part.split_once('=') {
             Some(("draft", text)) => claude.paste(text),
@@ -35,6 +37,8 @@ fn stand_in() {
             Some(("gate", path)) => gate = Some(PathBuf::from(path)),
             _ if part == "working" => claude.working = true,
             _ if part == "inline" => claude.inline = true,
+            _ if part == "deaf" => deaf = true,
+            _ if part == "no-paste" => paste = false,
             _ => panic!("{part}"),
         }
     }
@@ -42,6 +46,11 @@ fn stand_in() {
     let (send, keys) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = [0; 65536];
+        if deaf {
+            loop {
+                std::thread::park();
+            }
+        }
         while let Ok(n @ 1..) = std::io::stdin().read(&mut bytes) {
             let _ = send.send(bytes[..n].to_vec());
         }
@@ -58,6 +67,9 @@ fn stand_in() {
         if size != (claude.columns, claude.rows) || claude.columns > 0 {
             (claude.columns, claude.rows) = size;
             let _ = out.write_all(claude.screen().as_bytes());
+            if !paste {
+                let _ = out.write_all(b"\x1b[?2004l");
+            }
             let _ = out.flush();
         }
         match keys.recv_timeout(Duration::from_millis(100)) {
@@ -195,15 +207,17 @@ fn a_picture_that_was_pasted_is_a_draft() {
 #[test]
 fn keys_of_the_user_stay_behind_the_message() {
     let mut app = open("keys", &["draft=my draft"]);
-    app.daemon.hold(&["snapshot"], Duration::from_millis(200));
     show(&mut app, 1);
+    let before = app.daemon.asked("write_user", Some(1));
+    // The message stops at its first write until the keys are handed over. A
+    // look is not held: a slow one is a reason to refuse.
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
     let asked = ask(
         &app,
         "tab.send",
         json!({"session_id": 1, "text": "the message"}),
     );
-    // The window has taken the message when it looks at the tab.
-    let before = app.daemon.asked("write_user", Some(1));
+    // The window has taken the message when it types for it.
     let deadline = Instant::now() + PATIENCE;
     while app.daemon.asked("write_user", Some(1)) == before {
         assert!(Instant::now() < deadline, "nothing is typed");
@@ -212,6 +226,7 @@ fn keys_of_the_user_stay_behind_the_message() {
     for letter in [" ", "g", "o", "e", "s"] {
         key(&mut app, letter);
     }
+    app.daemon.release();
     let sent = answer(&mut app, &asked).expect("sent");
     assert_eq!(sent["draft"], "restored", "{sent}");
     until(&app, 1, "the whole draft", |s| {
@@ -419,6 +434,96 @@ fn without_enter_the_text_goes_into_the_box() {
     until(&app, 1, "the draft as a message", |s| {
         s.contains("SENT<my draft and more>")
     });
+}
+
+/// With Enter or without: the box gets the blank and one Backspace, and nothing
+/// of the message.
+#[test]
+fn a_box_that_does_not_react_gets_no_message() {
+    let mut app = open("deaf", &["deaf", "deaf"]);
+    for (id, enter) in [(1, true), (2, false)] {
+        let typed = app.daemon.asked("write_user", Some(id));
+        let params = json!({"session_id": id, "text": "one\ntwo", "enter": enter});
+        let asked = ask(&app, "tab.send", params);
+        let refused = answer(&mut app, &asked).expect_err("not typed");
+        assert!(refused.contains("the message was not typed"), "{refused}");
+        assert_eq!(app.daemon.asked("write_user", Some(id)), typed + 2);
+    }
+}
+
+/// Several lines go into an empty box only when it reacts.
+#[test]
+fn without_enter_several_lines_need_a_box_that_reacts() {
+    let setups = [
+        "deaf",
+        "",
+        "draft=my draft",
+        "no-paste",
+        "no-paste;draft=my draft",
+    ];
+    let mut app = open("lines", &setups);
+    let lines = |app: &mut App, id: u64| {
+        let params = json!({"session_id": id, "text": "one\ntwo", "enter": false});
+        let asked = ask(app, "tab.send", params);
+        answer(app, &asked)
+    };
+    let refused = lines(&mut app, 1).expect_err("not typed");
+    assert!(refused.contains("the message was not typed"), "{refused}");
+    assert_eq!(lines(&mut app, 2).expect("typed")["sent"], true);
+    assert_eq!(lines(&mut app, 3).expect("typed")["sent"], true);
+    until(&app, 2, "the lines", |s| s.contains("❯ one\n  two"));
+    until(&app, 3, "the longer draft", |s| {
+        s.contains("❯ my draftone\n  two")
+    });
+    assert!(!screen(&app, 2).contains("SENT<"));
+    // Without bracketed paste the box counts as not readable.
+    for id in [4, 5] {
+        let refused = lines(&mut app, id).expect_err("not typed");
+        assert!(refused.contains("cannot be read"), "{refused}");
+        assert!(!screen(&app, id).contains("two"), "{}", screen(&app, id));
+    }
+}
+
+/// What a look says is old when it took longer than 200 ms.
+#[test]
+fn a_message_waits_until_the_looks_are_fast_enough() {
+    let mut app = open("slow", &[""]);
+    app.daemon.hold(&["snapshot"], Duration::from_millis(300));
+    let before = app.daemon.asked("snapshot", Some(1));
+    let typed = app.daemon.asked("write_user", Some(1));
+    let message = json!({"session_id": 1, "text": "the message"});
+    let asked = ask(&app, "tab.send", message);
+    let deadline = Instant::now() + PATIENCE;
+    // One try has five looks.
+    while app.daemon.asked("snapshot", Some(1)) < before + 7 {
+        assert!(Instant::now() < deadline, "no second try");
+        app.harness.take_wake(Duration::from_millis(5));
+    }
+    assert_eq!(app.daemon.asked("write_user", Some(1)), typed);
+    app.daemon.release();
+    assert_eq!(answer(&mut app, &asked).expect("sent")["sent"], true);
+    until(&app, 1, "the message", |s| s.contains("SENT<the message>"));
+}
+
+/// A text that did not arrive needs a new look before it is typed again, so it
+/// is not repeated. One that did arrive goes on.
+#[test]
+fn a_message_is_not_typed_again_when_the_connection_breaks() {
+    let mut app = open("cut", &["", ""]);
+    for (id, when) in [(1, Cut::Before), (2, Cut::After)] {
+        app.daemon.cut("write_user", when);
+        let message = json!({"session_id": id, "text": "the message"});
+        let asked = ask(&app, "tab.send", message);
+        let answer = answer(&mut app, &asked);
+        if id == 1 {
+            let why = answer.expect_err("not repeated");
+            assert!(why.contains("the connection was lost"), "{why}");
+            assert!(!screen(&app, id).contains("the message"));
+        } else {
+            assert_eq!(answer.expect("sent")["sent"], true);
+            until(&app, id, "the message", |s| s.contains("SENT<the message>"));
+        }
+    }
 }
 
 #[test]

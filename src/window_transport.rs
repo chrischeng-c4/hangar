@@ -1092,6 +1092,7 @@ mod subscription_tests;
 mod tests {
     use super::*;
     use crate::daemon::{DaemonServer, SpawnSessionRequest};
+    use crate::deliver::Met;
     use crate::seen::Seen;
     use crate::terminal::SpawnOptions;
 
@@ -1583,6 +1584,7 @@ mod tests {
             call: Default::default(),
             came: Instant::now(),
             whom: Default::default(),
+            met: Default::default(),
         }
     }
 
@@ -1629,8 +1631,14 @@ mod tests {
     /// The window hears of a program a little later than rustermd.
     #[test]
     fn a_message_for_a_program_that_the_window_does_not_know_yet_is_handed_back() {
-        for reports in [true, false] {
-            let (server, client, _readers, tab) = attached(&format!("late-{reports}"));
+        // One that asks something is the one that the message has met.
+        for (state, met) in [
+            (Some("idle"), None),
+            (Some("blocked"), Some("codex")),
+            (None, None),
+        ] {
+            let reports = state.is_some();
+            let (server, client, _readers, tab) = attached(&format!("late-{state:?}"));
             let id = tab.id;
             let tab: Arc<dyn SessionTransport> = Arc::new(tab);
             let live = crate::live::Live::from_transport(
@@ -1649,9 +1657,9 @@ mod tests {
             let (_, fate) = live
                 .send_control_input("hello", true, false, &call)
                 .unwrap();
-            if reports {
-                let line = b"\x1b]7501;app=codex:state=idle\x07\r";
-                client.write_user(id, line).unwrap();
+            if let Some(state) = state {
+                let line = format!("\x1b]7501;app=codex:state={state}\x07\r");
+                client.write_user(id, line.as_bytes()).unwrap();
                 let end = Instant::now() + Duration::from_secs(20);
                 while client.program_status(id).unwrap().status.is_none() {
                     assert!(Instant::now() < end, "no report");
@@ -1660,7 +1668,11 @@ mod tests {
             }
             drop(go);
             let fate = fate.recv_timeout(Duration::from_secs(20)).unwrap();
-            assert_eq!(fate == crate::live::Fate::HandedBack, reports);
+            let handed_back = match &fate {
+                crate::live::Fate::HandedBack(by) => Some(by.get().map(String::as_str)),
+                _ => None,
+            };
+            assert_eq!(handed_back, reports.then_some(met));
             assert!(tab.flush(Instant::now() + Duration::from_secs(20)));
             let count = client.program_status(id).unwrap().user_input_seq;
             assert_eq!(
@@ -1670,6 +1682,52 @@ mod tests {
             );
             server.shutdown();
         }
+    }
+
+    /// One message for several tabs: each has its own program.
+    #[test]
+    fn each_tab_remembers_the_program_of_a_message_on_its_own() {
+        let message = message("hello".into());
+        let finish = |to: &Arc<dyn SessionTransport>, met: Met| {
+            let (tell, fate) = std::sync::mpsc::channel();
+            tell.send(crate::live::Fate::HandedBack(met)).unwrap();
+            let (to, fate) = (Arc::clone(to), Some(fate));
+            let post = crate::Post { to, bytes: 0, fate };
+            post.finish(&message).unwrap().unwrap()
+        };
+        let (server, direct, _readers, tab) = attached("met");
+        let id = tab.id;
+        let typed = || direct.program_status(id).unwrap().user_input_seq;
+        let tab: Arc<dyn SessionTransport> = Arc::new(tab);
+        // This tab showed Claude Code when the window looked at it.
+        let met = Met::default();
+        met.set("claude-code".into()).unwrap();
+        let why = finish(&tab, met).reason().unwrap();
+        assert!(why.contains("the program has ended"), "{why}");
+        assert_eq!(typed(), 0);
+
+        // This one meets its program while the message waits.
+        let (other, client, _readers, agent) = attached("met-later");
+        let codex = agent.id;
+        let agent: Arc<dyn SessionTransport> = Arc::new(agent);
+        client
+            .write_user(codex, b"\x1b]7501;app=codex:state=idle\x07\r")
+            .unwrap();
+        let reported = || client.program_status(codex).unwrap().status.is_some();
+        until("report", reported);
+        agent.write_user(b"half").unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(400));
+                agent.write_user(b"\r").unwrap();
+            });
+            assert!(matches!(finish(&agent, Met::default()), Answer::Sent(_)));
+        });
+        // For the first one a new message has met nothing.
+        assert!(matches!(finish(&tab, Met::default()), Answer::Sent(_)));
+        assert_eq!(typed(), 2, "the text and Enter");
+        server.shutdown();
+        other.shutdown();
     }
 
     /// The same with the check of the window itself.

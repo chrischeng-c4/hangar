@@ -279,6 +279,7 @@ This queue also corrects three faults that `main` has today:
 - No answer yet: go on waiting on the same connection. It is not sent again.
 - The request could not be written completely: `rustermd` does not carry out a line without its end, so it is sent again on a new connection.
 - The connection ended after the request: it is not known whether it arrived. `rustermd` counts the writes of a tab (`user_input_seq`). The writer asks for the count on a new connection. Unchanged: it is sent again. Higher by exactly this write: it arrived. Anything else is not known, because another client, an older window or `rustermd` itself may have written too.
+- A write of a message for an agent ([message-and-draft.md](message-and-draft.md)) is not repeated either way: it was typed because of a look, and that look is old by then. The sender hears that nobody knows.
 - When it is not known whether it arrived, the write is not repeated and counts as failed. A key that is missing can be typed again; a command that ran twice cannot be taken back.
 - After a write that failed, the input that waits behind it is dropped, whatever the reason was. Otherwise a command that lost a part would run with the Enter behind it. Sizes, scrolling and Clear stay. The same holds when the connection ends during a scroll, a size or a Clear.
 - The questions for the screen and the status before a paste change nothing, so they are asked once more on a new connection.

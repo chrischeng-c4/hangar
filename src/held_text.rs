@@ -443,6 +443,7 @@ impl Rusterm {
             call: control::Call::default(),
             came: Instant::now(),
             whom,
+            met: deliver::Met::default(),
         };
         awaits.into = Some((into, message.call.clone()));
         let before = awaits.before.replace(message.call.clone());
