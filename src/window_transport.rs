@@ -440,7 +440,7 @@ impl Listener {
         let shared = Arc::<Listening>::default();
         let (listening, client) = (Arc::clone(&shared), Arc::clone(client));
         let readers = Arc::clone(&readers.shared);
-        crate::threads::start("rustermd-sub", move || {
+        crate::threads::start(concat!(crate::names::daemon!(), "-sub"), move || {
             while let Some(mut subscription) = listening.subscribe(&client, &readers, pid, limit) {
                 let since = Instant::now();
                 if subscription.hear(&on_push) {
