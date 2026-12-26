@@ -140,6 +140,7 @@ mod tab_id;
 mod tab_input;
 mod telemetry_view;
 pub mod terminal;
+mod threads;
 pub mod transport;
 mod tty;
 mod typed_ahead;
@@ -8277,6 +8278,10 @@ fn rpc_tab_send(
         Ok(sent)
     })))
 }
+
+#[cfg(test)]
+#[path = "start_threads_tests.rs"]
+mod start_threads_tests;
 
 #[cfg(test)]
 mod tests {
