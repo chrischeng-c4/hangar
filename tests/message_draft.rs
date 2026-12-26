@@ -207,16 +207,17 @@ fn a_picture_that_was_pasted_is_a_draft() {
 #[test]
 fn keys_of_the_user_stay_behind_the_message() {
     let mut app = open("keys", &["draft=my draft"]);
-    // Rusterm does not type after a look that took longer than 200 ms.
-    app.daemon.hold(&["snapshot"], Duration::from_millis(60));
     show(&mut app, 1);
+    let before = app.daemon.asked("write_user", Some(1));
+    // The message stops at its first write until the keys are handed over. A
+    // look is not held: a slow one is a reason to refuse.
+    app.daemon.hold(&["write_user"], Duration::from_secs(60));
     let asked = ask(
         &app,
         "tab.send",
         json!({"session_id": 1, "text": "the message"}),
     );
-    // The window has taken the message when it looks at the tab.
-    let before = app.daemon.asked("write_user", Some(1));
+    // The window has taken the message when it types for it.
     let deadline = Instant::now() + PATIENCE;
     while app.daemon.asked("write_user", Some(1)) == before {
         assert!(Instant::now() < deadline, "nothing is typed");
@@ -225,6 +226,7 @@ fn keys_of_the_user_stay_behind_the_message() {
     for letter in [" ", "g", "o", "e", "s"] {
         key(&mut app, letter);
     }
+    app.daemon.release();
     let sent = answer(&mut app, &asked).expect("sent");
     assert_eq!(sent["draft"], "restored", "{sent}");
     until(&app, 1, "the whole draft", |s| {

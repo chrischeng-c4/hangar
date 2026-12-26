@@ -512,8 +512,17 @@ fn an_old_screen_of_a_tab_shows_none_until_the_current_one_is_there() {
     });
     app.second_tab();
     app.settle();
-    app.print(0, "more");
+    // Before the output, so that the window cannot read the current screen.
     app.daemon.hold(&["snapshot"], Duration::from_secs(60));
+    let heard = app.daemon.asked("program_status", Some(0));
+    app.print(0, "more");
+    // The screen is old only when the window has heard of the output. It asks
+    // for the state of a hidden tab then.
+    let deadline = Instant::now() + PATIENCE;
+    while app.daemon.asked("program_status", Some(0)) == heard {
+        assert!(Instant::now() < deadline, "the window has not heard of it");
+        app.serve(Duration::from_millis(5));
+    }
     command(&mut app.harness, "[", true);
     assert!(slow_app::grid(&app.harness, 0).contains("example.com/old"));
     app_over(&mut app, 0, 10, 1, COMMAND);
