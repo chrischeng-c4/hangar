@@ -326,6 +326,8 @@ struct Course {
     drops: u64,
     /// The bytes of the change that did not arrive.
     left: usize,
+    /// A write needs a new look before it is repeated, so it is not.
+    once: bool,
 }
 
 impl Shared {
@@ -389,6 +391,7 @@ impl Shared {
             let bytes = change.bytes();
             let (moves, input) = (change.moves(), change.is_input());
             course.left = if input { bytes } else { 0 };
+            course.once = matches!(change, Change::Message { .. });
             let (sent, typed) = self.carry_out(change, &mut course);
             let dropped = {
                 let mut waiting = lock(&self.waiting);
@@ -651,10 +654,13 @@ impl Shared {
             // what rustermd got of it is carried out by now.
             if crate::window_transport::daemon_gone(error) {
                 match count() {
-                    Ok(now) if now == before => sent = self.send(&request, course),
+                    Ok(now) if now == before && !course.once => {
+                        sent = self.send(&request, course);
+                    }
                     Ok(now) if now == before + 1 => sent = Ok(()),
-                    // Another client typed too: nobody knows, and a key that
-                    // is missing is better than a command that runs twice.
+                    // A message is over then. Or another client typed too:
+                    // nobody knows, and a key that is missing is better than a
+                    // command that runs twice.
                     Ok(_) => sent = Err(io::ErrorKind::Other.into()),
                     Err(_) => {}
                 }

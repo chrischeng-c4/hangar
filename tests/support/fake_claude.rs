@@ -139,7 +139,7 @@ impl FakeClaude {
             text = &text[1..];
         }
         if lines < 5 && text.chars().count() < 800 {
-            self.text.push_str(text);
+            self.insert(text);
             return;
         }
         let number = self.pastes.len() + 1;
@@ -147,8 +147,16 @@ impl FakeClaude {
             1 => format!("[Pasted text #{number}]"),
             _ => format!("[Pasted text #{number} +{} lines]", lines - 1),
         };
-        self.text.push_str(&sign);
+        self.insert(&sign);
         self.pastes.push((sign, text.to_owned()));
+    }
+
+    /// At the cursor.
+    fn insert(&mut self, text: &str) {
+        let before = self.text.chars().count() - self.back;
+        let at = self.text.char_indices().nth(before);
+        let at = at.map_or(self.text.len(), |(at, _)| at);
+        self.text.insert_str(at, text);
     }
 
     pub fn key(&mut self, bytes: &[u8]) {
@@ -201,7 +209,8 @@ impl FakeClaude {
             '\x13' => {
                 self.stash_keys += 1;
                 if self.other_ctrl_s {
-                } else if self.text.is_empty() && !self.shell {
+                    // Blanks are not put aside (looked at in 2.1.358).
+                } else if self.text.trim().is_empty() && !self.shell {
                     if let Some((text, shell)) = self.stash.take() {
                         (self.text, self.shell) = (text, shell);
                     }
@@ -226,6 +235,10 @@ impl FakeClaude {
                         (self.text, self.shell) = (text, shell);
                     }
                 }
+            }
+            // There it only moves the cursor (looked at in 2.1.358).
+            '\x7f' if self.normal_mode => {
+                self.back = (self.back + 1).min(self.text.chars().count());
             }
             '\x7f' => {
                 self.text.pop();
