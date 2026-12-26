@@ -361,7 +361,9 @@ fn line(dot: Color, words: &str) -> V {
 
 fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
     View::new(
-        Node::new(Role::Button, label).id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             Style::row()
                 .height(Length::Px(36.))
                 .radius(18.)
@@ -369,7 +371,8 @@ fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
                 .background(fill)
                 .foreground(ink)
                 .state_layer(ink),
-        ),
+        )
+        .id(id),
     )
     .children([pad(18.), medium(label, 12., ink), pad(18.)])
     .cursor(CursorStyle::Pointer)
@@ -379,13 +382,16 @@ fn pill(id: &str, label: &str, fill: Color, ink: Color, press: Action) -> V {
 /// A button that cannot be pressed now.
 fn greyed(id: &str, label: &str) -> V {
     View::new(
-        Node::new(Role::Button, label).id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             Style::row()
                 .height(Length::Px(36.))
                 .radius(18.)
                 .align(Align::Center)
                 .background(SURFACE_HIGH),
-        ),
+        )
+        .id(id),
     )
     .children([pad(18.), medium(label, 12., ON_SURFACE_VARIANT), pad(18.)])
 }

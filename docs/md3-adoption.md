@@ -25,6 +25,14 @@ Rusterm's shared Material theme (`dialog::theme()` / `DesktopTheme`) configures 
 - **State layers:** Hover `8%`, Focus `10%`, Pressed `10%` (paired with Expressive corner shape morphing), Disabled `38%` ink / `12%` container.
 - **Strict `:focus-visible` ring:** `3px` secondary focus ring with `2px` offset renders **only** during keyboard navigation (`Tab` / arrow keys). Clicking a control with the mouse triggers press feedback and corner morphing without leaving a sticky focus outline on release.
 
+### The color of the focus ring
+
+All rings have the Secondary color of the theme (`colors.secondary`, `#38bdf8`), but for the light ones below. Surface gives it to its own components. For the controls that Rusterm draws itself, one function in `src/look.rs` gives it: `look::focusable` makes the node. Without a ring color Surface takes the foreground of a node, which by default is nearly black (#390). The same function shows the ring for the keyboard only, so a press of the mouse leaves none, also in a text field, where the cursor shows the place. The text fields of Surface keep their outline after a press, as Material has it.
+
+The ring of such a control is inside it. On a fill that the Secondary color has less than 3:1 against (the Secondary color itself, the error color), the ring has the light color of text, `ON_SURFACE`. Such a ring is told from what is around the button, not from its fill. `look::focusable` decides this from the fill; no control says it for itself. This is a trade: inside, the light ring has only 1.73:1 against the blue fill and 1.37:1 against the red one. A dark ring has the contrast inside, but none outside, and looks like a smaller button. The outline against the dialog is clear to see, so the light ring stays.
+
+`tests/focus_ring.rs` finds the controls on the screens that it opens, with Tab and the arrow keys, and reads the display list. Each ring needs at least 3:1 against what is painted just outside it, and a ring in the Secondary color also against what is just inside it. It presses the mouse on each control that Rusterm draws, without letting go, and expects no ring until the next key. It does not press the components of Surface; a button of Surface, such as `Browse…`, can show its ring after a press, as before. It also reads the text of `src` for screens that it does not open: it fails for a `Node::new` outside `src/look.rs` unless the role is written there as one that takes no focus, and for a `tab_index` that takes the focus and has a ring. That check does not see what Surface and Weave make for Rusterm, or a node that is made some other way than with `Node::new`. The terminal has no ring: its cursor shows the focus. The sort bar of the list of all tabs is not reached by any key, so the test leaves it out.
+
 ---
 
 ## 2. Migrated UI Controls

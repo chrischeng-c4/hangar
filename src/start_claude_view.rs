@@ -127,14 +127,15 @@ fn name_field(app: &Rusterm, session: &Session, shown: &str, state: Shared) -> V
     let chord = app.shell_panel.chord_in_field.clone();
     let tab = session.tab_id.clone();
     let field = View::new(
-        Node::new(Role::TextInput, "Session name")
-            .id("inspector-session-name")
-            .text(shown)
-            .styled(
-                type_style(12., ON_SURFACE, UI_FONT_FAMILY)
-                    .height(Length::Px(24.))
-                    .grow(1.),
-            ),
+        crate::look::focusable(
+            Role::TextInput,
+            "Session name",
+            type_style(12., ON_SURFACE, UI_FONT_FAMILY)
+                .height(Length::Px(24.))
+                .grow(1.),
+        )
+        .id("inspector-session-name")
+        .text(shown),
     )
     .on_key(move |press: &KeyPress| {
         // The press goes on to the field. Only the shortcut steps aside.
@@ -258,20 +259,21 @@ fn start(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
         (OUTLINE, ON_SURFACE_VARIANT)
     };
     let button = V::new(
-        Node::new(Role::Button, accessible("Start Claude", off))
-            .id("inspector-start-claude")
-            .disabled(off.is_some())
-            .styled(
-                Style::row()
-                    .height(Length::Px(40.))
-                    .radius(20.)
-                    .gap(8.)
-                    .align(Align::Center)
-                    .justify(Align::Center)
-                    .background(fill)
-                    .foreground(color)
-                    .state_layer(color),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            accessible("Start Claude", off),
+            Style::row()
+                .height(Length::Px(40.))
+                .radius(20.)
+                .gap(8.)
+                .align(Align::Center)
+                .justify(Align::Center)
+                .background(fill)
+                .foreground(color)
+                .state_layer(color),
+        )
+        .id("inspector-start-claude")
+        .disabled(off.is_some()),
     )
     .children([
         symbol("inspector-start-icon", MaterialSymbol::PlayArrow, color),
@@ -351,29 +353,30 @@ fn recent(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Option<V>
             ON_SURFACE_VARIANT
         };
         let button = V::new(
-            Node::new(Role::Button, accessible(&format!("Resume {title}"), off))
-                .id(format!("inspector-resume-{index}"))
-                .disabled(off.is_some())
-                .styled(
-                    Style::row()
-                        .height(Length::Px(28.))
-                        .radius(14.)
-                        .padding_edges(Edges {
-                            left: 12.,
-                            right: 12.,
-                            top: 0.,
-                            bottom: 0.,
-                        })
-                        .shrink(0.)
-                        .align(Align::Center)
-                        .background(if off.is_none() {
-                            SECONDARY_CONTAINER
-                        } else {
-                            SURFACE_HIGH
-                        })
-                        .foreground(color)
-                        .state_layer(color),
-                ),
+            crate::look::focusable(
+                Role::Button,
+                accessible(&format!("Resume {title}"), off),
+                Style::row()
+                    .height(Length::Px(28.))
+                    .radius(14.)
+                    .padding_edges(Edges {
+                        left: 12.,
+                        right: 12.,
+                        top: 0.,
+                        bottom: 0.,
+                    })
+                    .shrink(0.)
+                    .align(Align::Center)
+                    .background(if off.is_none() {
+                        SECONDARY_CONTAINER
+                    } else {
+                        SURFACE_HIGH
+                    })
+                    .foreground(color)
+                    .state_layer(color),
+            )
+            .id(format!("inspector-resume-{index}"))
+            .disabled(off.is_some()),
         )
         .children([medium("Resume", 12., color)]);
         let button = resuming(button, off.is_some(), id, session, state, ui);

@@ -283,10 +283,13 @@ fn page_tab(id: &str, name: &str, open: bool, press: Action) -> V {
         [],
     );
     V::new(
-        Node::new(Role::Tab, name)
-            .id(id)
-            .selected(open)
-            .styled(Style::column().gap(6.).state_layer(ON_SURFACE)),
+        crate::look::focusable(
+            Role::Tab,
+            name,
+            Style::column().gap(6.).state_layer(ON_SURFACE),
+        )
+        .id(id)
+        .selected(open),
     )
     .children([words, underline])
     .cursor(surface_app::CursorStyle::Pointer)

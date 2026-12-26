@@ -236,12 +236,11 @@ pub(crate) fn field_view(sessions: &Rc<Sessions>, tab_id: &str) -> V {
         .width(Length::Px(1.))
         .height(Length::Px(16.))
         .foreground(Color(0, 0, 0, 0));
-    let field = Node::new(Role::TextInput, "Terminal input")
+    let field = crate::look::focusable(Role::TextInput, "Terminal input", style)
         .id(FIELD)
         .text("")
         .focus_color(Color(0, 0, 0, 0))
-        .text_input_caret_color(Color(0, 0, 0, 0))
-        .styled(style);
+        .text_input_caret_color(Color(0, 0, 0, 0));
     let (keys, key_tab) = (Rc::clone(sessions), tab_id.to_owned());
     let (text, text_tab) = (Rc::clone(sessions), tab_id.to_owned());
     View::new(field)

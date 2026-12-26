@@ -289,7 +289,9 @@ pub(crate) fn button(id: &str, label: &str, tint: Color, press: Action) -> V {
         (SECONDARY_CONTAINER, tint)
     };
     View::new(
-        Node::new(Role::Button, label).id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             Style::row()
                 .height(Length::Px(30.))
                 .radius(15.)
@@ -297,7 +299,8 @@ pub(crate) fn button(id: &str, label: &str, tint: Color, press: Action) -> V {
                 .background(fill)
                 .foreground(fg)
                 .state_layer(fg),
-        ),
+        )
+        .id(id),
     )
     .children([pad(11.), medium(label, 12., fg), pad(11.)])
     .cursor(CursorStyle::Pointer)
@@ -306,7 +309,9 @@ pub(crate) fn button(id: &str, label: &str, tint: Color, press: Action) -> V {
 
 fn item(id: &str, label: &str, selected: bool, children: Vec<V>, press: Action) -> V {
     View::new(
-        Node::new(Role::Button, label).id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             Style::row()
                 .radius(9.)
                 .padding(8.)
@@ -319,7 +324,8 @@ fn item(id: &str, label: &str, selected: bool, children: Vec<V>, press: Action) 
                     SURFACE_HIGH
                 })
                 .state_layer(ON_SURFACE),
-        ),
+        )
+        .id(id),
     )
     .children(children)
     .cursor(CursorStyle::Pointer)

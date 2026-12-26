@@ -468,9 +468,8 @@ pub(crate) fn quick_tab_picker(
         let ui = ui.clone();
         let path = item.path.clone();
         let existing = (open.number, open.not_started);
-        let row = Node::new(Role::Button, &item.label)
-            .id(quick_tabs::row_id(item))
-            .styled(style);
+        let row =
+            crate::look::focusable(Role::Button, &item.label, style).id(quick_tabs::row_id(item));
         View::new(row)
             .children(children)
             .cursor(CursorStyle::Pointer)
@@ -642,10 +641,9 @@ fn list(form: &Form, state: Shared, ui: &Ui) -> V {
         let ui = ui.clone();
         let path = folder.path.clone();
         // Not a Tab stop: Tab goes from the field to the next one.
-        let row = Node::new(Role::Button, &folder.path)
+        let row = crate::look::focusable(Role::Button, &folder.path, style)
             .id(format!("folder-row-{index}"))
-            .tab_index(-1)
-            .styled(style);
+            .tab_index(-1);
         View::new(row)
             .children(children)
             .cursor(CursorStyle::Pointer)
@@ -748,48 +746,53 @@ pub(crate) fn quit_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
     );
 
     let cancel_btn = View::new(
-        Node::new(Role::Button, "取消").id("quit-cancel").styled(
+        crate::look::focusable(
+            Role::Button,
+            "取消",
             Style::row()
                 .height(Length::Px(36.))
                 .radius(18.)
                 .align(Align::Center)
                 .foreground(ON_SURFACE_VARIANT)
                 .state_layer(ON_SURFACE),
-        ),
+        )
+        .id("quit-cancel"),
     )
     .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
     .cursor(CursorStyle::Pointer)
     .on_press(cancel_action());
 
     let stop_btn = View::new(
-        Node::new(Role::Button, "全部停止並離開")
-            .id("quit-stop-all")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .border(1., ERROR)
-                    .foreground(ERROR)
-                    .state_layer(ERROR),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "全部停止並離開",
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .border(1., ERROR)
+                .foreground(ERROR)
+                .state_layer(ERROR),
+        )
+        .id("quit-stop-all"),
     )
     .children([pad(14.), medium("全部停止並離開", 13., ERROR), pad(14.)])
     .cursor(CursorStyle::Pointer)
     .on_press(stop_action);
 
     let detach_btn = View::new(
-        Node::new(Role::Button, "僅關閉視窗（保留 Sessions）")
-            .id("quit-detach")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .background(PRIMARY)
-                    .foreground(SURFACE_LOWEST)
-                    .state_layer(SURFACE_LOWEST),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "僅關閉視窗（保留 Sessions）",
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(PRIMARY)
+                .foreground(SURFACE_LOWEST)
+                .state_layer(SURFACE_LOWEST),
+        )
+        .id("quit-detach"),
     )
     .children([
         pad(16.),
@@ -834,18 +837,19 @@ pub(crate) fn quit_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         ON_SURFACE_VARIANT,
     );
     let restart_btn = View::new(
-        Node::new(Role::Button, concat!("重新啟動 ", crate::names::app!()))
-            .id("quit-restart")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .justify(Align::Center)
-                    .background(PRIMARY_CONTAINER)
-                    .foreground(ON_SECONDARY_CONTAINER)
-                    .state_layer(ON_SECONDARY_CONTAINER),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            concat!("重新啟動 ", crate::names::app!()),
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .justify(Align::Center)
+                .background(PRIMARY_CONTAINER)
+                .foreground(ON_SECONDARY_CONTAINER)
+                .state_layer(ON_SECONDARY_CONTAINER),
+        )
+        .id("quit-restart"),
     )
     .children([
         pad(16.),
@@ -1092,47 +1096,50 @@ pub(crate) fn app_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
         },
     );
     let close_btn = View::new(
-        Node::new(Role::Button, "Close")
-            .id("app-settings-close")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .background(PRIMARY)
-                    .foreground(SURFACE_LOWEST)
-                    .state_layer(SURFACE_LOWEST),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "Close",
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(PRIMARY)
+                .foreground(SURFACE_LOWEST)
+                .state_layer(SURFACE_LOWEST),
+        )
+        .id("app-settings-close"),
     )
     .children([pad(18.), medium("Close", 13., SURFACE_LOWEST), pad(18.)])
     .cursor(CursorStyle::Pointer)
     .on_press(close());
     let profiles = View::new(
-        Node::new(Role::Button, "Agent profiles")
-            .id("app-agent-profiles")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .background(SURFACE_HIGH)
-                    .state_layer(ON_SURFACE),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "Agent profiles",
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(SURFACE_HIGH)
+                .state_layer(ON_SURFACE),
+        )
+        .id("app-agent-profiles"),
     )
     .children([pad(14.), medium("Agent profiles", 13., PRIMARY), pad(14.)])
     .cursor(CursorStyle::Pointer)
     .on_press(crate::hive_view::open(state, true));
     let restart_settings = View::new(
-        Node::new(Role::Button, concat!("Restart ", crate::names::app!()))
-            .id("app-restart")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .background(SURFACE_HIGH)
-                    .state_layer(ON_SURFACE),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            concat!("Restart ", crate::names::app!()),
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(SURFACE_HIGH)
+                .state_layer(ON_SURFACE),
+        )
+        .id("app-restart"),
     )
     .children([
         pad(14.),
@@ -1280,17 +1287,18 @@ pub(crate) fn tab_settings_dialog(app: &Rusterm, state: Shared, ui: &Ui) -> Opti
     );
 
     let close_btn = View::new(
-        Node::new(Role::Button, "Close")
-            .id("tab-settings-close")
-            .styled(
-                Style::row()
-                    .height(Length::Px(36.))
-                    .radius(18.)
-                    .align(Align::Center)
-                    .background(PRIMARY)
-                    .foreground(SURFACE_LOWEST)
-                    .state_layer(SURFACE_LOWEST),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "Close",
+            Style::row()
+                .height(Length::Px(36.))
+                .radius(18.)
+                .align(Align::Center)
+                .background(PRIMARY)
+                .foreground(SURFACE_LOWEST)
+                .state_layer(SURFACE_LOWEST),
+        )
+        .id("tab-settings-close"),
     )
     .children([pad(18.), medium("Close", 13., SURFACE_LOWEST), pad(18.)])
     .cursor(CursorStyle::Pointer)
@@ -1368,13 +1376,16 @@ pub(crate) fn update_notice(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> 
         set_state.update(|h| h.update_build = None);
     });
     let later_btn = View::new(
-        Node::new(Role::Button, "Later").id("update-later").styled(
+        crate::look::focusable(
+            Role::Button,
+            "Later",
             Style::row()
                 .height(Length::Px(30.))
                 .radius(15.)
                 .align(Align::Center)
                 .state_layer(ON_SURFACE),
-        ),
+        )
+        .id("update-later"),
     )
     .children([pad(12.), medium("Later", 13., ON_SURFACE), pad(12.)])
     .cursor(CursorStyle::Pointer)
@@ -1396,14 +1407,17 @@ pub(crate) fn update_notice(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> 
         _ => restart_press(state, ui),
     };
     let restart_btn = View::new(
-        Node::new(Role::Button, label).id("update-restart").styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             Style::row()
                 .height(Length::Px(30.))
                 .radius(15.)
                 .align(Align::Center)
                 .background(fill)
                 .state_layer(ink),
-        ),
+        )
+        .id("update-restart"),
     )
     .children([pad(12.), medium(label, 13., ink), pad(12.)])
     .cursor(CursorStyle::Pointer)
@@ -1461,15 +1475,16 @@ pub(crate) fn restart_error(app: &Rusterm, state: Shared) -> Option<V> {
     let reason = app.restart_error.clone()?;
     let (_, set_state) = state;
     let dismiss = View::new(
-        Node::new(Role::Button, "Dismiss")
-            .id("restart-error-dismiss")
-            .styled(
-                Style::row()
-                    .height(Length::Px(30.))
-                    .radius(15.)
-                    .align(Align::Center)
-                    .state_layer(ON_SURFACE),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "Dismiss",
+            Style::row()
+                .height(Length::Px(30.))
+                .radius(15.)
+                .align(Align::Center)
+                .state_layer(ON_SURFACE),
+        )
+        .id("restart-error-dismiss"),
     )
     .children([pad(12.), medium("Dismiss", 13., ON_SURFACE), pad(12.)])
     .cursor(CursorStyle::Pointer)
@@ -1544,14 +1559,17 @@ fn stop_button(id: &str, label: &str, press: Option<weave_desktop::Action>) -> V
         (SURFACE_HIGH, ON_SURFACE_VARIANT)
     };
     let button = View::new(
-        Node::new(Role::Button, label).id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             Style::row()
                 .height(Length::Px(36.))
                 .radius(18.)
                 .align(Align::Center)
                 .background(fill)
                 .state_layer(ink),
-        ),
+        )
+        .id(id),
     )
     .children([pad(16.), medium(label, 13., ink), pad(16.)]);
     match press {
@@ -1562,13 +1580,16 @@ fn stop_button(id: &str, label: &str, press: Option<weave_desktop::Action>) -> V
 
 fn cancel_button(id: &str, press: weave_desktop::Action) -> V {
     View::new(
-        Node::new(Role::Button, "取消").id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            "取消",
             Style::row()
                 .height(Length::Px(36.))
                 .radius(18.)
                 .align(Align::Center)
                 .state_layer(ON_SURFACE),
-        ),
+        )
+        .id(id),
     )
     .children([pad(14.), medium("取消", 13., ON_SURFACE_VARIANT), pad(14.)])
     .cursor(CursorStyle::Pointer)

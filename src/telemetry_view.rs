@@ -56,7 +56,7 @@ fn medium(content: &str, size: f32, color: Color) -> V {
 }
 
 fn control(id: &str, name: &str, style: Style, children: impl IntoIterator<Item = V>) -> V {
-    View::new(Node::new(Role::Button, name).id(id).styled(style))
+    View::new(crate::look::focusable(Role::Button, name, style).id(id))
         .children(children)
         .cursor(CursorStyle::Pointer)
 }
