@@ -42,11 +42,15 @@ fn ring(style: &Style) -> Color {
     }
 }
 
-/// A node that takes the keyboard focus. Rusterm makes each one here, which
-/// gives all rings their color.
+/// A node that takes the keyboard focus. Rusterm makes its own here, which
+/// gives their rings the color, and shows them for the keyboard only: a press
+/// of the mouse leaves none.
 pub(crate) fn focusable(role: Role, name: impl Into<String>, style: Style) -> Node {
     let color = ring(&style);
-    Node::new(role, name).styled(style).focus_color(color)
+    Node::new(role, name)
+        .styled(style)
+        .focus_color(color)
+        .keyboard_focus_only()
 }
 
 /// The contrast of WCAG, from 1 to 21.
