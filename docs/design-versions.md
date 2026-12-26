@@ -52,13 +52,14 @@ Tried on 2026-12-21: the 84 artboards and `canvas.json` read as 85 files, 1.41 M
 
 The optional PNG export was not made. In each, the `sha256` of each file was equal to the one that the canvas gave for that version.
 
-Both were taken on 2026-12-22 while #227 was open, so both have the differences in details that it lists. Step 1 above asks for no such issue: these two are the exception. The third was taken on 2026-12-24, with #227 still open, so it is one too.
+Both were taken on 2026-12-22 while #227 was open, so both have the differences in details that it lists. Step 1 above asks for no such issue: these two are the exception. The third was taken on 2026-12-24, with #227 still open, so it is one too. The fourth, `design/v0.9.0/`, was taken on 2026-12-26, with #227 still open, so it is one too.
 
 | Folder | Canvas version | Content |
 |---|---|---|
 | `design/v0.7.1/` | `1797950506-4583` | 68 artboards and `canvas.json` |
 | `design/v0.8.0/` | `1797950517-70de` | 71 artboards and `canvas.json` |
 | `design/v0.8.1/` | `1798044171-f0cd` | 74 artboards and `canvas.json` |
+| `design/v0.9.0/` | `1798199336-3794` | 77 artboards and `canvas.json` |
 
 `design/v0.8.1/` has the differences that #227 lists and, not listed there yet, these of the three artboards of a tab that has not started (#217, `Next-resume-*`), compared with `e902aa3`:
 
@@ -67,6 +68,15 @@ Both were taken on 2026-12-22 while #227 was open, so both have the differences 
 - The texts say that the branch is the saved one. The app reads it from the checkout of the saved folder.
 - The first look says that "Starting this tab…" stays until the shell has written its first screen. The app keeps it until the resume line is in the shell and the shell has written something.
 - In the command line example, `msg send @all` and `tab read` answer as if `docs-site` had not been started by the two commands above them.
+
+`design/v0.9.0/` was taken from the canvas version `1798199336-3794`. Its 77 artboards are the ones on a "Current: …" page; 73 are the same files as in `design/v0.8.1/` (same sha256 as the canvas gave), and four were read from the canvas: `Next-start-without-answer`, `Next-profile-shortcuts`, `Next-ime-composition` and `Terminal-links`. `Profiles-switcher` of `design/v0.8.1/` is not in it: `Next-profile-shortcuts` replaced it (#220), and it is in the archive of the canvas. Every file's sha256 equals the one that `list_files` gave for that version. It has the differences that #227 lists, and these, which the comments of #227, #380 and #381 name:
+
+- The three `Next-resume-*` artboards (#217, now on "Current: Shell states") against `main`: the five points of the comment of #227 that compares with `e902aa3`. Points 3 and 4 were accepted by the owner on 2026-12-23 (#254). Points 1, 2 and 5 were not compared with `main` again for this snapshot.
+- `Next-start-without-answer` (#352): built in #368 and #381, moved to "Current: App lifecycle". #381 compares the three pictures with the artboard; no difference is known.
+- `Next-ime-composition` (#225, built in #339) and `Terminal-links` (#116 and #117, built in #282 and #286): both on "Current: Shell states" with their Next names. #380 says that ⌘ shows no link under composed text. That was not compared with the artboard.
+- `Next-profile-shortcuts` (#218, built in #220) and `Next-context-*` (built in 0.8.1) are on Current pages under their Next names. The names stay until a later change.
+
+Check before the snapshot: no built screen is on a Next page. The one Next page with screens is "Next: Fold quiet tabs (#279)", and #279 is open. Three Next pages are empty now, because their screens are built: "Next: Terminal links (#116, #117)", "Next 0.8.1: Text being composed (#225)" and "Next: The first picture without an answer (#352)". Their names are out of date; no artboard was moved for this release.
 
 `design/v0.7.1/` was taken after 0.7.1, from the artboards as corrected for #191. To keep it to what 0.7.1 showed, the source of `v0.7.1` was compared with the source of 0.8.0 (`8047afc`), and:
 
