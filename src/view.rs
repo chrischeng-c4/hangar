@@ -8,7 +8,7 @@
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use surface::{Align, Color, EdgeFade, Insets, Length, Node, Rect, Role, Style};
+use surface::{Align, Color, EdgeFade, Edges, Insets, Length, Node, Rect, Role, Style};
 use surface_app::{CursorStyle, Key, Modifiers, View};
 use surface_material::{IconSize, MaterialSymbol, Theme, VectorIcon};
 use unicode_segmentation::UnicodeSegmentation;
@@ -1667,9 +1667,17 @@ fn tab_list(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> {
         sections.push(tab_list_reopen_footer(state, ui));
     }
     let content_height = sort_header_height + height + footer_height;
+    // The menu of Surface reaches both sides with its content. The design has
+    // a space there, as wide as the one above and below.
     let content = group(
         "",
-        Style::column().height(Length::Px(content_height)),
+        Style::column()
+            .height(Length::Px(content_height))
+            .padding_edges(Edges {
+                left: menu_padding,
+                right: menu_padding,
+                ..Edges::ZERO
+            }),
         sections,
     );
     let anchor_y = (bounds.y - 5.).max(0.);
