@@ -1415,7 +1415,6 @@ pub(crate) fn update_notice(app: &Rusterm, state: Shared, ui: &Ui) -> Option<V> 
                 .radius(15.)
                 .align(Align::Center)
                 .background(fill)
-                .foreground(ink)
                 .state_layer(ink),
         )
         .id("update-restart"),
@@ -1568,7 +1567,6 @@ fn stop_button(id: &str, label: &str, press: Option<weave_desktop::Action>) -> V
                 .radius(18.)
                 .align(Align::Center)
                 .background(fill)
-                .foreground(ink)
                 .state_layer(ink),
         )
         .id(id),

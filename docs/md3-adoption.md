@@ -29,9 +29,9 @@ Rusterm's shared Material theme (`dialog::theme()` / `DesktopTheme`) configures 
 
 All rings have the Secondary color of the theme (`colors.secondary`, `#38bdf8`). Surface gives it to its own components. For the controls that Rusterm draws itself, one function in `src/look.rs` gives it: every node that takes the focus is made by `look::focusable`. Without a ring color Surface takes the foreground of a node, which by default is nearly black (#390).
 
-The ring of such a control is inside it. On a fill that the Secondary color has less than 3:1 against (the Secondary color itself, the error color), the ring has the color of the words of the button. `look::focusable` decides this from the fill; no control says it for itself.
+The ring of such a control is inside it. On a fill that the Secondary color has less than 3:1 against (the Secondary color itself, the error color), the ring has the light color of text, `ON_SURFACE`. Such a ring is told from what is around the button, not from its fill. A dark ring was tried and dropped: it has contrast with the fill only and looks like a smaller button. `look::focusable` decides this from the fill; no control says it for itself.
 
-`tests/focus_ring.rs` finds the controls with Tab and the arrow keys and checks in the display list that each ring has at least 3:1 against what is just inside it. It also fails for a node in `src` that takes the focus and is not made by `look::focusable`. The terminal has no ring: its cursor shows the focus. The sort bar of the list of all tabs is not reached by any key, so the test leaves it out.
+`tests/focus_ring.rs` finds the controls with Tab and the arrow keys and reads the display list. Each ring needs at least 3:1 against what is painted just outside it, and a ring in the Secondary color also against what is just inside it. It also fails for a node in `src` that takes the focus and is not made by `look::focusable`. The terminal has no ring: its cursor shows the focus. The sort bar of the list of all tabs is not reached by any key, so the test leaves it out.
 
 ---
 

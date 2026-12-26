@@ -28,14 +28,15 @@ pub(crate) const ERROR_CONTAINER: Color = Color::rgb(0x4a, 0x18, 0x1c);
 
 /// The ring of the keyboard focus of a node with this style: the Secondary
 /// color of the theme. It is inside the node, so on a fill that this color
-/// does not stand out from (itself, the error color) it cannot be seen: there
-/// it has the color of the words.
+/// does not stand out from (itself, the error color) it cannot be seen. Such a
+/// fill is light, and the ring is light too (`ON_SURFACE`): it stands out from
+/// what is around the button. A dark ring would look like a smaller button.
 fn ring(style: &Style) -> Color {
     let secondary = crate::dialog::theme().colors.secondary;
     let fill = style.background;
     // 3:1 is what WCAG asks of a mark that is not text.
     if fill.3 > 0 && contrast(secondary, fill) < 3. {
-        style.foreground
+        ON_SURFACE
     } else {
         secondary
     }
