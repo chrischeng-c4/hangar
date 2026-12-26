@@ -133,6 +133,8 @@ The window asks for the status before it has tabs, with the list of the running 
 
 The process id of the subscription comes from this answer too, so the window never takes the news of another `rustermd` for those of its own tabs.
 
+**`rustermd` registers the subscriber, then says "ok"** (#348). A change that comes while the "ok" is on its way is kept and pushed right after it. The other order told it to nobody. A subscriber whose "ok" cannot be written is taken out again. So is one whose window has gone: a thread reads the connection, on which a window sends nothing more, and ends with it, so nothing is polled and a window that sleeps with the Mac stays. The lines on the wire are the same, so a window and a `rustermd` of different versions work together.
+
 **Limit:** a stop that begins after the status, while the window is being set up, is seen too late. Its tabs then say "Try again", and that works only after Rusterm was opened again.
 
 **How long the tabs can take.** Normally these questions take a few milliseconds. In the worst case, when each answer comes just within its limit:
