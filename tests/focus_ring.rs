@@ -472,8 +472,15 @@ fn mouse_then_key(shown: &mut Shown, clock: &mut f64, id: &str) -> Option<String
     if shown.dom().by_id(&format!("{id}-face")).is_some() {
         return None;
     }
+    let at = |shown: &Shown| shown.dom().by_id(id).map(|node| bounds(shown, node));
+    let before = at(shown);
     if !press_on(shown, id) {
-        return Some("a press of the mouse does not reach it".to_owned());
+        let focused = shown.focused().map(str::to_owned);
+        render(shown, clock);
+        return Some(format!(
+            "a press of the mouse does not reach it: at {before:?}, then {:?}, focus on {focused:?}",
+            at(shown)
+        ));
     }
     let ops = render(shown, clock);
     if rings_around(shown, &ops, id, false) > 0 {
@@ -611,6 +618,22 @@ fn sample(open: &[&str]) -> Harness {
     window
 }
 
+/// Some dialogs read the disk after they open. Until the answer is taken they
+/// have other controls, at other places. Only a wake brings it, so it is in
+/// every window of a scene or in none.
+fn taken_read(window: &mut Window, opener: &str) {
+    match opener {
+        // The new tab asks for the name of a worktree until it knows that the
+        // folder is no repository.
+        "quick-open-tab" => {
+            window.wait("read of the folder", |w| !w.has("quick-tab-worktree-input"))
+        }
+        // The list of the folders in the home.
+        "new-workspace" => window.wait("list of the folders", |w| w.has("folder-list")),
+        other => panic!("{other} is not known to read or not"),
+    }
+}
+
 /// The window with running programs, after `open`.
 fn live(open: impl FnOnce(&mut Window)) -> Window {
     let mut window = Window::launching(|| {
@@ -622,8 +645,6 @@ fn live(open: impl FnOnce(&mut Window)) -> Window {
     window.resize(SIZE.0, SIZE.1);
     window.see("ready");
     open(&mut window);
-    // What a dialog reads from the disk comes with a wake, and moves it.
-    window.settle(std::time::Duration::from_millis(200));
     window.draw();
     window.draw();
     window
@@ -747,6 +768,9 @@ fn the_rings_of_the_settings_and_dialogs_can_be_seen() {
 
 #[test]
 fn the_rings_of_a_window_with_programs_can_be_seen() {
+    // So that the home of this test has a folder to list.
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("a home"));
+    std::fs::create_dir_all(home.join("made-up")).expect("a folder");
     let mut scenes = Vec::new();
     for (scene, press, root, own) in [
         ("live window", None, "window", "session-0"),
@@ -767,8 +791,7 @@ fn the_rings_of_a_window_with_programs_can_be_seen() {
             live(|window| {
                 if let Some(id) = press {
                     window.press(id);
-                    // The list of the new tab is read from the disk.
-                    window.wait(own, |w| w.has(own));
+                    taken_read(window, id);
                 }
             })
         };
