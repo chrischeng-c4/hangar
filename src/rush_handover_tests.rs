@@ -175,8 +175,9 @@ fn an_old_daemon_that_ends_late_is_waited_for() {
 }
 
 /// macOS does not always tell a client that the other end is gone (#280). Such
-/// a status question gets no answer, and the next one does. Every limit here is
-/// the long one of `no_hurry`, the same for the poll as for one question.
+/// a status question gets no answer, and the next one does. The other limits
+/// here are the long ones of `no_hurry`, but the new daemon of the test waits
+/// only 10 s for `activate`, so the question has to be asked again before that.
 #[test]
 fn a_status_question_without_an_answer_is_asked_again_in_the_same_poll() {
     let handover = Handover::new("lost", &["lose-status-b"]);
