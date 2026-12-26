@@ -1556,11 +1556,14 @@ fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
             let subscriber = state.register_subscriber();
             if write_json_line(&mut writer, &DaemonResponse::Ok).is_ok() {
                 let stream = reader.into_inner();
-                let other = stream.try_clone();
-                watch_for_end(stream, Arc::clone(&subscriber));
+                // Without a second handle nothing could end the read of the
+                // thread that watches, and the connection would stay open.
+                let other = stream.try_clone().ok();
+                if other.is_some() {
+                    watch_for_end(stream, Arc::clone(&subscriber));
+                }
                 run_subscriber_loop(writer, &state, &subscriber);
-                // Also ends the read of the thread that watches.
-                if let Ok(other) = other {
+                if let Some(other) = other {
                     let _ = other.shutdown(Shutdown::Both);
                 }
             }

@@ -461,6 +461,17 @@ fn note_request(request: &DaemonRequest) {
     }
 }
 
+/// What a request wants of an idle connection of [`DaemonClient::take_idle`].
+#[derive(Clone, Copy)]
+enum Want {
+    /// It is of a tab: who answers must be known.
+    Tab,
+    Greeting,
+    /// It greets by itself, and leaves a greeted connection for the tabs.
+    Told,
+    Other,
+}
+
 /// Thread-safe client connected to a `rustermd` PTY daemon over UDS.
 pub struct DaemonClient {
     socket_path: PathBuf,
@@ -613,7 +624,7 @@ impl DaemonClient {
 
     fn request(&self, req: DaemonRequest) -> io::Result<DaemonResponse> {
         note_request(&req);
-        let idle = self.take_idle(req.of_a_tab());
+        let idle = self.take_idle(Self::want(&req));
         let first = match idle {
             Some(conn) => self.call_on(conn, &req),
             None => RpcConn::connect(&self.socket_path).and_then(|conn| self.call_on(conn, &req)),
@@ -646,16 +657,31 @@ impl DaemonClient {
         }
     }
 
-    /// An idle connection. Those that were greeted are for the requests that
-    /// need to know who answers, so that these wait for no greeting. The
-    /// others take one that was not, or a new one: a greeting among them asks
-    /// who answers now, which an old connection cannot say.
-    fn take_idle(&self, greeted: bool) -> Option<RpcConn> {
+    /// An idle connection. One that was greeted is for a request that needs
+    /// to know who answers, so that it waits for no greeting. The others take
+    /// one that was not, or a greeted one while another of these stays. A
+    /// greeting asks who answers now, which an old connection cannot say.
+    fn take_idle(&self, want: Want) -> Option<RpcConn> {
         let mut idle = self.idle();
-        match idle.iter().rposition(|conn| conn.pid.is_some() == greeted) {
-            Some(at) => Some(idle.remove(at)),
-            None if greeted => idle.pop(),
-            None => None,
+        if self.only.load(Ordering::Acquire) == 0 {
+            return idle.pop();
+        }
+        let spare = idle.iter().filter(|conn| conn.pid.is_some()).count() > 1;
+        let of = |greeted| idle.iter().rposition(|conn| conn.pid.is_some() == greeted);
+        let at = match want {
+            Want::Tab => of(true).or_else(|| of(false)),
+            Want::Greeting => of(false),
+            Want::Told => of(spare),
+            Want::Other => of(false).or_else(|| of(true).filter(|_| spare)),
+        };
+        at.map(|at| idle.remove(at))
+    }
+
+    fn want(req: &DaemonRequest) -> Want {
+        match req {
+            DaemonRequest::Hello { .. } => Want::Greeting,
+            req if req.of_a_tab() => Want::Tab,
+            _ => Want::Other,
         }
     }
 
@@ -771,9 +797,7 @@ impl DaemonClient {
     pub(crate) fn tell_only(&self, pid: u32, value: &DaemonRequest) -> io::Result<()> {
         let ask = || {
             let _turn = self.turn(&mut |_| false)?;
-            // One greeted connection stays for the requests of the tabs.
-            let spare = self.idle().iter().filter(|c| c.pid.is_some()).count() > 1;
-            let mut conn = self.patient_conn(spare)?;
+            let mut conn = self.patient_conn(Want::Told)?;
             conn.greet(|conn, hello| conn.call_patiently(hello, &mut |_| false))?;
             if conn.pid != Some(pid) {
                 return Ok(());
@@ -877,7 +901,7 @@ impl DaemonClient {
     ) -> io::Result<DaemonResponse> {
         note_request(req);
         let _turn = self.turn(stop)?;
-        let mut conn = self.patient_conn(req.of_a_tab())?;
+        let mut conn = self.patient_conn(Self::want(req))?;
         self.check(&mut conn, req, |conn, hello| {
             conn.call_patiently(hello, &mut |_| stop(false))
         })?;
@@ -898,9 +922,9 @@ impl DaemonClient {
 
     /// A connection for [`RpcConn::call_patiently`]. An idle one whose other
     /// end is gone is dropped: nothing was sent on it.
-    fn patient_conn(&self, greeted: bool) -> io::Result<RpcConn> {
+    fn patient_conn(&self, want: Want) -> io::Result<RpcConn> {
         loop {
-            let idle = self.take_idle(greeted);
+            let idle = self.take_idle(want);
             let Some(conn) = idle else {
                 break;
             };
