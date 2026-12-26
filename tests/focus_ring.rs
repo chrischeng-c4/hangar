@@ -2,7 +2,8 @@
 //! at least 3:1 against what is outside it, and a ring in the Secondary color
 //! against what is inside it too. The controls are found by moving
 //! the focus with Tab and the arrow keys, and the tree is read afterwards, so
-//! that a new control needs no line here.
+//! that a new control needs no line here. A press with the mouse shows no ring;
+//! the next key does.
 
 mod support;
 
@@ -64,6 +65,8 @@ struct Outline {
     width: f32,
     /// Where it is in the display list.
     at: usize,
+    /// The filled outline of a text field of Surface.
+    field: bool,
 }
 
 impl Outline {
@@ -90,6 +93,7 @@ fn outlines(ops: &[ExtendedPaintOp]) -> Vec<Outline> {
                     color: path.color(),
                     width: 2.,
                     at,
+                    field: true,
                 });
             }
         }
@@ -106,6 +110,7 @@ fn outlines(ops: &[ExtendedPaintOp]) -> Vec<Outline> {
                 color: *color,
                 width: *width,
                 at,
+                field: false,
             }),
             // The four edges of a node without a shape: top, bottom, left,
             // right, each 2px.
@@ -125,6 +130,7 @@ fn outlines(ops: &[ExtendedPaintOp]) -> Vec<Outline> {
                         color: *color,
                         width: 2.,
                         at,
+                        field: false,
                     });
                 }
             }
@@ -391,9 +397,110 @@ impl Walk {
     }
 }
 
+trait Screen {
+    fn shown(&mut self) -> &mut Shown;
+}
+
+impl Screen for Harness {
+    fn shown(&mut self) -> &mut Shown {
+        self.runtime_mut()
+    }
+}
+
+impl Screen for Window {
+    fn shown(&mut self) -> &mut Shown {
+        self.runtime_mut()
+    }
+}
+
+/// The rings around `node` in this frame, but for the outline of a text field
+/// of Surface, which Material shows after a press too.
+fn rings_around(shown: &Shown, ops: &[ExtendedPaintOp], id: &str, fields: bool) -> usize {
+    let dom = shown.dom();
+    let around_it: Vec<Rect> = [
+        id.to_owned(),
+        format!("{id}-focus-ring"),
+        format!("{id}-face"),
+    ]
+    .iter()
+    .filter_map(|id| dom.by_id(id))
+    .map(|node| bounds(shown, node))
+    .collect();
+    outlines(ops)
+        .into_iter()
+        .filter(|o| fields || !o.field)
+        .filter(|o| o.color == SECONDARY || o.color == ON_A_LIGHT_FILL)
+        .filter(|o| around_it.iter().any(|a| around(o.rect, *a)))
+        .count()
+}
+
+/// Lets the mouse go outside the window: no control is activated.
+fn take_back(shown: &mut Shown) {
+    shown
+        .dispatch(Event::PointerUp { x: -10., y: -10. })
+        .expect("a press taken back");
+}
+
+/// Presses the mouse on the control. The press is taken back afterwards, so
+/// that no test stops or restarts anything.
+fn press_on(shown: &mut Shown, id: &str) -> bool {
+    let Some(node) = shown.dom().by_id(id) else {
+        return false;
+    };
+    let at = bounds(shown, node);
+    let y = at.y + at.height / 2.;
+    // A tab and a row have buttons of their own on them.
+    for x in [0.5, 0.25, 0.1, 0.9] {
+        let x = at.x + at.width * x;
+        shown
+            .dispatch(Event::PointerDown { x, y })
+            .expect("a press");
+        if shown.focused() == Some(id) {
+            return true;
+        }
+        take_back(shown);
+    }
+    false
+}
+
+/// What is wrong when the mouse, and then the keyboard, is at the control.
+fn mouse_then_key(shown: &mut Shown, clock: &mut f64, id: &str) -> Option<String> {
+    render(shown, clock);
+    // A segment of Surface takes the focus when the mouse lets go, which is a
+    // choice too. Surface draws its ring for the keyboard only.
+    if !press_on(shown, id) {
+        let face = shown.dom().by_id(&format!("{id}-face"));
+        return face
+            .is_none()
+            .then(|| "a press of the mouse does not reach it".to_owned());
+    }
+    let ops = render(shown, clock);
+    if rings_around(shown, &ops, id, false) > 0 {
+        return Some("a ring after a press of the mouse".to_owned());
+    }
+    take_back(shown);
+    for _ in 0..4 {
+        tab(shown);
+        render(shown, clock);
+        if !shown.focused().is_some_and(no_ring) {
+            break;
+        }
+    }
+    let next = shown.focused()?.to_owned();
+    if no_ring(&next) {
+        return None;
+    }
+    let ops = render(shown, clock);
+    (rings_around(shown, &ops, &next, true) == 0).then(|| format!("no ring on {next} after Tab"))
+}
+
 /// Moves the focus through all it reaches under `root`, and judges each ring
-/// against the picture that had the focus somewhere else.
-fn crawl(shown: &mut Shown, root: &str) -> Found {
+/// against the picture that had the focus somewhere else. Then presses the
+/// mouse on each. `own` is a control that only this scene has: without it the
+/// scene did not open.
+fn crawl<S: Screen>(make: impl Fn() -> S, root: &str, own: &str) -> Found {
+    let mut screen = make();
+    let shown = screen.shown();
     let mut walk = Walk {
         clock: 0.,
         stops: Vec::new(),
@@ -429,9 +536,33 @@ fn crawl(shown: &mut Shown, root: &str) -> Found {
         before = stop.ops.clone();
     }
 
+    assert!(
+        found.seen.contains(own),
+        "no {own} took the focus in {root}: {:?}",
+        found.seen
+    );
+    for id in &all {
+        if !found.seen.contains(id) && !no_ring(id) && !id.starts_with(NOT_BY_KEY) {
+            found
+                .wrong
+                .insert(id.clone(), "never got the focus".to_owned());
+        }
+    }
+
+    let mut screen = make();
+    let mut clock = 0.;
     for id in all {
-        if !found.seen.contains(&id) && !no_ring(&id) && !id.starts_with(NOT_BY_KEY) {
-            found.wrong.insert(id, "never got the focus".to_owned());
+        if no_ring(&id) || id.starts_with(NOT_BY_KEY) {
+            continue;
+        }
+        render(screen.shown(), &mut clock);
+        // A menu closes at Tab.
+        if screen.shown().dom().by_id(root).is_none() || screen.shown().dom().by_id(&id).is_none() {
+            screen = make();
+            clock = 0.;
+        }
+        if let Some(why) = mouse_then_key(screen.shown(), &mut clock, &id) {
+            found.wrong.entry(id).or_insert(why);
         }
     }
     found
@@ -513,7 +644,6 @@ fn right_click(window: &mut Harness, id: &str) {
 fn check(scenes: Vec<(&str, Found)>) {
     let mut wrong = Vec::new();
     for (scene, found) in scenes {
-        assert!(!found.seen.is_empty(), "{scene}: nothing took the focus");
         wrong.extend(
             found
                 .wrong
@@ -526,58 +656,88 @@ fn check(scenes: Vec<(&str, Found)>) {
 
 #[test]
 fn the_rings_of_the_window_and_its_menus_can_be_seen() {
-    let mut scenes = Vec::new();
-    let mut window = sample(&[]);
-    scenes.push(("window", crawl(window.runtime_mut(), "window")));
-    let mut list = sample(&["tab-count"]);
-    scenes.push(("tab list", crawl(list.runtime_mut(), "tab-list")));
-    let mut sort = sample(&["workspace-sort"]);
-    scenes.push((
-        "sort menu",
-        crawl(sort.runtime_mut(), "workspace-sort-menu"),
-    ));
-    let mut menu = sample(&[]);
-    right_click(&mut menu, "session-1");
-    scenes.push(("tab menu", crawl(menu.runtime_mut(), "tab-context-menu")));
-    let mut menu = sample(&[]);
-    right_click(&mut menu, "workspace-1");
-    scenes.push((
-        "workspace menu",
-        crawl(menu.runtime_mut(), "workspace-menu"),
-    ));
-    let mut profiles = sample(&["profile-menu-button"]);
-    scenes.push(("profile menu", crawl(profiles.runtime_mut(), "window")));
-    check(scenes);
+    let right_clicked = |id| {
+        let mut menu = sample(&[]);
+        right_click(&mut menu, id);
+        menu
+    };
+    check(vec![
+        ("window", crawl(|| sample(&[]), "window", "session-2")),
+        (
+            "tab list",
+            crawl(|| sample(&["tab-count"]), "tab-list", "tab-row-0"),
+        ),
+        (
+            "sort menu",
+            crawl(
+                || sample(&["workspace-sort"]),
+                "workspace-sort-menu",
+                "workspace-sort-name",
+            ),
+        ),
+        (
+            "tab menu",
+            crawl(
+                || right_clicked("session-1"),
+                "tab-context-menu",
+                "tab-menu-pin",
+            ),
+        ),
+        (
+            "workspace menu",
+            crawl(
+                || right_clicked("workspace-1"),
+                "workspace-menu",
+                "workspace-menu-pin",
+            ),
+        ),
+        (
+            "profile menu",
+            crawl(
+                || sample(&["profile-menu-button"]),
+                "profile-menu",
+                "profile-pick-0",
+            ),
+        ),
+    ]);
 }
 
 #[test]
 fn the_rings_of_the_settings_and_dialogs_can_be_seen() {
     let mut scenes = Vec::new();
-    for (scene, open, root) in [
+    for (scene, open, root, own) in [
         (
             "app settings",
             &["app-settings-button"][..],
             "app-settings-dialog",
+            "app-settings-close",
         ),
         (
             "profile settings",
             &["profile-menu-button", "profile-manage"][..],
             "profile-dialog",
+            "profile-dense",
         ),
         (
             "new profile",
             &["profile-menu-button", "profile-add"][..],
             "profile-dialog",
+            "profile-name",
         ),
         (
             "tab settings",
             &["inspector-toggle-btn", "info-auto-nudge"][..],
             "tab-settings-dialog",
+            "tab-settings-close",
         ),
-        ("inspector", &["inspector-toggle-btn"][..], "window"),
+        (
+            "inspector",
+            &["inspector-toggle-btn"][..],
+            "window",
+            "inspector-tab-overview",
+        ),
     ] {
-        let mut window = sample(open);
-        scenes.push((scene, crawl(window.runtime_mut(), root)));
+        scenes.push((scene, crawl(|| sample(open), root, own)));
     }
     check(scenes);
 }
@@ -585,87 +745,141 @@ fn the_rings_of_the_settings_and_dialogs_can_be_seen() {
 #[test]
 fn the_rings_of_a_window_with_programs_can_be_seen() {
     let mut scenes = Vec::new();
-    for (scene, press, root) in [
-        ("live window", None, "window"),
+    for (scene, press, root, own) in [
+        ("live window", None, "window", "session-0"),
         (
             "new workspace",
             Some("new-workspace"),
             "new-workspace-dialog",
+            "new-workspace-dialog-cancel",
         ),
-        ("new tab", Some("quick-open-tab"), "quick-tab-picker-dialog"),
-        ("close tab", Some("close-0"), "window"),
+        (
+            "new tab",
+            Some("quick-open-tab"),
+            "quick-tab-picker-dialog",
+            "quick-tab-row-0",
+        ),
     ] {
-        let mut window = live(|window| {
-            if let Some(id) = press {
-                window.press(id);
-            }
-        });
-        scenes.push((scene, crawl(window.runtime_mut(), root)));
+        let open = || {
+            live(|window| {
+                if let Some(id) = press {
+                    window.press(id);
+                }
+            })
+        };
+        scenes.push((scene, crawl(open, root, own)));
     }
-    for (scene, letter, root) in [
-        ("find", "f", "window"),
-        ("go to tab", "p", "go-to-tab-dialog"),
+    // The list of all tabs has a way back to a closed tab.
+    let closed = || {
+        live(|window| {
+            window.press("close-0");
+            window.press("tab-count");
+        })
+    };
+    scenes.push(("closed tab", crawl(closed, "tab-list", "reopen-closed-tab")));
+    for (scene, letter, root, own) in [
+        ("find", "f", "window", "terminal-search-input"),
+        ("go to tab", "p", "go-to-tab-dialog", "go-to-tab-input"),
     ] {
-        let mut window = live(|window| window.chord(letter));
-        scenes.push((scene, crawl(window.runtime_mut(), root)));
+        let open = || live(|window| window.chord(letter));
+        scenes.push((scene, crawl(open, root, own)));
     }
     check(scenes);
 }
 
-/// Windows that are not the usual one, and what a program that ends leaves.
-#[test]
-fn the_rings_of_the_other_windows_can_be_seen() {
-    let mut scenes = Vec::new();
-
-    let mut window = live(|window| {
-        assert!(!window.runtime_mut().request_close().expect("a close"));
-    });
-    scenes.push(("quit", crawl(window.runtime_mut(), "quit-dialog")));
-
-    let mut window = Window::sh("echo ready; exit 1");
-    window.resize(SIZE.0, SIZE.1);
-    window.wait("banner of the end", |w| w.has("start-again"));
-    scenes.push(("ended", crawl(window.runtime_mut(), "window")));
-
-    let mut window = Window::open(Err("no shell".to_owned()));
-    window.resize(SIZE.0, SIZE.1);
-    window.draw();
-    scenes.push(("failed tab", crawl(window.runtime_mut(), "window")));
-
-    // The home of a test is a folder of its own, and nothing listens there.
-    let socket =
-        std::path::PathBuf::from(std::env::var_os("HOME").expect("a home")).join("no.sock");
-    let mut failed = Harness::open(SIZE.0, SIZE.1, |wake| {
-        rusterm::restart_failed_app(move || wake.wake(), "made up".to_owned())
-    });
-    failed.draw();
-    scenes.push(("restart failed", crawl(failed.runtime_mut(), "window")));
-
-    let mut upgrade = Harness::open(SIZE.0, SIZE.1, move |wake| {
-        rusterm::daemon_upgrade_app(move || wake.wake(), socket, None, || {})
-    });
-    upgrade.draw();
-    scenes.push(("upgrade", crawl(upgrade.runtime_mut(), "window")));
-    // Its question before a stop has a button filled with the error color.
+/// The question before a stop, once it may be answered.
+fn stop_question(socket: &std::path::Path) -> Harness {
+    let mut upgrade = upgrade(socket);
     upgrade
         .runtime_mut()
         .activate("upgrade-stop")
         .expect("a control");
     // The button takes a press once the look for Claude sessions is done.
-    while upgrade.take_wake(std::time::Duration::from_secs(2)) {}
+    let end = std::time::Instant::now() + support::PATIENCE;
+    loop {
+        upgrade.draw();
+        let dom = upgrade.runtime().dom();
+        let confirm = dom.by_id("upgrade-dialog-confirm");
+        if confirm.is_some_and(|node| dom.get(node).expect("a node").is_focusable()) {
+            return upgrade;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the button of the stop stays off"
+        );
+        upgrade.take_wake(std::time::Duration::from_millis(100));
+    }
+}
+
+fn upgrade(socket: &std::path::Path) -> Harness {
+    let socket = socket.to_owned();
+    let mut upgrade = Harness::open(SIZE.0, SIZE.1, move |wake| {
+        rusterm::daemon_upgrade_app(move || wake.wake(), socket, None, || {})
+    });
     upgrade.draw();
-    let confirm = upgrade.runtime().dom().by_id("upgrade-dialog-confirm");
-    let confirm = confirm.expect("the button of the stop");
-    assert!(
-        upgrade.runtime().dom().get(confirm).unwrap().is_focusable(),
-        "the button of the stop is off"
-    );
-    scenes.push(("stop", crawl(upgrade.runtime_mut(), "upgrade-dialog")));
-    check(scenes);
+    upgrade
+}
+
+/// Windows that are not the usual one, and what a program that ends leaves.
+#[test]
+fn the_rings_of_the_other_windows_can_be_seen() {
+    let quit = || {
+        live(|window| {
+            assert!(!window.runtime_mut().request_close().expect("a close"));
+        })
+    };
+    let ended = || {
+        let mut window = Window::sh("echo ready; exit 1");
+        window.resize(SIZE.0, SIZE.1);
+        window.wait("banner of the end", |w| w.has("start-again"));
+        window
+    };
+    let failed_tab = || {
+        let mut window = Window::open(Err("no shell".to_owned()));
+        window.resize(SIZE.0, SIZE.1);
+        window.draw();
+        window
+    };
+    let restart_failed = || {
+        let mut failed = Harness::open(SIZE.0, SIZE.1, |wake| {
+            rusterm::restart_failed_app(move || wake.wake(), "made up".to_owned())
+        });
+        failed.draw();
+        failed
+    };
+    // The home of a test is a folder of its own, and nothing listens there.
+    let socket =
+        std::path::PathBuf::from(std::env::var_os("HOME").expect("a home")).join("no.sock");
+    check(vec![
+        ("quit", crawl(quit, "quit-dialog", "quit-detach")),
+        ("ended", crawl(ended, "window", "start-again")),
+        ("failed tab", crawl(failed_tab, "window", "try-again")),
+        (
+            "restart failed",
+            crawl(restart_failed, "window", "unreachable-close"),
+        ),
+        (
+            "upgrade",
+            crawl(|| upgrade(&socket), "window", "upgrade-stop"),
+        ),
+        // Its question before a stop has a button filled with the error color.
+        (
+            "stop",
+            crawl(
+                || stop_question(&socket),
+                "upgrade-dialog",
+                "upgrade-dialog-confirm",
+            ),
+        ),
+    ]);
 }
 
 /// Not every screen is above, such as the steps of a move. So the code has one
-/// place that makes a node that takes the focus, and it gives the ring.
+/// place that makes a node that takes the focus, and it gives the ring. This
+/// reads the text of `src`: a node from `Node::new` with a literal role that
+/// takes no focus passes, any other `Node::new` does not, and a `tab_index`
+/// that takes the focus passes only without a ring. What Surface and Weave
+/// make for Rusterm is not seen.
 #[test]
 fn each_control_of_the_source_is_made_in_one_place() {
     const FOCUSABLE: &[&str] = &[
@@ -678,6 +892,7 @@ fn each_control_of_the_source_is_made_in_one_place() {
         "Tab",
         "MenuItem",
     ];
+    const NO_RING_ON_PURPOSE: &str = ".tab_index(0).focus_color(Color(0,0,0,0))";
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut left = vec![src];
     let mut elsewhere = Vec::new();
@@ -696,11 +911,24 @@ fn each_control_of_the_source_is_made_in_one_place() {
         let code = std::fs::read_to_string(&path).expect("a source file");
         // Across the line breaks of the formatter.
         let tight: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-        for role in FOCUSABLE {
-            let made = format!("Node::new(Role::{role},");
-            if tight.contains(&made) {
+        let tight = tight.replace("surface::", "");
+        for (at, call) in tight.match_indices("Node::new(") {
+            let role: String = tight[at + call.len()..]
+                .strip_prefix("Role::")
+                .unwrap_or_default()
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect();
+            if role.is_empty() || FOCUSABLE.contains(&role.as_str()) {
+                let made: String = tight[at..].chars().take(40).collect();
                 elsewhere.push(format!("{}: {made}", path.display()));
             }
+        }
+        let indexed = tight.matches(".tab_index(").count();
+        let harmless =
+            tight.matches(".tab_index(-1)").count() + tight.matches(NO_RING_ON_PURPOSE).count();
+        if indexed > harmless {
+            elsewhere.push(format!("{}: a tab_index with a ring", path.display()));
         }
     }
     elsewhere.sort();
