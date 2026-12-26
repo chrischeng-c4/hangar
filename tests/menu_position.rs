@@ -257,7 +257,10 @@ fn every_menu_has_the_same_color() {
     let mut h = window((900., 600.), sample(1, 3));
     right_click(&mut h, "session-0", 0.5, 0.5);
     let color = background(&h, "tab-context-menu");
-    for (control, menu) in [("tab-count", "tab-list"), ("profile-menu-button", "profile-menu")] {
+    for (control, menu) in [
+        ("tab-count", "tab-list"),
+        ("profile-menu-button", "profile-menu"),
+    ] {
         let mut h = window((900., 600.), sample(1, 3));
         h.runtime_mut().activate(control).unwrap();
         h.draw();
