@@ -486,6 +486,14 @@ The switches also name the tabs that were closed with ⌘W and whose shell still
 
 `rustermd` has the layout only in memory. A stop of `rustermd` therefore waits for no layout: the tabs come back from `workspaces.json`, which has a writer of its own.
 
+### Only the `rustermd` with the tabs gets a request of a tab (#378)
+
+The same holds for every request that changes a tab which it names by its number, and for the start of a shell, which gets a number: keys, pastes and messages, sizes and scrolling, the end of a tab. It holds for the text that a user or an agent takes too: copy, `tab read` and a search. The connection that the window has for its tabs sends such a request only on a connection whose greeting names the process of the window, so nothing can reach the other one, also before the window has noticed that it is another one. To the window it is as with a `rustermd` that is gone: what waits to be typed is dropped, a read of text finds nothing, a new tab says that its shell did not start, and the log has a line. A tab that is closed leaves the window; its program ended with the `rustermd` that ran it.
+
+The reads of screen and state that keep the window current are not checked: before the window has noticed the change, it can show the screen of the tab of the other one. The status that names the shells for the Claude conversations is used only when it comes from that process. A window at its start ends the [closed tabs](restart-window.md#closed-tabs-stay-closed-291) only of the process that named them. The protocol is the same, so this works with a `rustermd` of an earlier version.
+
+A request that names no tab is not checked: `shutdown` ("Stop all") goes to whichever `rustermd` listens. The `rusterm` command and the MCP tools ask the window for a tab, not `rustermd`.
+
 ## Frames without a visible change (#234)
 
 A value that reaches the window costs a rebuild of the view and a frame, also when it changes nothing: Surface asks for the frame when the wake arrives, before a receiver has run. A frame can make the window's thread wait for the display, up to 33 ms at 30 Hz. So what changes nothing must not be sent to the window, and this is decided on the thread that has the answer, not on the window's thread.
@@ -571,7 +579,7 @@ A stand-in passes each request on to a real `rustermd` in the test, and the test
 - The connection ends before, during and after a write: each byte arrives once.
 - A tab is closed while a write waits: the rest is not written, and nothing hangs. The same for a tab that is closed with ⌘W and opened again.
 - A write of which nobody knows whether it arrived: what waits behind it is not typed.
-- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive is sent again. Another `rustermd` at the same socket keeps its own layout and Auto-Ask switches, also when the window has not noticed it yet (`tests/window_waits.rs`), and the switches of the telemetry panel (`tests/small_waits.rs`). The end of the waits is checked with a clock of the test (`src/layouts.rs`).
+- The layout is held: a change of tab does not wait, and the last layout arrives, also at a quit, and also when it changes after the quit has waited. Both waits together take one second. A layout that did not arrive is sent again. Another `rustermd` at the same socket keeps its own layout and Auto-Ask switches, also when the window has not noticed it yet (`tests/window_waits.rs`), and the switches of the telemetry panel (`tests/small_waits.rs`). It gets no request of a tab either (`src/other_rustermd_tests.rs`, `tests/window_waits.rs`). The end of the waits is checked with a clock of the test (`src/layouts.rs`).
 - The wheel and the pointer on the old screen of a program that ended type nothing.
 - Output and a new size together: the last screen has the new size and the last output.
 - The resume guard does not type when a key came first, from this window or from another client.

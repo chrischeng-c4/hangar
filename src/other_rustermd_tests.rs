@@ -199,6 +199,8 @@ fn no_shell_is_started_there() {
 #[test]
 fn its_shells_do_not_name_the_conversations() {
     replaced("scan", |other| {
+        // A scan asks nothing while the window has no tab.
+        other.sessions.attach_existing(&other.tab);
         let (tell, told) = std::sync::mpsc::channel();
         let limit = Duration::from_secs(20);
         other.sessions.begin_claude_scan(limit, move |outcome| {

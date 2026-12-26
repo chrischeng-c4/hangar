@@ -393,6 +393,32 @@ struct ScreenAnswer<'a> {
 }
 
 impl DaemonRequest {
+    /// Whether it must not reach another `rustermd`, which uses the same numbers
+    /// for other tabs: it changes a tab that it names by its number, starts one
+    /// that gets a number, or takes text of one for a user or an agent. The
+    /// reads of screen and state that keep a window current are not among
+    /// these: they would ask who answers on each new connection.
+    pub(crate) fn of_a_tab(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnSession { .. }
+                | Self::WriteUser { .. }
+                | Self::SendControlInput { .. }
+                | Self::Resize { .. }
+                | Self::Scroll { .. }
+                | Self::ScrollToBottom { .. }
+                | Self::TailLines { .. }
+                | Self::TextBetween { .. }
+                | Self::Search { .. }
+                | Self::ScrollToMatch { .. }
+                | Self::ClearScrollback { .. }
+                | Self::PromptState { .. }
+                | Self::TypeAtPrompt { .. }
+                | Self::AcknowledgeStatus { .. }
+                | Self::CloseSession { .. }
+        )
+    }
+
     /// Reads the line that answers this request.
     ///
     /// Serde reads an enum with a tag into a buffer first, which is an

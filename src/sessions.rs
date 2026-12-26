@@ -530,6 +530,8 @@ impl Sessions {
         let looking = Arc::<OnceLock<Weak<ScanLoop>>>::default();
         let looked = Arc::clone(&looking);
         let daemon = daemon_client.and_then(|(client, daemon_pid)| {
+            // Another one at the same socket has other tabs with these numbers.
+            client.only(daemon_pid);
             let read_woken = woken.clone();
             let look = move || {
                 if let Some(scan) = looked.get().and_then(Weak::upgrade) {
@@ -594,8 +596,11 @@ impl Sessions {
         });
         let claude_scan = daemon.as_ref().and_then(|runtime| {
             let client = Arc::clone(&runtime.client);
-            let shells: Shells =
-                Arc::new(move || client.status().ok().map(|status| shells_of(&status)));
+            let pid = runtime.daemon_pid;
+            let shells: Shells = Arc::new(move || {
+                let status = client.status().ok().filter(|s| s.daemon_pid == pid);
+                status.map(|status| shells_of(&status))
+            });
             let woken = woken.clone();
             ScanLoop::start(shells, move |id| {
                 let _ = woken.send(id);
