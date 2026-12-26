@@ -236,7 +236,7 @@ pub(crate) fn control(
     style: Style,
     children: impl IntoIterator<Item = V>,
 ) -> V {
-    View::new(Node::new(Role::Button, name).id(id).styled(style))
+    View::new(crate::look::focusable(Role::Button, name, style).id(id))
         .children(children)
         .cursor(CursorStyle::Pointer)
 }
@@ -524,15 +524,16 @@ fn top_bar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
 
 fn sidebar(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     let input = View::new(
-        Node::new(Role::TextInput, "Filter workspaces")
-            .id("workspace-filter")
-            .shrink_to_fit_width()
-            .text(app.filter.as_str())
-            .styled(
-                type_style(13., ON_SURFACE, UI_FONT_FAMILY)
-                    .height(Length::Px(24.))
-                    .grow(1.),
-            ),
+        crate::look::focusable(
+            Role::TextInput,
+            "Filter workspaces",
+            type_style(13., ON_SURFACE, UI_FONT_FAMILY)
+                .height(Length::Px(24.))
+                .grow(1.),
+        )
+        .id("workspace-filter")
+        .shrink_to_fit_width()
+        .text(app.filter.as_str()),
     )
     .on_press(action(move || {
         state.0.with(|rusterm| rusterm.filter_focused.set(true));
@@ -1021,14 +1022,15 @@ fn terminal_search_bar(app: &Rusterm, state: Shared, ui: &Ui) -> [V; 2] {
     let key_ui = ui.clone();
     let press_ui = ui.clone();
     let input = View::new(
-        Node::new(Role::TextInput, "Find in terminal")
-            .id("terminal-search-input")
-            .text(app.search_query.as_str())
-            .styled(
-                type_style(13., ON_SURFACE, UI_FONT_FAMILY)
-                    .height(Length::Px(24.))
-                    .grow(1.),
-            ),
+        crate::look::focusable(
+            Role::TextInput,
+            "Find in terminal",
+            type_style(13., ON_SURFACE, UI_FONT_FAMILY)
+                .height(Length::Px(24.))
+                .grow(1.),
+        )
+        .id("terminal-search-input")
+        .text(app.search_query.as_str()),
     )
     .on_press(action(move || {
         if let Some(sessions) = &press_ui {
@@ -1569,9 +1571,8 @@ fn tab_list_reopen_footer(state: Shared, ui: &Ui) -> V {
         .gap(6.)
         .align(Align::Center)
         .state_layer(ON_SURFACE);
-    let node = Node::new(Role::MenuItem, "Reopen closed tab  ⌘⇧T")
-        .id("reopen-closed-tab")
-        .styled(row_style);
+    let node = crate::look::focusable(Role::MenuItem, "Reopen closed tab  ⌘⇧T", row_style)
+        .id("reopen-closed-tab");
     let row = View::new(node)
         .children([
             pad(4.),
@@ -1758,7 +1759,7 @@ fn tab_row(index: usize, session: &Session, selected: bool, state: Shared, ui: &
     let id = format!("tab-row-{index}");
     // The row does not clip: a clip with an ID would take the wheel from the
     // list around it.
-    let node = Node::new(Role::MenuItem, &label).id(id).styled(style);
+    let node = crate::look::focusable(Role::MenuItem, &label, style).id(id);
     View::new(node)
         .children(parts)
         .cursor(CursorStyle::Pointer)
@@ -1946,9 +1947,8 @@ fn tab(
         }
     }
     let label = spoken(session, display.to_owned());
-    let node = Node::new(Role::Tab, &label)
-        .id(format!("session-{index}"))
-        .styled(style.clip(true));
+    let node =
+        crate::look::focusable(Role::Tab, &label, style.clip(true)).id(format!("session-{index}"));
     let set_state = state.1;
     View::new(node)
         .children(parts)

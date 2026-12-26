@@ -2691,13 +2691,12 @@ impl Live {
         let text = Rc::clone(self);
         let composing = Rc::clone(self);
         View::new(
-            Node::new(Role::TextInput, "Terminal input")
+            crate::look::focusable(Role::TextInput, "Terminal input", style)
                 .id(&self.ids.input)
                 .text("")
                 // The cursor of the program shows where the keys go.
                 .focus_color(Color(0, 0, 0, 0))
-                .text_input_caret_color(Color(0, 0, 0, 0))
-                .styled(style),
+                .text_input_caret_color(Color(0, 0, 0, 0)),
         )
         // The editor owns clipboard chords. Handle the layout key here,
         // where copy can read the grid and paste can use the PTY protocol.
@@ -2743,7 +2742,9 @@ impl Live {
         };
         let button = |name: &str, id: String, pad: f32, act: Action| {
             View::new(
-                Node::new(Role::Button, name).id(id).styled(
+                crate::look::focusable(
+                    Role::Button,
+                    name,
                     Style::row()
                         .height(Length::Px(32.))
                         .padding_edges(Edges::new(pad, 0., pad, 0.))
@@ -2751,7 +2752,8 @@ impl Live {
                         .align(Align::Center)
                         .foreground(look::PRIMARY)
                         .state_layer(look::PRIMARY),
-                ),
+                )
+                .id(id),
             )
             .cursor(CursorStyle::Pointer)
             .on_press(act)
@@ -2924,10 +2926,9 @@ impl Live {
             look::PRIMARY,
         );
         let run_button = View::new(
-            Node::new(Role::Button, "Run command")
+            crate::look::focusable(Role::Button, "Run command", button_style(look::PRIMARY))
                 .id(&run_id)
-                .state_layer_alphas(52, 0, 76)
-                .styled(button_style(look::PRIMARY)),
+                .state_layer_alphas(52, 0, 76),
         )
         .children([highlight(0.), run_icon])
         .cursor(CursorStyle::Pointer)
@@ -2936,10 +2937,13 @@ impl Live {
         .on_accessible_press(actions.run.clone());
 
         let tty_button = View::new(
-            Node::new(Role::Button, "Run in interactive terminal")
-                .id(format!("bang-tty-{session}-{idx}"))
-                .state_layer_alphas(52, 0, 76)
-                .styled(button_style(look::PRIMARY)),
+            crate::look::focusable(
+                Role::Button,
+                "Run in interactive terminal",
+                button_style(look::PRIMARY),
+            )
+            .id(format!("bang-tty-{session}-{idx}"))
+            .state_layer_alphas(52, 0, 76),
         )
         .children([
             highlight(BUTTON + GAP),
@@ -2968,10 +2972,13 @@ impl Live {
             )
         };
         let copy_button = View::new(
-            Node::new(Role::Button, "Copy command")
-                .id(&copy_id)
-                .state_layer_alphas(52, 0, 76)
-                .styled(button_style(look::ON_SURFACE_VARIANT)),
+            crate::look::focusable(
+                Role::Button,
+                "Copy command",
+                button_style(look::ON_SURFACE_VARIANT),
+            )
+            .id(&copy_id)
+            .state_layer_alphas(52, 0, 76),
         )
         .children([highlight(2. * (BUTTON + GAP)), copy_icon])
         .cursor(CursorStyle::Pointer)

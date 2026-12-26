@@ -780,16 +780,17 @@ fn button(id: &str, label: &str, color: Color, press: Option<Action>) -> V {
         let Color(r, g, b, _) = color;
         Color(r, g, b, 128)
     };
-    let node = Node::new(Role::Button, label)
-        .id(id)
-        .disabled(press.is_none())
-        .styled(
-            Style::row()
-                .height(Length::Px(32.))
-                .radius(16.)
-                .align(Align::Center)
-                .state_layer(ink),
-        );
+    let node = crate::look::focusable(
+        Role::Button,
+        label,
+        Style::row()
+            .height(Length::Px(32.))
+            .radius(16.)
+            .align(Align::Center)
+            .state_layer(ink),
+    )
+    .id(id)
+    .disabled(press.is_none());
     let view = View::new(node).children([pad(10.), medium(label, 13., ink), pad(10.)]);
     match press {
         Some(press) => view.cursor(CursorStyle::Pointer).on_press(press),

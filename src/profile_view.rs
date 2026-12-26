@@ -193,10 +193,9 @@ pub(crate) fn switcher(app: &Rusterm, state: Shared, ui: &Ui) -> V {
                 ON_SURFACE
             };
             View::new(
-                Node::new(Role::Radio, &names[index])
+                crate::look::focusable(Role::Radio, &names[index], style)
                     .id(format!("profile-{index}"))
-                    .checked(selected)
-                    .styled(style),
+                    .checked(selected),
             )
             .children([medium(&names[index], 13., ink)])
             .cursor(CursorStyle::Pointer)
@@ -444,13 +443,16 @@ fn dot(color: Color) -> V {
 }
 fn pill(id: &str, label: &str, style: Style, ink: Color) -> V {
     View::new(
-        Node::new(Role::Button, label).id(id).styled(
+        crate::look::focusable(
+            Role::Button,
+            label,
             style
                 .height(Length::Px(30.))
                 .radius(15.)
                 .align(Align::Center)
                 .foreground(ink),
-        ),
+        )
+        .id(id),
     )
     .children([pad(11.), medium(label, 12., ink), pad(11.)])
 }

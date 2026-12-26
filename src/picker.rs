@@ -426,10 +426,9 @@ fn row_view(index: usize, m: &Match<'_>, selected: bool, state: Shared, ui: &Ui)
     let ws_idx = m.workspace_index;
     let sess_idx = m.session_index;
     let click_ui = ui.clone();
-    let node = Node::new(Role::Button, spoken(m.session, name.to_owned()))
+    let node = crate::look::focusable(Role::Button, spoken(m.session, name.to_owned()), style)
         .id(format!("go-to-tab-row-{index}"))
-        .tab_index(-1)
-        .styled(style);
+        .tab_index(-1);
     View::new(node)
         .children([
             pad(8.),

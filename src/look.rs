@@ -5,7 +5,7 @@
 use crate::names::CLI;
 use std::path::PathBuf;
 
-use surface::Color;
+use surface::{Color, Node, Role, Style};
 
 pub(crate) const SURFACE_LOWEST: Color = Color::rgb(0x09, 0x11, 0x15);
 pub(crate) const SURFACE: Color = Color::rgb(0x0f, 0x1d, 0x23);
@@ -25,6 +25,47 @@ pub(crate) const RUNNING: Color = PRIMARY;
 pub(crate) const DONE: Color = Color::rgb(0x4e, 0xe6, 0xaa);
 pub(crate) const ERROR: Color = Color::rgb(0xff, 0xb4, 0xab);
 pub(crate) const ERROR_CONTAINER: Color = Color::rgb(0x4a, 0x18, 0x1c);
+
+/// The ring of the keyboard focus of a node with this style: the Secondary
+/// color of the theme. It is inside the node, so on a fill that this color
+/// does not stand out from (itself, the error color) it cannot be seen: there
+/// it has the color of the words.
+fn ring(style: &Style) -> Color {
+    let secondary = crate::dialog::theme().colors.secondary;
+    let fill = style.background;
+    // 3:1 is what WCAG asks of a mark that is not text.
+    if fill.3 > 0 && contrast(secondary, fill) < 3. {
+        style.foreground
+    } else {
+        secondary
+    }
+}
+
+/// A node that takes the keyboard focus. Rusterm makes each one here, which
+/// gives all rings their color.
+pub(crate) fn focusable(role: Role, name: impl Into<String>, style: Style) -> Node {
+    let color = ring(&style);
+    Node::new(role, name).styled(style).focus_color(color)
+}
+
+/// The contrast of WCAG, from 1 to 21.
+fn contrast(one: Color, other: Color) -> f64 {
+    let (one, other) = (luminance(one), luminance(other));
+    (one.max(other) + 0.05) / (one.min(other) + 0.05)
+}
+
+/// The relative luminance of WCAG.
+fn luminance(color: Color) -> f64 {
+    let linear = |channel: u8| {
+        let part = f64::from(channel) / 255.;
+        if part <= 0.040_45 {
+            part / 12.92
+        } else {
+            ((part + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2)
+}
 
 /// The font of the terminal, paths and key names.
 pub const FONT_FAMILY: &str = "JetBrains Mono";
@@ -248,24 +289,6 @@ mod tests {
             assert!(!has(&loaded, b"calt"));
             assert_eq!(loaded.len(), file.len());
         }
-    }
-
-    /// The relative luminance of WCAG.
-    fn luminance(color: Color) -> f64 {
-        let linear = |channel: u8| {
-            let part = f64::from(channel) / 255.;
-            if part <= 0.040_45 {
-                part / 12.92
-            } else {
-                ((part + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2)
-    }
-
-    fn contrast(one: Color, other: Color) -> f64 {
-        let (one, other) = (luminance(one), luminance(other));
-        (one.max(other) + 0.05) / (one.min(other) + 0.05)
     }
 
     #[test]

@@ -983,16 +983,16 @@ fn button(id: &str, label: &str, (fill, ink): (Color, Color), press: Option<Acti
         .height(Length::Px(36.))
         .radius(18.)
         .align(Align::Center);
-    let node = Node::new(Role::Button, label).id(id);
+    let node = |style| crate::look::focusable(Role::Button, label, style).id(id);
     let words = |ink| [pad(18.), medium(label, 12., ink), pad(18.)];
     match press {
-        Some(press) => {
-            View::new(node.styled(style.background(fill).foreground(ink).state_layer(ink)))
-                .children(words(ink))
-                .cursor(CursorStyle::Pointer)
-                .on_press(press)
-        }
-        None => View::new(node.disabled(true).styled(style.background(SURFACE_HIGH)))
+        Some(press) => View::new(node(
+            style.background(fill).foreground(ink).state_layer(ink),
+        ))
+        .children(words(ink))
+        .cursor(CursorStyle::Pointer)
+        .on_press(press),
+        None => View::new(node(style.background(SURFACE_HIGH)).disabled(true))
             .children(words(ON_SURFACE_VARIANT)),
     }
 }

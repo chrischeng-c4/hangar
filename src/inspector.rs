@@ -370,10 +370,9 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     };
     let art = symbol("inspector-toggle-symbol", MaterialSymbol::Dashboard, color);
     let button = V::new(
-        Node::new(Role::Button, name)
+        crate::look::focusable(Role::Button, name, style)
             .id("inspector-toggle-btn")
-            .disabled(!fits)
-            .styled(style),
+            .disabled(!fits),
     )
     .children([art]);
     if fits {
@@ -753,19 +752,20 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         (SURFACE_HIGH, ON_SURFACE_VARIANT, ON_SURFACE_VARIANT)
     };
     let pill = V::new(
-        Node::new(Role::Button, "Tab settings")
-            .id("info-auto-nudge")
-            .styled(
-                Style::row()
-                    .height(Length::Px(26.))
-                    .radius(13.)
-                    .gap(4.)
-                    .padding(5.)
-                    .align(Align::Center)
-                    .background(fill)
-                    .foreground(color)
-                    .state_layer(color),
-            ),
+        crate::look::focusable(
+            Role::Button,
+            "Tab settings",
+            Style::row()
+                .height(Length::Px(26.))
+                .radius(13.)
+                .gap(4.)
+                .padding(5.)
+                .align(Align::Center)
+                .background(fill)
+                .foreground(color)
+                .state_layer(color),
+        )
+        .id("info-auto-nudge"),
     )
     .children([
         symbol("info-auto-nudge-icon", MaterialSymbol::Bolt, bolt),

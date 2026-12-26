@@ -521,9 +521,8 @@ fn found(pr: &PullRequest, host: &str) -> Option<V> {
     let name = format!("Pull request #{}", pr.number);
     Some(match safe_link(pr.link.as_deref(), host) {
         Some(url) => V::new(
-            Node::new(Role::Button, format!("{name}, open in the browser"))
-                .id("inspector-pr-line")
-                .styled(style),
+            crate::look::focusable(Role::Button, format!("{name}, open in the browser"), style)
+                .id("inspector-pr-line"),
         )
         .children([body])
         .cursor(surface_app::CursorStyle::Pointer)
