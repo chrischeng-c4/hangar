@@ -3,6 +3,7 @@
 
 use std::io;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::caller::Outcome;
@@ -15,12 +16,15 @@ use crate::transport::{Now, SessionTransport, Steps};
 
 const CTRL_S: &[u8] = b"\x13";
 const ENTER: &[u8] = b"\r";
+const BACKSPACE: u8 = 0x7f;
 /// Without a key and without a change for this long, the box is as it looks.
 const QUIET: Duration = Duration::from_millis(150);
 /// How long a key may take until the screen shows what it did.
 const SHOWS: Duration = Duration::from_millis(1500);
 /// The same for the draft that comes back.
 const COMES_BACK: Duration = Duration::from_secs(1);
+/// What a look says is too old to type by it when the answer took longer.
+const FRESH: Duration = Duration::from_millis(200);
 const LOOK_AGAIN: Duration = Duration::from_millis(30);
 /// What the user typed last can look like the message, for example as a mark
 /// with the same number of lines. Then the message comes [`QUIET`] later at
@@ -63,6 +67,36 @@ pub struct Message {
     /// When it came. Letters of the user before that can still be on their way.
     pub(crate) came: Instant,
     pub(crate) whom: For,
+    /// Each tab has its own. Clones share it, so it lasts for all tries.
+    pub(crate) met: Met,
+}
+
+/// The program that a message has met first: a Claude Code, or an agent that
+/// waits for the user. The message is for no other one.
+pub(crate) type Met = Arc<OnceLock<String>>;
+
+/// Remembers the program of this look for the message, if it is the first.
+pub(crate) fn meet(met: &Met, now: &Now) {
+    let app = now.status.as_ref().and_then(|status| status.app.clone());
+    let there = || asks(now) || (now.is_claude_code() && input_box::read(&now.screen).is_some());
+    if let Some(app) = app.filter(|_| now.exit.is_none() && there()) {
+        let _ = met.set(app);
+    }
+}
+
+/// The same for a Claude Code whose box is out of view, for example below a
+/// page. At a prompt the report is an old one.
+fn meet_any(tab: &mut dyn Tab, message: &Message, now: &Now) {
+    meet(&message.met, now);
+    let unknown = message.met.get().is_none();
+    if unknown && now.exit.is_none() && now.is_claude_code() && !tab.at_prompt() {
+        remember(message, now);
+    }
+}
+
+fn remember(message: &Message, now: &Now) {
+    let app = now.status.as_ref().and_then(|status| status.app.clone());
+    let _ = message.met.set(app.unwrap_or_default());
 }
 
 /// Which program a message may reach.
@@ -104,7 +138,23 @@ pub enum Why {
     Full,
     NoText,
     NoStash,
+    /// It has a box, but does not take what is typed.
+    TakesNothing,
+    /// The same, and the box may have a blank.
+    KeepsBlank,
+    /// The looks take too long, see [`FRESH`].
+    Slow,
+    /// The same as below, before the text was typed.
+    QuestionFirst,
+    OtherFirst,
+    LostFirst,
+    /// Several lines go into an empty box only.
+    HasDraft,
     NotShown,
+    /// Nobody can see what became of the text.
+    NotRead,
+    /// The text is in the box, but the last look was not good enough for Enter.
+    NotReady,
     QuestionCame,
     OtherInput,
     /// The same behind the message, so an Enter there has sent it.
@@ -131,6 +181,8 @@ impl Why {
                 | Self::NotDrawn
                 | Self::HalfWritten
                 | Self::Full
+                | Self::HasDraft
+                | Self::Slow
         )
     }
 
@@ -147,7 +199,8 @@ impl Why {
             Self::Typing => "the input box changes all the time",
             Self::NotDrawn => {
                 "what the user typed last is not to be seen in the input box yet; \
-                wait 10 s and send it again"
+                wait 10 s and send it again; several lines without Enter, and a box \
+                with only blanks, can need 60 s"
             }
             Self::Full => "too much input waits for this tab",
             Self::NoText => "the message has no text that can be pasted; send keys with --no-enter",
@@ -158,6 +211,37 @@ impl Why {
                 "the connection was lost while the message was typed; it may have been sent"
             }
             Self::NoStash => "Ctrl+S did not put the draft aside",
+            Self::TakesNothing => {
+                "the input box did not react to a key as it should, so the message was not typed"
+            }
+            Self::KeepsBlank => {
+                "the input box did not react to a key as it should, so the message was not typed; \
+                 a blank may be in the input box"
+            }
+            Self::LostFirst => concat!(
+                crate::names::daemon!(),
+                " did not answer, so the message was not typed; a blank may be in the input box"
+            ),
+            Self::Slow => concat!(
+                crate::names::daemon!(),
+                " answers too slowly, so the message was not typed"
+            ),
+            Self::QuestionFirst => {
+                "a question came up, so the message was not typed; a blank may be in the input box"
+            }
+            Self::OtherFirst => {
+                "something else typed into the tab, so the message was not typed; \
+                 a blank may be in the input box"
+            }
+            Self::NotReady => {
+                "the message is in the input box, but the program did not show that it still takes \
+                 input, so Enter was not pressed"
+            }
+            Self::HasDraft => "the input box has a draft, so several lines were not typed",
+            Self::NotRead => {
+                "the input box could not be read after the message was typed, so Enter was not \
+                 pressed; the message may have arrived"
+            }
             Self::NotShown => {
                 "the input box does not hold exactly the message, so Enter was not pressed"
             }
@@ -188,6 +272,12 @@ pub enum Answer {
 }
 
 impl Answer {
+    /// Whether another try can be better. With a draft that was put aside it
+    /// would see another box.
+    fn passes(self) -> bool {
+        matches!(self, Self::Not { why, stashed: false } if why.passes())
+    }
+
     /// Why it was not sent, for the sender.
     pub(crate) fn reason(self) -> Option<String> {
         let Self::Not { why, stashed } = self else {
@@ -206,11 +296,13 @@ impl Answer {
     }
 
     /// The same, and whether it can have been sent all the same. Claude Code
-    /// can take an Enter later than anybody looks.
+    /// can take an Enter later than anybody looks, and also a text that is in
+    /// its box.
     pub(crate) fn not_sent(self) -> Option<(String, Outcome)> {
         let outcome = match self {
             Self::Not {
-                why: Why::Unknown | Why::StillThere | Why::TypedBehind,
+                why:
+                    Why::Unknown | Why::StillThere | Why::TypedBehind | Why::NotReady | Why::NotRead,
                 ..
             } => Outcome::Unknown,
             _ => Outcome::NotDone,
@@ -297,16 +389,14 @@ pub(crate) fn deliver_until(to: &dyn SessionTransport, message: &Message, end: I
     let end = end.max(Instant::now() + WAITS);
     loop {
         let answer = to.deliver(message.clone());
-        match answer {
-            Answer::Not { why, .. } if why.passes() && Instant::now() < end => {
-                std::thread::sleep(NEXT_TRY);
-            }
-            Answer::Sent(_) => {
-                to.acknowledge_status();
-                return answer;
-            }
-            Answer::Not { .. } => return answer,
+        if answer.passes() && Instant::now() < end {
+            std::thread::sleep(NEXT_TRY);
+            continue;
         }
+        if matches!(answer, Answer::Sent(_)) {
+            to.acknowledge_status();
+        }
+        return answer;
     }
 }
 
@@ -371,6 +461,8 @@ pub(crate) fn worked(message: &Call) -> bool {
 struct Course {
     /// `Ctrl+S` was pressed for a draft.
     stashed: bool,
+    /// Blanks were typed or removed, and nobody has seen the box empty since.
+    blanks: bool,
     typed: bool,
     entered: bool,
 }
@@ -384,6 +476,7 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
             (_, _, true) => Why::Unknown,
             (io::ErrorKind::Interrupted, _, false) => Why::Ended,
             (_, true, false) => Why::Unknown,
+            (_, false, false) if course.blanks => Why::LostFirst,
             (_, false, false) => Why::NoAnswer,
         })
     });
@@ -411,6 +504,7 @@ fn attempt(
     }
     let mut now = tab.look()?;
     let mut missing = false;
+    meet_any(tab, message, &now);
     let text = message.text.replace(['\x1b', '\x03'], "");
     if now.exit.is_none() && now.is_claude_code() {
         if text.trim().is_empty() {
@@ -420,7 +514,7 @@ fn attempt(
             if now.screen.scroll_offset > 0 {
                 tab.to_bottom();
             }
-            match settled(tab, message.came)? {
+            match settled(tab, message)? {
                 Ok(quiet) => (now, missing) = quiet,
                 Err(why) => return Ok(Err(why)),
             }
@@ -441,6 +535,7 @@ fn attempt(
     }
     if !now.is_claude_code() {
         if tab.half_written() && !tab.at_prompt() {
+            remember(message, &now);
             return Ok(Err(Why::HalfWritten));
         }
         return as_before(tab, message, &now, course);
@@ -449,11 +544,17 @@ fn attempt(
         if tab.at_prompt() {
             return as_before(tab, message, &now, course);
         }
+        remember(message, &now);
         return Ok(Err(Why::NoBox));
     };
     let mut writes = now.typed;
+    let blanks = blanks(&now, &found);
     match (&found.content, found.stashed) {
         (Content::Shell, _) => return Ok(Err(Why::ShellMode)),
+        // The letters could be there by then, and a Backspace would take them.
+        _ if missing && blanks.is_some_and(|n| n > 0) => return Ok(Err(Why::NotDrawn)),
+        // `Ctrl+S` does nothing for them, or brings an older stash back.
+        _ if blanks.is_some() => {}
         (Content::Draft(_), true) => return Ok(Err(Why::TwoDrafts)),
         (Content::Empty, _) => {}
         (Content::Draft(_), false) if found.menu => return Ok(Err(Why::Menu)),
@@ -464,12 +565,18 @@ fn attempt(
             course.stashed = true;
             tab.write(CTRL_S)?;
             writes += 1;
-            let aside = |found: Option<&InputBox>| {
-                found.is_some_and(|b| b.stashed && b.content == Content::Empty)
-            };
-            let (seen, after) = until(tab, SHOWS, aside)?;
+            let aside =
+                |b: Option<&InputBox>| b.is_some_and(|b| b.stashed && b.content == Content::Empty);
+            let (seen, after) = until_now(tab, SHOWS, |now, b, fresh| {
+                fresh && takes_paste(now) && aside(b)
+            })?;
             if !seen {
-                return Ok(Err(Why::NoStash));
+                let stashed = aside(input_box::read(&after.screen).as_ref());
+                return Ok(Err(match stashed {
+                    true if takes_paste(&after) => Why::Slow,
+                    true => Why::TakesNothing,
+                    false => Why::NoStash,
+                }));
             }
             if after.typed != writes {
                 return Ok(Err(Why::OtherInput));
@@ -480,6 +587,15 @@ fn attempt(
     if !course.stashed && !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
+    // That it put a draft aside shows the same. Before blanks a `/command` is
+    // not one.
+    let sign = has_controls(&text);
+    if let Some(blanks) = blanks.filter(|n| *n > 0 || sign) {
+        match takes_input(tab, writes, blanks, sign, course)? {
+            Ok(now) => writes = now.typed,
+            Err(why) => return Ok(Err(why)),
+        }
+    }
     // Always as a paste: typed letters are commands in vim mode.
     course.typed = true;
     // An Enter right behind a backslash only makes a new line.
@@ -487,10 +603,14 @@ fn attempt(
     tab.write(&input::paste(&format!("{text}{end}"), true))?;
     writes += 1;
     let shown = |found: Option<&InputBox>| found.is_some_and(|b| holds(b, &text));
+    let end = tab.now() + SHOWS;
     let (seen, mut now) = until(tab, SHOWS, shown)?;
+    let mut ready = false;
     if seen {
         tab.pause(BEFORE_ENTER)?;
-        now = tab.look()?;
+        let left = end.saturating_duration_since(tab.now());
+        (ready, now) = until_now(tab, left, |_, _, fresh| fresh)?;
+        ready &= takes_paste(&now);
     }
     let there = input_box::read(&now.screen);
     // First: an Enter of the others can have sent it. Behind this nobody else
@@ -504,8 +624,12 @@ fn attempt(
     // Letters that never came can stand in front of what is in view.
     let whole = |b: &InputBox| holds(b, &text) && !(missing && b.cut);
     let Some(there) = there.filter(whole) else {
-        return Ok(Err(Why::NotShown));
+        let unread = !takes_paste(&now) || tab.at_prompt();
+        return Ok(Err(if unread { Why::NotRead } else { Why::NotShown }));
     };
+    if !ready {
+        return Ok(Err(Why::NotReady));
+    }
     note_work(message, &now);
     course.entered = true;
     tab.write(ENTER)?;
@@ -532,6 +656,123 @@ fn attempt(
     Ok(Ok(draft))
 }
 
+/// Line ends and other control characters.
+fn has_controls(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
+/// Whether keys that go in without Enter need a box that reacts. A single key
+/// such as an arrow or Return does not.
+fn is_several_lines(text: &str, writes: &Steps) -> bool {
+    if is_pasted(writes) {
+        return has_controls(text);
+    }
+    text.contains(['\r', '\n']) && text.chars().any(|c| !c.is_control())
+}
+
+fn is_pasted(writes: &Steps) -> bool {
+    writes
+        .first()
+        .is_some_and(|w| w.1.starts_with(b"\x1b[200~"))
+}
+
+/// Whether a text without Enter goes to [`deliver`] although Claude Code runs
+/// already: several lines for its empty box, or without bracketed paste.
+pub(crate) fn needs_sign(text: &str, writes: &Steps, now: &Now) -> bool {
+    let runs = now.exit.is_none() && now.is_claude_code() && !asks(now);
+    let empty = || input_box::read(&now.screen).is_some_and(|b| blanks(now, &b).is_some());
+    // The box can be below what the user looks at.
+    let below = now.screen.scroll_offset > 0;
+    let maybe = || below || !now.screen.bracketed_paste || empty();
+    runs && is_several_lines(text, writes) && maybe()
+}
+
+/// Claude Code runs, and it takes a text as a paste.
+fn takes_paste(now: &Now) -> bool {
+    now.exit.is_none() && now.is_claude_code() && now.screen.bracketed_paste
+}
+
+/// How many blanks are before the cursor in a box with nothing else. `None`
+/// when there is something else in it.
+fn blanks(now: &Now, found: &InputBox) -> Option<usize> {
+    match &found.content {
+        Content::Empty => Some(0),
+        Content::Draft(text) if text.is_empty() && !found.shell => {
+            let (column, line) = now.screen.cursor_cell?;
+            let first = now.screen.row(line).first()?.character == '❯';
+            usize::from(column).checked_sub(2).filter(|_| first)
+        }
+        _ => None,
+    }
+}
+
+/// Sees that the program takes what is typed. The `there` blanks that are alone
+/// in its box are removed first. For a `sign` the empty box gets a blank, and
+/// then two Backspaces. One is too many: the box of Claude Code leaves it out.
+/// In the normal mode of vim the blanks stay, and the text comes to stand
+/// before them. All looks have one end.
+/// `writes` is the count before. Gives the last look.
+fn takes_input(
+    tab: &mut dyn Tab,
+    mut writes: u64,
+    there: usize,
+    sign: bool,
+    course: &mut Course,
+) -> io::Result<Result<Now, Why>> {
+    course.blanks = true;
+    let end = tab.now() + SHOWS;
+    let mut step = |bytes: &[u8], wanted: usize| -> io::Result<Result<Now, Why>> {
+        tab.write(bytes)?;
+        writes += 1;
+        let left = end.saturating_duration_since(tab.now());
+        let shows = |now: &Now, b: Option<&InputBox>| {
+            takes_paste(now) && b.and_then(|b| blanks(now, b)) == Some(wanted)
+        };
+        let (seen, now) = until_now(tab, left, |now, b, fresh| fresh && shows(now, b))?;
+        Ok(if asks(&now) {
+            Err(Why::QuestionFirst)
+        } else if now.typed != writes {
+            Err(Why::OtherFirst)
+        } else if seen {
+            Ok(now)
+        } else if shows(&now, input_box::read(&now.screen).as_ref()) {
+            Err(Why::Slow)
+        } else if wanted == 0 {
+            Err(Why::KeepsBlank)
+        } else {
+            Err(Why::TakesNothing)
+        })
+    };
+    let mut keys = Vec::new();
+    if there > 0 {
+        keys.push((vec![BACKSPACE; there], 0));
+    }
+    if sign {
+        keys.push((input::paste(" ", true), 1));
+        keys.push((vec![BACKSPACE; 2], 0));
+    }
+    let mut last = Err(Why::TakesNothing);
+    for (bytes, wanted) in keys {
+        last = step(&bytes, wanted)?;
+        if let Err(why) = &last {
+            // A slow program can show the blank later. A second Backspace
+            // could take a letter that the user typed before it, and also this
+            // one could behind somebody else's. In a question it is a key. In the
+            // normal mode of vim it takes nothing, so a late blank stays there.
+            if wanted > 0 && matches!(why, Why::TakesNothing | Why::Slow) {
+                tab.write(&[BACKSPACE])?;
+            }
+            break;
+        }
+    }
+    if last.is_ok() {
+        // The tab counts these keys as keys of the user.
+        tab.keys_are_drawn();
+        course.blanks = false;
+    }
+    Ok(last)
+}
+
 pub(crate) fn asks(now: &Now) -> bool {
     let status = now.status.as_ref();
     status.is_some_and(|status| status.app.is_some() && status.state == State::Blocked)
@@ -540,25 +781,27 @@ pub(crate) fn asks(now: &Now) -> bool {
 /// Looks until the last key is on the screen: a while without a key and
 /// without another box, and the box shows what the user typed last. Also says
 /// whether a text is missing there that may still come.
-fn settled(tab: &mut dyn Tab, came: Instant) -> io::Result<Result<(Now, bool), Why>> {
+fn settled(tab: &mut dyn Tab, message: &Message) -> io::Result<Result<(Now, bool), Why>> {
     let end = tab.now() + SHOWS;
     // Later keys of this window stay behind the message.
     let keys = tab.last_keys();
     let mut before = tab.look()?;
     loop {
+        meet_any(tab, message, &before);
         tab.pause(QUIET)?;
-        let now = tab.look()?;
-        let same = input_box::read(&now.screen) == input_box::read(&before.screen);
+        let (now, fresh) = look(tab)?;
+        let same = input_box::read(&now.screen) == input_box::read(&before.screen)
+            && now.typed == before.typed;
         // Without a box there is nothing to compare.
         let text = input_box::before_cursor(&now.screen).filter(|_| !asks(&now));
         let drawn = text.map(|text| keys.drawn(&text));
-        let done = drawn.is_none_or(|drawn| keys.are_old(drawn, came, tab.now()));
+        let done = drawn.is_none_or(|drawn| keys.are_old(drawn, message.came, tab.now()));
         let missing = drawn == Some(Drawn::Missing);
         // The keys behind the message go on until the next try.
         if missing && !done {
             return Ok(Err(Why::NotDrawn));
         }
-        if same && done && now.typed == before.typed {
+        if same && done && fresh {
             if drawn.is_some() && !missing {
                 tab.keys_are_drawn();
             }
@@ -566,10 +809,18 @@ fn settled(tab: &mut dyn Tab, came: Instant) -> io::Result<Result<(Now, bool), W
             return Ok(Ok((now, hides)));
         }
         if tab.now() >= end {
-            return Ok(Err(Why::Typing));
+            let slow = same && done;
+            return Ok(Err(if slow { Why::Slow } else { Why::Typing }));
         }
         before = now;
     }
+}
+
+/// Also says whether it is [`FRESH`].
+fn look(tab: &mut dyn Tab) -> io::Result<(Now, bool)> {
+    let asked = tab.now();
+    let now = tab.look()?;
+    Ok((now, tab.now() - asked <= FRESH))
 }
 
 /// Sees that the draft is back in the box, and helps once.
@@ -605,10 +856,19 @@ fn until(
     limit: Duration,
     wanted: impl Fn(Option<&InputBox>) -> bool,
 ) -> io::Result<(bool, Now)> {
+    until_now(tab, limit, |_, found, _| wanted(found))
+}
+
+/// The same with all that a look gives, and whether it is [`FRESH`].
+fn until_now(
+    tab: &mut dyn Tab,
+    limit: Duration,
+    wanted: impl Fn(&Now, Option<&InputBox>, bool) -> bool,
+) -> io::Result<(bool, Now)> {
     let end = tab.now() + limit;
     loop {
-        let now = tab.look()?;
-        let seen = wanted(input_box::read(&now.screen).as_ref());
+        let (now, fresh) = look(tab)?;
+        let seen = wanted(&now, input_box::read(&now.screen).as_ref(), fresh);
         if seen || tab.now() >= end {
             return Ok((seen, now));
         }
@@ -698,25 +958,58 @@ fn keys(
     enter: bool,
     course: &mut Course,
 ) -> io::Result<Result<Draft, Why>> {
-    let now = tab.look()?;
+    let writes = |now: &Now| match (message.text.is_empty(), enter) {
+        (true, true) => vec![(Duration::ZERO, ENTER.to_vec())],
+        (true, false) => Steps::new(),
+        _ => steps(&message.text, message.paste, enter, now),
+    };
+    let (fresh, mut now) = until_now(tab, SHOWS, |_, _, fresh| fresh)?;
+    let mut missing = false;
+    if takes_paste(&now) && !asks(&now) && is_several_lines(&message.text, &writes(&now)) {
+        if now.screen.scroll_offset > 0 {
+            tab.to_bottom();
+        }
+        match settled(tab, message)? {
+            Ok(quiet) => (now, missing) = quiet,
+            Err(why) => return Ok(Err(why)),
+        }
+    }
     if now.exit.is_some() || !now.is_claude_code() {
         return Ok(Err(Why::Ended));
     }
     if asks(&now) {
         return Ok(Err(question(tab, message)));
     }
-    if !now.screen.bracketed_paste || input_box::read(&now.screen).is_none() {
+    let found = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste);
+    let Some(found) = found else {
         let ended = tab.at_prompt();
         return Ok(Err(if ended { Why::Ended } else { Why::NoBox }));
+    };
+    let writes = writes(&now);
+    let sign = is_several_lines(&message.text, &writes);
+    let blanks = blanks(&now, &found);
+    if sign && blanks.is_none() {
+        return Ok(Err(match found.content {
+            Content::Shell => Why::ShellMode,
+            _ => Why::HasDraft,
+        }));
+    }
+    // It can still come in front of the lines.
+    if sign && missing {
+        return Ok(Err(Why::NotDrawn));
+    }
+    if !fresh {
+        return Ok(Err(Why::Slow));
     }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
-    let writes = match (message.text.is_empty(), enter) {
-        (true, true) => vec![(Duration::ZERO, ENTER.to_vec())],
-        (true, false) => Steps::new(),
-        _ => steps(&message.text, message.paste, enter, &now),
-    };
+    if let Some(blanks) = blanks.filter(|_| sign) {
+        match takes_input(tab, now.typed, blanks, sign, course)? {
+            Ok(after) => now = after,
+            Err(why) => return Ok(Err(why)),
+        }
+    }
     note_work(message, &now);
     course.typed = true;
     for (pause, bytes) in writes {
@@ -726,14 +1019,21 @@ fn keys(
     Ok(Ok(Draft::None))
 }
 
-/// For a program that is not Claude Code, such as a shell.
+/// For a program that is not Claude Code, such as a shell. A message that has
+/// met another program is not for this one.
 fn as_before(
     tab: &mut dyn Tab,
     message: &Message,
     now: &Now,
     course: &mut Course,
 ) -> io::Result<Result<Draft, Why>> {
-    if message.whom != For::Anyone {
+    let app = now.status.as_ref().and_then(|status| status.app.as_ref());
+    // For Claude Code the prompt was seen already. Another answer changes nothing.
+    let another = message.met.get().is_some_and(|met| {
+        let gone = now.is_claude_code() || tab.at_prompt();
+        app != Some(met) || gone
+    });
+    if message.whom != For::Anyone || another {
         return Ok(Err(Why::Ended));
     }
     if !message.call.begin() {
@@ -880,6 +1180,10 @@ mod tests {
         last_keys: LastKeys,
         time: Instant,
         writes: Vec<Vec<u8>>,
+        /// The last look before each of them.
+        looked: Vec<usize>,
+        /// Whether there were keys before each of them that count as not drawn.
+        undrawn: Vec<bool>,
         /// Somebody else types after this many writes.
         other_after: Option<usize>,
         /// Instead of the stand-in: a program that draws this.
@@ -889,6 +1193,8 @@ mod tests {
         /// This write arrives, and its answer is lost.
         lost_write: Option<usize>,
         prompt: bool,
+        /// The answers to the next questions about the prompt.
+        prompts: Vec<bool>,
         /// The user has scrolled up, and sees older lines.
         scrolled: usize,
         /// How long the program needs to draw, and what it drew when.
@@ -904,6 +1210,51 @@ mod tests {
         works_from: Option<usize>,
         /// How many writes there were before that look.
         worked_after: Option<usize>,
+        /// The box does not react to a key after this many writes.
+        deaf_after: Option<usize>,
+        /// From then on the keys are only shown behind the cursor.
+        mirror: Option<Mirror>,
+        /// From this many writes on bracketed paste is off.
+        no_paste_from: Option<usize>,
+        /// From this look on another program is there. The second one says
+        /// whether it marks its prompt.
+        other_from: Option<(usize, bool)>,
+        /// How long the answer to each of these looks takes.
+        slow: (std::ops::Range<usize>, Duration),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Mirror {
+        /// `^[` for an Escape.
+        Carets,
+        /// Control characters as they are.
+        Plain,
+    }
+
+    impl Mirror {
+        /// What stands behind the cursor then. A Backspace takes back what is in
+        /// the line, and nothing before it.
+        fn shows(self, typed: &[Vec<u8>]) -> String {
+            let (mut line, mut shown) = (Vec::new(), String::new());
+            for key in typed.concat() {
+                match key {
+                    BACKSPACE => {
+                        let width = match line.pop() {
+                            None => 0,
+                            Some(0x1b) if self == Self::Carets => 2,
+                            Some(0x1b) => 0,
+                            Some(_) => 1,
+                        };
+                        shown.push_str(&"\x08 \x08".repeat(width));
+                        continue;
+                    }
+                    0x1b if self == Self::Carets => shown.push_str("^["),
+                    key => shown.push(char::from(key)),
+                }
+                line.push(key);
+            }
+            shown
+        }
     }
 
     impl Model {
@@ -919,16 +1270,24 @@ mod tests {
                 last_keys: LastKeys::default(),
                 time,
                 writes: Vec::new(),
+                looked: Vec::new(),
+                undrawn: Vec::new(),
                 other_after: None,
                 screen: None,
                 broken_after: None,
                 lost_write: None,
                 prompt: false,
+                prompts: Vec::new(),
                 scrolled: 0,
                 leaves: None,
                 looks: 0,
                 works_from: None,
                 worked_after: None,
+                deaf_after: None,
+                mirror: None,
+                no_paste_from: None,
+                other_from: None,
+                slow: (0..0, Duration::ZERO),
             }
         }
 
@@ -978,6 +1337,7 @@ mod tests {
             call: Call::default(),
             came: Instant::now(),
             whom: For::Anyone,
+            met: Met::default(),
         }
     }
 
@@ -1020,7 +1380,19 @@ mod tests {
             let hangs = self.hangs_until.is_some_and(|until| self.time < until);
             let seen = seen.rfind(|(at, _)| !hangs && *at + self.lag <= self.time);
             let claude = &seen.unwrap_or(&self.drawn[0]).1;
-            let screen = self.screen.clone().unwrap_or_else(|| claude.screen());
+            let mut screen = self.screen.clone().unwrap_or_else(|| claude.screen());
+            if let (Some(mirror), Some(n)) = (self.mirror, self.deaf_after) {
+                screen.push_str(&mirror.shows(self.writes.get(n..).unwrap_or_default()));
+            }
+            if self.no_paste_from.is_some_and(|n| self.writes.len() >= n) {
+                screen.push_str("\x1b[?2004l");
+            }
+            if let Some((_, marks)) = self.other_from.filter(|(n, _)| self.looks >= *n) {
+                (screen, self.prompt) = ("> ".into(), marks);
+            }
+            if self.slow.0.contains(&self.looks) {
+                self.time += self.slow.1;
+            }
             let (columns, rows) = (self.claude.columns as u16, self.claude.rows as u16);
             let mut seen = snapshot_from_vt(columns, rows, screen.as_bytes());
             if self.scrolled > 0 {
@@ -1037,9 +1409,14 @@ mod tests {
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.writes.push(bytes.to_vec());
+            let old = self.last_keys.are_old(Drawn::NoProof, self.time, self.time);
+            self.undrawn.push(!old);
             self.last_keys.note(bytes, self.time);
+            self.looked.push(self.looks);
             self.typed += 1;
-            self.claude.key(bytes);
+            if self.deaf_after.is_none_or(|n| self.writes.len() <= n) {
+                self.claude.key(bytes);
+            }
             self.drawn.push((self.time, self.claude.clone()));
             if self.other_after == Some(self.writes.len()) {
                 self.typed += 1;
@@ -1075,7 +1452,10 @@ mod tests {
         }
 
         fn at_prompt(&mut self) -> bool {
-            self.prompt
+            match self.prompts.is_empty() {
+                true => self.prompt,
+                false => self.prompts.remove(0),
+            }
         }
 
         fn to_bottom(&mut self) {
@@ -1232,18 +1612,75 @@ mod tests {
 
     /// The box does not tell them from what was there before.
     #[test]
-    fn a_blank_or_an_emoji_that_is_drawn_late_is_a_draft() {
+    fn a_blank_or_an_emoji_that_is_drawn_late_is_waited_for() {
         for lag in [200, 400, 900] {
-            for key in [" ", "👍"] {
+            // A box with only a blank counts as an empty one.
+            for (key, draft, left) in [(" ", Draft::None, ""), ("👍", Draft::Restored, "👍")] {
                 let mut tab = Model::new(FakeClaude::default());
                 tab.lag = ms(lag);
                 tab.user(key);
                 let answer = tab.deliver("hi");
-                assert_eq!(answer, Answer::Sent(Draft::Restored), "{lag} {key:?}");
+                assert_eq!(answer, Answer::Sent(draft), "{lag} {key:?}");
                 assert_eq!(tab.claude.sent, ["hi"], "{lag} {key:?}");
-                assert_eq!(tab.claude.draft(), key);
+                assert_eq!(tab.claude.draft(), left);
             }
         }
+    }
+
+    /// Rusterm types the blank and the Backspaces itself. The text behind them
+    /// does not count them as keys that are still to be drawn.
+    #[test]
+    fn the_blank_is_no_key_of_the_user() {
+        for whom in [For::Anyone, For::ClaudeKeys { enter: false }] {
+            let mut tab = Model::new(FakeClaude::default());
+            assert_eq!(held(&mut tab, "one\ntwo", whom), Answer::Sent(Draft::None));
+            assert_eq!(tab.undrawn[..3], [false, true, false], "{whom:?}");
+        }
+    }
+
+    /// Nothing tells a command of vim from letters that come late, so several
+    /// lines do not go behind them for a while.
+    #[test]
+    fn held_keys_of_several_lines_wait_for_letters_that_are_not_there() {
+        for (seconds, want) in [
+            (5, not(Why::NotDrawn)),
+            (20, not(Why::NotDrawn)),
+            (70, Answer::Sent(Draft::None)),
+        ] {
+            let mut claude = FakeClaude::default();
+            claude.normal_mode = true;
+            let mut tab = Model::new(claude);
+            tab.user("dw");
+            tab.time += Duration::from_secs(seconds);
+            let message = Message {
+                whom: For::ClaudeKeys { enter: false },
+                came: tab.time,
+                ..message("one\ntwo")
+            };
+            assert_eq!(try_now(&mut tab, &message), want, "{seconds}");
+            assert_eq!(tab.writes.is_empty(), seconds < 60, "{seconds}");
+        }
+    }
+
+    /// Only a text that is in the box can have been carried out.
+    #[test]
+    fn each_reason_before_the_text_says_that_nothing_was_carried_out() {
+        for why in [
+            Why::TakesNothing,
+            Why::KeepsBlank,
+            Why::Slow,
+            Why::QuestionFirst,
+            Why::OtherFirst,
+            Why::LostFirst,
+            Why::HasDraft,
+        ] {
+            let (text, outcome) = not(why).not_sent().unwrap();
+            assert_eq!(outcome, Outcome::NotDone, "{text}");
+            assert!(text.contains("not typed"), "{text}");
+        }
+        let (text, outcome) = not(Why::NotReady).not_sent().unwrap();
+        assert_eq!(outcome, Outcome::Unknown);
+        assert!(text.contains("Enter was not pressed"), "{text}");
     }
 
     #[test]
@@ -1265,6 +1702,7 @@ mod tests {
                 "{reason}"
             );
             assert!(reason.contains("wait 10 s and send it again"), "{reason}");
+            assert!(reason.contains("60 s"), "{reason}");
             // The keys behind it wait for so long.
             assert!(tab.time - start <= QUIET, "{:?}", tab.time - start);
             assert_eq!(tab.deliver("hi"), answer);
@@ -1575,7 +2013,11 @@ mod tests {
             tab.lag = Duration::from_millis(400);
             tab.other(typed);
             let answer = tab.send(text);
-            assert_eq!(answer, not(Why::NotShown), "{typed:?} {text:?}");
+            if text.contains('\n') {
+                not_typed(answer, &tab, text);
+            } else {
+                assert_eq!(answer, not(Why::NotShown), "{typed:?} {text:?}");
+            }
             assert!(tab.claude.sent.is_empty());
         }
     }
@@ -1686,6 +2128,638 @@ mod tests {
         assert_eq!(tab.send("dd"), Answer::Sent(Draft::Restored));
         assert_eq!(tab.claude.sent, ["dd"]);
         assert_eq!(tab.claude.draft(), "my draft");
+    }
+
+    fn blank() -> Vec<u8> {
+        input::paste(" ", true)
+    }
+
+    /// The second one is for an empty box. Claude Code leaves it out.
+    const TWO_BACK: &[u8] = b"\x7f\x7f";
+
+    #[test]
+    fn several_lines_are_typed_when_a_blank_was_taken_and_removed() {
+        let long = "a\nb\nc\nd\ne\nf";
+        for text in ["one\ntwo", "/x\ny", "!a\nb", "a\tb", "one\rtwo", long] {
+            for (inline, stash) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut claude = FakeClaude::default();
+                claude.inline = inline;
+                claude.stash = stash.then(|| ("older".into(), false));
+                let mut tab = Model::new(claude);
+                assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{text:?}");
+                assert_eq!(tab.claude.sent, [text.replace('\r', "\n")]);
+                let whole = input::paste(text, true);
+                let want = [blank(), TWO_BACK.into(), whole, ENTER.into()];
+                assert_eq!(tab.writes, want, "{text:?} {inline} {stash}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_line_is_typed_without_a_blank_before_it() {
+        for normal_mode in [false, true] {
+            for text in ["hi", "!ls", "/help"] {
+                let mut claude = FakeClaude::default();
+                claude.normal_mode = normal_mode;
+                let mut tab = Model::new(claude);
+                assert_eq!(tab.send(text), Answer::Sent(Draft::None));
+                assert_eq!(tab.writes, [input::paste(text, true), ENTER.into()]);
+            }
+        }
+    }
+
+    /// The blank stays there, behind the text. The comparison leaves it out.
+    #[test]
+    fn in_normal_mode_of_vim_several_lines_arrive_before_the_blank() {
+        for text in ["/x\ny", "a\nb\nc\nd\ne\nf"] {
+            let mut claude = FakeClaude::default();
+            claude.normal_mode = true;
+            let mut tab = Model::new(claude);
+            assert_eq!(tab.send(text), Answer::Sent(Draft::None));
+            assert_eq!(tab.claude.sent, [format!("{text} ")]);
+        }
+    }
+
+    /// Blanks that are there already, for example because the program took one
+    /// late, are removed first. `Ctrl+S` does nothing for them, or brings an
+    /// older stash back.
+    #[test]
+    fn a_box_with_only_blanks_is_an_empty_one() {
+        for blanks in ["", " ", "   "] {
+            for stash in [false, true] {
+                for text in ["/help", "one\ntwo"] {
+                    let mut claude = FakeClaude::with_draft(blanks);
+                    claude.stash = stash.then(|| ("older".into(), false));
+                    let mut tab = Model::new(claude);
+                    let what = format!("{blanks:?} {stash} {text:?}");
+                    assert_eq!(tab.send(text), Answer::Sent(Draft::None), "{what}");
+                    assert_eq!(tab.claude.sent, [text], "{what}");
+                    assert_eq!(tab.claude.stash_keys, 0, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Keys that are only shown are no reaction of the box.
+    #[test]
+    fn a_box_that_does_not_react_gets_no_lines() {
+        for mirror in [None, Some(Mirror::Carets), Some(Mirror::Plain)] {
+            for deaf_after in [0, 1] {
+                for blanks in (0..13).map(|n| " ".repeat(n)) {
+                    for whom in [For::Anyone, For::Claude, KEYS] {
+                        let mut tab = Model::new(FakeClaude::with_draft(&blanks));
+                        (tab.deaf_after, tab.mirror) = (Some(deaf_after), mirror);
+                        let what = format!("{mirror:?} {deaf_after} {blanks:?} {whom:?}");
+                        not_typed(held(&mut tab, "one\ntwo", whom), &tab, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nothing of the text went in, and the sender hears that.
+    #[track_caller]
+    fn not_typed(answer: Answer, tab: &Model, what: &str) {
+        let typed = String::from_utf8(tab.writes.concat()).unwrap();
+        let sign = typed.replace("\x1b[200~ \x1b[201~", "").replace('\x7f', "");
+        assert_eq!(sign, "", "{what}");
+        let Answer::Not { why, stashed } = answer else {
+            panic!("{what}: {answer:?}");
+        };
+        // A new try would only add another blank.
+        assert!(!stashed && !why.passes(), "{what}: {why:?}");
+        let why = answer.reason().unwrap();
+        assert!(why.contains("the message was not typed"), "{what}: {why}");
+    }
+
+    /// Claude Code has it on while its box waits for a text.
+    #[test]
+    fn several_lines_need_bracketed_paste_at_each_look() {
+        for from in [1, 2] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.no_paste_from = Some(from);
+            let answer = tab.send("one\ntwo");
+            not_typed(answer, &tab, &from.to_string());
+            // After the second look nobody knows whether the blank is gone.
+            let why = [Why::TakesNothing, Why::KeepsBlank][from - 1];
+            assert_eq!(answer, not(why));
+            let back: &[u8] = if from == 1 { &[BACKSPACE] } else { TWO_BACK };
+            assert_eq!(tab.writes, [blank(), back.into()]);
+        }
+    }
+
+    #[test]
+    fn a_key_of_someone_else_at_the_blank_stops_the_lines() {
+        for after in [1, 2] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.other_after = Some(after);
+            not_typed(tab.send("one\ntwo"), &tab, &after.to_string());
+            assert_eq!(tab.writes.len(), after);
+        }
+    }
+
+    #[test]
+    fn a_question_or_a_lost_connection_at_the_blank_stops_the_lines() {
+        let mut claude = FakeClaude::default();
+        claude.asks_after_paste = true;
+        let mut tab = Model::new(claude);
+        not_typed(tab.send("one\ntwo"), &tab, "a question");
+        assert_eq!(tab.writes, [blank()]);
+        let mut tab = Model::new(FakeClaude::default());
+        tab.broken_after = Some(1);
+        let answer = tab.send("one\ntwo");
+        not_typed(answer, &tab, "no answer");
+        assert_eq!(answer, not(Why::LostFirst));
+        assert_eq!(tab.writes, [blank()]);
+    }
+
+    /// That it put the draft aside shows the same.
+    #[test]
+    fn several_lines_behind_a_draft_need_no_blank() {
+        let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+        assert_eq!(tab.send("one\ntwo"), Answer::Sent(Draft::Restored));
+        let whole = input::paste("one\ntwo", true);
+        assert_eq!(tab.writes, [CTRL_S.into(), whole, ENTER.into()]);
+    }
+
+    /// Return between letters is several lines too, but it stays a key.
+    #[test]
+    fn held_keys_of_several_lines_need_an_empty_box_and_a_sign() {
+        let whom = For::ClaudeKeys { enter: false };
+        for text in ["one\ntwo", "o\rb"] {
+            let mut tab = Model::new(FakeClaude::default());
+            assert_eq!(held(&mut tab, text, whom), Answer::Sent(Draft::None));
+            assert_eq!(tab.writes[..2], [blank(), TWO_BACK.into()]);
+            let as_keys = tab.writes[2..] == [b"o\rb".to_vec()];
+            assert_eq!(as_keys, text == "o\rb", "{:?}", tab.writes);
+
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            let answer = held(&mut tab, text, whom);
+            assert!(tab.writes.is_empty(), "{text:?} {:?}", tab.writes);
+            let why = answer.reason().unwrap();
+            assert!(why.contains("draft") && why.contains("not typed"), "{why}");
+            // The user can finish the draft.
+            assert!(matches!(answer, Answer::Not { why, .. } if why.passes()));
+        }
+        // A key alone goes into any box.
+        for text in ["\r", "\x1b[A", "one"] {
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            assert_eq!(held(&mut tab, text, whom), Answer::Sent(Draft::None));
+            assert_eq!(tab.writes, [text.as_bytes().to_vec()]);
+        }
+    }
+
+    /// What the user typed right before is not on the screen yet.
+    #[test]
+    fn held_keys_of_several_lines_wait_for_the_last_keys_of_the_user() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.lag = Duration::from_millis(60);
+        tab.user("ok");
+        let whom = For::ClaudeKeys { enter: false };
+        assert_eq!(held(&mut tab, "one\ntwo", whom), not(Why::HasDraft));
+        assert!(tab.writes.is_empty());
+        assert_eq!(tab.claude.draft(), "ok");
+    }
+
+    #[test]
+    fn held_keys_of_several_lines_go_to_the_box_below_and_not_into_shell_mode() {
+        let whom = For::ClaudeKeys { enter: false };
+        let mut tab = Model::new(FakeClaude::default());
+        tab.scrolled = 3;
+        assert_eq!(held(&mut tab, "one\ntwo", whom), Answer::Sent(Draft::None));
+        assert_eq!(tab.claude.draft(), "one\ntwo");
+        let mut claude = FakeClaude::default();
+        claude.shell = true;
+        let mut tab = Model::new(claude);
+        assert_eq!(held(&mut tab, "one\ntwo", whom), not(Why::ShellMode));
+        assert!(tab.writes.is_empty());
+    }
+
+    /// In the first look the box is there, and in a later one another program.
+    #[test]
+    fn a_message_is_for_the_program_of_its_first_look() {
+        for text in ["hi", "one\ntwo"] {
+            for draft in ["", "my draft", "  "] {
+                for look in 4..24 {
+                    let (look, marks) = (look / 2, look % 2 == 0);
+                    let mut tab = Model::new(FakeClaude::with_draft(draft));
+                    tab.other_from = Some((look, marks));
+                    let answer = tab.send(text);
+                    let what = format!("{text:?} {draft:?} {look}: {answer:?} {:?}", tab.writes);
+                    let typed = |keys: &[u8]| tab.writes.iter().any(|w| w == keys);
+                    // The last look before the first key is the third one.
+                    if look < 4 {
+                        assert_eq!(answer, not(Why::Ended), "{what}");
+                        assert!(tab.writes.is_empty(), "{what}");
+                    }
+                    assert!(!typed(text.as_bytes()), "typed as keys: {what}");
+                    if typed(ENTER) {
+                        assert!(tab.looks > 5, "{what}");
+                    } else {
+                        assert!(matches!(answer, Answer::Not { .. }), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each look counts, also one between the first and the last.
+    #[test]
+    fn a_box_that_was_there_in_one_look_only_is_remembered() {
+        let mut page = FakeClaude::default();
+        page.page = true;
+        let mut tab = Model::new(page);
+        // At first only the report of an older one is there.
+        tab.prompt = true;
+        let shown = tab.time + QUIET / 2;
+        tab.drawn.push((shown, FakeClaude::default()));
+        // It is there in the third look.
+        tab.other_from = Some((4, false));
+        assert_eq!(tab.send("hi"), not(Why::Ended));
+        assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    }
+
+    /// Also when it waits for the user meanwhile.
+    #[test]
+    fn a_message_is_for_the_same_program_in_all_tries() {
+        let mut asks = FakeClaude::default();
+        asks.question = true;
+        let mut two = FakeClaude::with_draft("newer");
+        two.stash = Some(("older".into(), false));
+        let screen = |screen: &str| {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.screen = Some(screen.into());
+            tab
+        };
+        let no_paste = {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.no_paste_from = Some(0);
+            tab
+        };
+        let half = {
+            let mut tab = screen("\x1b]7501;app=codex:state=idle\x07> ");
+            tab.half = true;
+            tab
+        };
+        let codex_asks = screen("\x1b]7501;app=codex:state=blocked\x07> ");
+        let all = [
+            Model::new(asks),
+            Model::new(two),
+            no_paste,
+            codex_asks,
+            half,
+        ];
+        for (n, mut tab) in all.into_iter().enumerate() {
+            let message = message("one\ntwo");
+            let first = try_now(&mut tab, &message);
+            assert!(
+                matches!(first, Answer::Not { why, .. } if why.passes()),
+                "{n}"
+            );
+            // With and without the last report, and with a marked prompt.
+            let report = "\x1b]7501;app=codex:state=done\x07> ";
+            for (screen, prompt) in [("> ", false), ("> ", true), (report, true)] {
+                (tab.screen, tab.prompt) = (Some(screen.into()), prompt);
+                assert_eq!(try_now(&mut tab, &message), not(Why::Ended), "{n}");
+            }
+            assert!(tab.writes.is_empty(), "{n}: {:?}", tab.writes);
+            // The next message is for the program that is there now.
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None), "{n}");
+            assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+        }
+    }
+
+    /// A page covers its box, or only its report is there.
+    #[test]
+    fn a_program_without_a_box_is_remembered_too() {
+        let page = || {
+            let mut claude = FakeClaude::default();
+            claude.page = true;
+            Model::new(claude)
+        };
+        // Between two looks. Without a box one try has three.
+        for look in 2..4 {
+            for marks in [true, false] {
+                let mut tab = page();
+                tab.other_from = Some((look, marks));
+                assert_eq!(tab.send("hi"), not(Why::Ended), "{look} {marks}");
+                assert!(tab.writes.is_empty(), "{look}: {:?}", tab.writes);
+            }
+        }
+        // Between two tries.
+        let report = "\x1b]7501;app=claude-code:state=done\x07> ";
+        let mut gone = page();
+        gone.screen = Some(report.into());
+        for mut tab in [page(), gone] {
+            let message = message("hi");
+            assert_eq!(try_now(&mut tab, &message), not(Why::NoBox));
+            for (screen, prompt) in [("> ", false), ("> ", true), (report, true)] {
+                (tab.screen, tab.prompt) = (Some(screen.into()), prompt);
+                assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+            }
+            assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+            // The next message is for the program that is there now.
+            assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+            assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+        }
+    }
+
+    /// The second answer can be another one, or none.
+    #[test]
+    fn one_answer_about_the_prompt_is_enough() {
+        let mut page = FakeClaude::default();
+        page.page = true;
+        let mut tab = Model::new(page);
+        let message = message("hi");
+        assert_eq!(try_now(&mut tab, &message), not(Why::NoBox));
+        tab.screen = Some("\x1b]7501;app=claude-code:state=done\x07> ".into());
+        tab.prompts = vec![true, false];
+        assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+        assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+        // A message that has met nothing is for the program that is there.
+        (tab.prompts, tab.prompt) = (Vec::new(), true);
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    }
+
+    /// Nobody can see then what became of the text.
+    #[test]
+    fn a_box_that_cannot_be_read_behind_the_text_leaves_it_open() {
+        let unread = |mut tab: Model, what: &str| {
+            let answer = tab.send("hi");
+            assert_eq!(tab.writes, [input::paste("hi", true)], "{what}");
+            let (why, outcome) = answer.not_sent().unwrap();
+            assert_eq!(outcome, Outcome::Unknown, "{what}: {why}");
+            assert!(why.contains("Enter was not pressed"), "{what}: {why}");
+            assert!(!why.contains("is in the input box"), "{what}: {why}");
+        };
+        let open = || Model::new(FakeClaude::default());
+        // The text is written after the third look.
+        for marks in [true, false] {
+            let mut tab = open();
+            tab.other_from = Some((4, marks));
+            unread(tab, "another program");
+        }
+        let mut tab = open();
+        (tab.deaf_after, tab.no_paste_from) = (Some(0), Some(1));
+        unread(tab, "without bracketed paste");
+        // The box is still in view, and so is a prompt.
+        let mut tab = open();
+        tab.deaf_after = Some(0);
+        tab.prompt = true;
+        unread(tab, "at a prompt");
+        // A box that shows something else is another matter.
+        let mut tab = open();
+        tab.deaf_after = Some(0);
+        let answer = tab.send("hi");
+        assert_eq!(answer, not(Why::NotShown));
+        assert_eq!(answer.not_sent().unwrap().1, Outcome::NotDone);
+    }
+
+    /// The letters could be there by then, and a Backspace would take them.
+    #[test]
+    fn blanks_stay_while_letters_of_the_user_are_not_there() {
+        for (seconds, want) in [
+            (5, not(Why::NotDrawn)),
+            (20, not(Why::NotDrawn)),
+            (70, Answer::Sent(Draft::None)),
+        ] {
+            let mut claude = FakeClaude::with_draft("  ");
+            claude.normal_mode = true;
+            let mut tab = Model::new(claude);
+            tab.user("dw");
+            tab.time += Duration::from_secs(seconds);
+            assert_eq!(tab.send("hi"), want, "{seconds}");
+            assert_eq!(tab.writes.is_empty(), seconds < 60, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_got_its_answer_gets_the_message_later() {
+        let message = message("hi");
+        let mut tab = Model::new(FakeClaude::default());
+        tab.screen = Some("\x1b]7501;app=codex:state=blocked\x07> ".into());
+        let answer = try_now(&mut tab, &message);
+        assert!(matches!(answer, Answer::Not { why, .. } if why.passes()));
+        tab.screen = Some("\x1b]7501;app=codex:state=idle\x07> ".into());
+        assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+        assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
+    }
+
+    const SLOW: Duration = Duration::from_millis(300);
+
+    /// What a look says is old when the answer took long.
+    #[test]
+    fn after_a_late_look_nothing_is_typed() {
+        let without = For::ClaudeKeys { enter: false };
+        for (text, draft, whom) in [
+            ("hi", "", For::Anyone),
+            ("hi", "my draft", For::Anyone),
+            ("one\ntwo", "", For::Anyone),
+            ("one\ntwo", "", without),
+            ("ab", "", without),
+        ] {
+            let what = format!("{text:?} {draft:?} {whom:?}");
+            let open = || Model::new(FakeClaude::with_draft(draft));
+            let mut tab = open();
+            tab.slow = (1..999, SLOW);
+            let answer = held(&mut tab, text, whom);
+            assert!(tab.writes.is_empty(), "{what}: {:?}", tab.writes);
+            let why = answer.reason().unwrap();
+            assert!(why.contains("the message was not typed"), "{what}: {why}");
+            assert!(answer.passes(), "{what}");
+            // One is made good by the next.
+            for look in 1..12 {
+                let mut tab = open();
+                tab.slow = (look..look + 1, SLOW);
+                let answer = held(&mut tab, text, whom);
+                assert!(
+                    matches!(answer, Answer::Sent(_)),
+                    "{what} {look}: {answer:?}"
+                );
+            }
+            // From the first key on: the text needs a new look, and so does Enter.
+            let mut tab = open();
+            held(&mut tab, text, whom);
+            for look in 2..tab.looks {
+                let mut tab = open();
+                tab.slow = (look..999, SLOW);
+                let answer = held(&mut tab, text, whom);
+                for (keys, last) in tab.writes.iter().zip(&tab.looked) {
+                    let shown = String::from_utf8_lossy(keys);
+                    let ours = shown.contains(&text[..2]) || keys == ENTER;
+                    assert!(!ours || *last < look, "{what} {look}: {shown:?}");
+                }
+                let entered = tab.writes.iter().any(|w| w == ENTER);
+                let sent = matches!(answer, Answer::Sent(_));
+                let first = tab.writes.first().is_some_and(|w| w == CTRL_S);
+                assert!(!first || !answer.passes(), "{what} {look}: {answer:?}");
+                assert_eq!(
+                    entered || whom == without && tab.claude.text == text,
+                    sent,
+                    "{what} {look}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_gets_no_enter_when_the_program_has_turned_bracketed_paste_off() {
+        for (draft, from) in [("", 1), ("my draft", 2)] {
+            let mut tab = Model::new(FakeClaude::with_draft(draft));
+            tab.no_paste_from = Some(from);
+            let answer = tab.send("hi");
+            assert!(tab.claude.sent.is_empty(), "{answer:?}");
+            let why = answer.reason().unwrap();
+            assert!(why.contains("Enter was not pressed"), "{why}");
+        }
+    }
+
+    #[test]
+    fn behind_a_draft_nothing_is_typed_when_bracketed_paste_is_off() {
+        for text in ["hi", "one\ntwo"] {
+            let mut tab = Model::new(FakeClaude::with_draft("my draft"));
+            tab.no_paste_from = Some(1);
+            let answer = tab.send(text);
+            assert_eq!(tab.writes, [CTRL_S]);
+            let why = answer.reason().unwrap();
+            assert!(why.contains("the message was not typed"), "{why}");
+            assert!(why.contains("Ctrl+S brings it back"), "{why}");
+        }
+    }
+
+    /// Otherwise it stands before what the user types next.
+    #[test]
+    fn a_blank_that_is_shown_too_late_is_removed() {
+        let mut tab = Model::new(FakeClaude::default());
+        tab.lag = Duration::from_secs(9);
+        not_typed(tab.send("one\ntwo"), &tab, "late");
+        assert_eq!(tab.writes, [blank(), vec![BACKSPACE]]);
+        assert_eq!(tab.claude.text, "");
+        // Not when it could be a letter of someone else, or an answer. Nobody
+        // knows when there is no answer, or when the Backspaces do nothing.
+        for why in [
+            Why::OtherFirst,
+            Why::QuestionFirst,
+            Why::LostFirst,
+            Why::KeepsBlank,
+        ] {
+            assert!(why.text().contains("a blank"), "{}", why.text());
+        }
+    }
+
+    /// They came through another client, and the program was slow to draw that.
+    #[test]
+    fn a_draft_that_is_shown_too_late_keeps_all_its_letters() {
+        for draft in ["ok", "a\nb\nc\nd\ne\nf"] {
+            for whom in [For::Anyone, For::ClaudeKeys { enter: false }] {
+                let mut tab = Model::new(FakeClaude::default());
+                tab.lag = Duration::from_millis(400);
+                tab.other(&format!("\x1b[200~{draft}\x1b[201~"));
+                let what = format!("{draft:?} {whom:?}");
+                not_typed(held(&mut tab, "one\ntwo", whom), &tab, &what);
+                assert_eq!(tab.claude.draft(), draft, "{what}");
+            }
+        }
+    }
+
+    /// Which texts without Enter get a look when Claude Code runs already.
+    #[test]
+    fn only_several_lines_for_an_empty_box_need_a_sign() {
+        let asks = {
+            let mut claude = FakeClaude::default();
+            claude.question = true;
+            claude
+        };
+        let shell = {
+            let mut claude = FakeClaude::default();
+            claude.shell = true;
+            claude
+        };
+        let other = {
+            let mut claude = FakeClaude::default();
+            claude.app = "codex";
+            claude
+        };
+        for (claude, scrolled, text, want) in [
+            (FakeClaude::default(), 0, "one\ntwo", true),
+            (FakeClaude::with_draft("  "), 0, "one\ntwo", true),
+            (FakeClaude::default(), 0, "2\r", true),
+            // The box is below what the user looks at.
+            (FakeClaude::default(), 3, "one\ntwo", true),
+            (FakeClaude::default(), 0, "one", false),
+            (FakeClaude::default(), 0, "\r", false),
+            (FakeClaude::default(), 0, "\x1b[A", false),
+            (FakeClaude::with_draft("my draft"), 0, "one\ntwo", false),
+            (FakeClaude::with_draft("\n"), 0, "one\ntwo", false),
+            (asks, 0, "2\r", false),
+            (shell, 0, "one\ntwo", false),
+            (other, 0, "one\ntwo", false),
+        ] {
+            let what = format!("{} {:?} {scrolled} {text:?}", claude.app, claude.draft());
+            let mut tab = Model::new(claude);
+            tab.scrolled = scrolled;
+            let now = tab.look().unwrap();
+            let writes = steps(text, false, false, &now);
+            assert_eq!(needs_sign(text, &writes, &now), want, "{what}");
+        }
+        // A page over the box, or an older report.
+        for paste in [true, false] {
+            let mut page = FakeClaude::default();
+            page.page = true;
+            let mut older = Model::new(FakeClaude::default());
+            let report = "\x1b]7501;app=claude-code:state=done\x07\x1b[?2004h> ";
+            older.screen = Some(report.into());
+            for mut tab in [Model::new(page), older] {
+                tab.no_paste_from = (!paste).then_some(0);
+                let now = tab.look().unwrap();
+                let writes = steps("one\ntwo", false, false, &now);
+                assert_eq!(needs_sign("one\ntwo", &writes, &now), !paste);
+                let writes = steps("one", false, false, &now);
+                assert!(!needs_sign("one", &writes, &now));
+                let answer = held(&mut tab, "one\ntwo", For::ClaudeKeys { enter: false });
+                assert_eq!(answer, not(Why::NoBox));
+                assert!(tab.writes.is_empty());
+            }
+        }
+        // Without bracketed paste the box counts as not readable.
+        for draft in ["", " ", "my draft"] {
+            for (text, paste, want) in [
+                ("one\ntwo", false, true),
+                ("one\ntwo", true, true),
+                ("one\rtwo", false, true),
+                ("one", false, false),
+                ("\r", false, false),
+            ] {
+                let mut tab = Model::new(FakeClaude::with_draft(draft));
+                tab.no_paste_from = Some(0);
+                let now = tab.look().unwrap();
+                let writes = steps(text, paste, false, &now);
+                let what = format!("{draft:?} {text:?} {paste}");
+                assert_eq!(needs_sign(text, &writes, &now), want, "{what}");
+                let answer = held(&mut tab, text, For::ClaudeKeys { enter: false });
+                assert_eq!(answer, not(Why::NoBox), "{what}");
+                assert!(tab.writes.is_empty(), "{what}");
+            }
+        }
+    }
+
+    /// Next to a mark a symbol is all that tells the two apart.
+    #[test]
+    fn a_mark_with_a_symbol_beside_it_is_not_the_message() {
+        let mark = "[Pasted text #1 +5 lines]";
+        for (seen, text, want) in [
+            (mark.to_owned(), "a\nb\nc\nd\ne\nf", true),
+            (format!("👍{mark}"), "a\nb\nc\nd\ne\nf", false),
+            // The mark stands for the whole message, also for its symbol.
+            (mark.to_owned(), "👍\nb\nc\nd\ne\nf", true),
+            (format!("👍{mark}"), "👍\nb\nc\nd\ne\nf", false),
+        ] {
+            let mut claude = FakeClaude::default();
+            claude.text = seen;
+            let mut tab = Model::new(claude);
+            let found = input_box::read(&tab.look().unwrap().screen).unwrap();
+            assert_eq!(holds(&found, text), want, "{found:?}");
+        }
     }
 
     #[test]
@@ -2219,7 +3293,27 @@ mod tests {
         let looks = QUIET + SHOWS * 4 + BEFORE_ENTER + COMES_BACK * 2;
         assert!(tab.time - start <= looks);
         let all = WAITS + NEXT_TRY + looks;
-        assert!(all < Duration::from_secs(15), "{all:?}");
+        assert!(all < Duration::from_secs(14), "{all:?}");
+    }
+
+    /// The looks at blanks and at the sign have one end together.
+    #[test]
+    fn a_slow_box_with_blanks_ends_in_time_too() {
+        for lag in [100, 450, 700, 1400, 9000] {
+            for whom in [For::Anyone, For::ClaudeKeys { enter: false }] {
+                let mut tab = Model::new(FakeClaude::with_draft("  "));
+                tab.lag = Duration::from_millis(lag);
+                let start = tab.time;
+                let answer = held(&mut tab, "one\ntwo", whom);
+                let most = QUIET * 2 + SHOWS * 3 + BEFORE_ENTER;
+                assert!(tab.time - start <= most, "{lag} {whom:?} {answer:?}");
+                assert_eq!(
+                    matches!(answer, Answer::Sent(_)),
+                    lag < 500,
+                    "{lag} {answer:?}"
+                );
+            }
+        }
     }
 
     #[test]

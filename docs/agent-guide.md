@@ -91,12 +91,15 @@ A command that only reads can always be asked again.
 Check each delivery. `failed` means that the message was not submitted, and `reason` says why. With `"outcome": "unknown"` beside it nobody knows: look at the tab, as above. `tab send` gives the reason as an error.
 
 - A question that waits, a draft with another one stashed, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
-- What the user typed last is not to be seen in the input box yet: Claude Code is slow, or the letters were a command, as in the normal mode of vim. Nothing was typed. Wait 10 seconds and send it again.
+- What the user typed last is not to be seen in the input box yet: Claude Code is slow, or the letters were a command, as in the normal mode of vim. Nothing was typed. Wait 10 seconds and send it again. Several lines with `--no-enter`, and a message for a box with only blanks, can need 60 seconds.
 - The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
+- `the message was not typed`: nothing of it is in the box. Look at the tab with `tab read` before you send it again: the program may be busy. A blank can be left in the box; the answer says so, and the next message removes it.
+- `the program did not show that it still takes input`: the text is in the box without an Enter, and the program can still take it. Do not send it again; tell your user.
+- `the input box could not be read after the message was typed`: nobody knows what became of it. Look at the tab with `tab read`, and do not send it again before.
 - The box does not hold exactly the message, or still has it after Enter: it may stand there unsent. Do not send it again; tell your user.
 - `draft` is `stashed`, or the reason says so: tell the user that `Ctrl+S` brings the draft back once the box is empty.
 
-For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types without a look at the input box and omits the final Enter. It answers when the text is written. Keys go the same way: `rusterm tab send 12 $'\e' --no-enter` presses Escape, which interrupts Claude Code. Even pasted input can have side effects.
+For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-enter --json` types without a look at the input box and omits the final Enter. It answers when the text is written. Several lines for an empty box of Claude Code are the exception: Rusterm looks first whether the box reacts, and says so when it does not. Keys go the same way: `rusterm tab send 12 $'\e' --no-enter` presses Escape, which interrupts Claude Code. Even pasted input can have side effects.
 
 Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` does not queue messages.
 

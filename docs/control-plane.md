@@ -89,7 +89,7 @@ An answer can be missing although the command was carried out: the window or the
 
 - There was no answer in time, the connection ended before the answer, or the answer cannot be read.
 - The window says that it took too long and that the command may still be carried out, or what exists by then, such as a worktree or a tab.
-- The window says that a part of the text may have arrived, or that a message may have been sent. That includes a message that is still in the input box after Enter: Claude Code can take the Enter later. It includes a message behind which another client typed, too: an Enter there sends both. Without other input and without the Enter of Rusterm it is certain that a message was not sent, also when a question came up or the box does not hold exactly the message.
+- The window says that a part of the text may have arrived, or that a message may have been sent. That includes a message that is still in the input box after Enter: Claude Code can take the Enter later. It includes a message behind which another client typed, too: an Enter there sends both. And it includes a message that is in the input box when the last look was too slow or without bracketed paste, and one behind which the box could not be read. In the other cases, without other input and without the Enter of Rusterm it is certain that a message was not sent, also when a question came up or the box does not hold exactly the message. When the box did not react before the message, nothing of the message was typed, and that is certain too.
 - `tab open` made the tab, but the line of `--cmd` was not typed, or may not have been.
 - The window could not start the thread that finishes the command.
 

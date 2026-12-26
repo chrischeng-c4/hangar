@@ -7916,6 +7916,7 @@ fn rpc_msg_send(
             call,
             came: Instant::now(),
             whom: deliver::For::Anyone,
+            met: deliver::Met::default(),
         };
         // All tabs at the same time: one can wait for its user.
         let answers = std::thread::scope(|scope| {
@@ -7977,11 +7978,14 @@ impl Post {
     /// Waits until the message is sent or given up. `Ok(None)` when it was
     /// only typed, because the program reports nothing or there is no Enter.
     fn finish(self, message: &Message) -> Result<Option<deliver::Answer>, (String, Outcome)> {
-        let mut begun = false;
+        let (mut begun, mut met) = (false, deliver::Met::default());
         if let Some(fate) = self.fate {
             loop {
                 match fate.recv() {
-                    Ok(live::Fate::HandedBack) => break,
+                    Ok(live::Fate::HandedBack(by)) => {
+                        met = by;
+                        break;
+                    }
                     Ok(live::Fate::Typing) => begun = true,
                     Ok(live::Fate::Done(true)) => return Ok(None),
                     // Dropped, with the tab or with rustermd.
@@ -8007,7 +8011,12 @@ impl Post {
                 }
             }
         }
-        Ok(Some(deliver(&*self.to, message)))
+        // The same message can go to other tabs too.
+        let message = Message {
+            met,
+            ..message.clone()
+        };
+        Ok(Some(deliver(&*self.to, &message)))
     }
 }
 
@@ -8241,7 +8250,11 @@ fn rpc_tab_send(
             paste,
             call,
             came: Instant::now(),
-            whom: deliver::For::Anyone,
+            whom: match enter {
+                true => deliver::For::Anyone,
+                false => deliver::For::ClaudeKeys { enter },
+            },
+            met: deliver::Met::default(),
         };
         let refused = |(why, outcome): (String, Outcome)| {
             if outcome == Outcome::Unknown {

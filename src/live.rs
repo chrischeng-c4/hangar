@@ -28,7 +28,7 @@ use crate::claude_session::ClaudeSessionInfo;
 use crate::composed::Composed;
 use crate::control::Call;
 use crate::copies::{self, Copied, Copies};
-use crate::deliver::steps;
+use crate::deliver::{meet, needs_sign, steps, Met};
 use crate::link_files::FileCheck;
 use crate::slow_record::{part, Times};
 use crate::terminal::{
@@ -595,8 +595,9 @@ fn paste_steps(text: &str, now: &Now) -> Steps {
 /// What becomes of a text on its way into a tab, in this order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Fate {
-    /// The program has an input box, so nothing was typed.
-    HandedBack,
+    /// The program has an input box, so nothing was typed. The text may have met
+    /// it already.
+    HandedBack(Met),
     Typing,
     /// Whether all of it was written. Also after [`Fate::HandedBack`].
     Done(bool),
@@ -973,7 +974,8 @@ impl Live {
     ///
     /// A text with Enter is only for a program that reports nothing as far as
     /// the window knows. When it turns out to be another one, nothing is typed
-    /// and the text is handed back: the message must be
+    /// and the text is handed back. So are several lines without Enter for the
+    /// empty box of Claude Code: the message must be
     /// [delivered](crate::deliver::deliver).
     pub(crate) fn send_control_input(
         &self,
@@ -1003,15 +1005,21 @@ impl Live {
         let (text, call, told) = (text.to_owned(), call.clone(), tell.clone());
         let make: MakeSteps = Box::new(move |now| {
             let reports = now.status.as_ref().is_some_and(|s| s.app.is_some());
+            let mut steps = typed(&text, now);
+            let handed_back = || {
+                let met = Met::default();
+                meet(&met, now);
+                Fate::HandedBack(met)
+            };
             let fate = match () {
-                () if enter && !text.is_empty() && reports => Fate::HandedBack,
+                () if enter && !text.is_empty() && reports => handed_back(),
+                () if !enter && needs_sign(&text, &steps, now) => handed_back(),
                 () if call.begin() => Fate::Typing,
                 () => return Steps::new(),
             };
-            let steps = match fate {
-                Fate::Typing => typed(&text, now),
-                _ => Steps::new(),
-            };
+            if matches!(fate, Fate::HandedBack(_)) {
+                steps.clear();
+            }
             let _ = told.send(fate);
             steps
         });
