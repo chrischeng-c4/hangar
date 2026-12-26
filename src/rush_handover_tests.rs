@@ -174,6 +174,24 @@ fn an_old_daemon_that_ends_late_is_waited_for() {
     assert_eq!(handover.serves(), "b");
 }
 
+/// macOS does not always tell a client that the other end is gone (#280). Such
+/// a status question gets no answer, and the next one does. Every limit here is
+/// the long one of `no_hurry`, the same for the poll as for one question.
+#[test]
+fn a_status_question_without_an_answer_is_asked_again_in_the_same_poll() {
+    let handover = Handover::new("lost", &["lose-status-b"]);
+    let mut supervisor = Supervisor::default();
+    assert_eq!(
+        handover.poll(&mut supervisor),
+        "Synced",
+        "starts: {}",
+        handover.starts()
+    );
+    assert!(handover.run.join("held-lose-status-b").exists());
+    assert_eq!(handover.starts(), "a plain, b candidate");
+    assert_eq!(handover.serves(), "b");
+}
+
 /// The number of a process that ended can go to another one, which lives on.
 #[test]
 fn an_old_daemon_whose_number_went_to_another_process_has_ended() {
