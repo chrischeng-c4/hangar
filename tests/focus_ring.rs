@@ -17,8 +17,8 @@ use weave_desktop::WeaveApp;
 const SIZE: (f32, f32) = (1280., 800.);
 /// The least contrast of a ring with what is beside it (WCAG 1.4.11).
 const LEAST: f64 = 3.;
-/// The Secondary color of the theme: the one color of all rings. On a fill of
-/// this color a ring takes another one.
+/// The Secondary color of the theme: the one color of all rings. On a fill
+/// that this color has less than `LEAST` against, a ring takes another one.
 const SECONDARY: Color = Color(0x38, 0xbd, 0xf8, 255);
 /// The sort bar of the list of all tabs takes no key: Tab closes the menu and
 /// the arrows stay in the rows. A ring is drawn for the keyboard only.
@@ -275,7 +275,7 @@ fn judge(stop: &Stop, before: &[ExtendedPaintOp], only: bool, found: &mut Found)
         }
         Some(ring) => {
             let (ratio, beside) = ring_contrast(&stop.ops, ring);
-            let another = ring.color != SECONDARY && beside != SECONDARY;
+            let another = ring.color != SECONDARY && contrast(SECONDARY, beside) >= LEAST;
             if ratio < LEAST || another {
                 let Color(r, g, b, _) = ring.color;
                 let Color(br, bg, bb, _) = beside;
@@ -622,6 +622,21 @@ fn the_rings_of_the_other_windows_can_be_seen() {
     });
     upgrade.draw();
     scenes.push(("upgrade", crawl(upgrade.runtime_mut(), "window")));
+    // Its question before a stop has a button filled with the error color.
+    upgrade
+        .runtime_mut()
+        .activate("upgrade-stop")
+        .expect("a control");
+    // The button takes a press once the look for Claude sessions is done.
+    while upgrade.take_wake(std::time::Duration::from_secs(2)) {}
+    upgrade.draw();
+    let confirm = upgrade.runtime().dom().by_id("upgrade-dialog-confirm");
+    let confirm = confirm.expect("the button of the stop");
+    assert!(
+        upgrade.runtime().dom().get(confirm).unwrap().is_focusable(),
+        "the button of the stop is off"
+    );
+    scenes.push(("stop", crawl(upgrade.runtime_mut(), "upgrade-dialog")));
     check(scenes);
 }
 
