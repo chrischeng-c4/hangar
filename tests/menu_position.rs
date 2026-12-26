@@ -223,3 +223,44 @@ fn a_long_menu_near_each_edge_stays_in_the_window_and_scrolls_to_its_end() {
         assert_eq!(pressed.load(Ordering::SeqCst), 1, "{what}");
     }
 }
+
+/// The design has a space at both sides of the list of all tabs. The menu of
+/// Surface has none since v0.23.0, so the list has its own (#388).
+#[test]
+fn the_tab_list_keeps_its_space_at_the_sides() {
+    let mut h = window((900., 600.), sample(1, 3));
+    right_click(&mut h, "session-2", 0.5, 0.5);
+    h.runtime_mut().activate("tab-menu-close").unwrap();
+    h.draw();
+    h.runtime_mut().activate("tab-count").unwrap();
+    h.draw();
+    let menu = bounds(&h, "tab-list");
+    for id in ["tab-sort-bar", "tab-row-0", "reopen-closed-tab"] {
+        let at = bounds(&h, id);
+        let left = at.x - menu.x;
+        let right = menu.x + menu.width - (at.x + at.width);
+        assert_eq!((left, right), (4., 4.), "{id}: {at:?} in {menu:?}");
+    }
+}
+
+/// The background of the node `id`.
+fn background(h: &Harness, id: &str) -> surface::Color {
+    let dom = h.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+    dom.get(node).unwrap().style().background
+}
+
+/// The list of all tabs and the menu of the profiles have the color of the
+/// menus that open at a row, as the design shows them (#388).
+#[test]
+fn every_menu_has_the_same_color() {
+    let mut h = window((900., 600.), sample(1, 3));
+    right_click(&mut h, "session-0", 0.5, 0.5);
+    let color = background(&h, "tab-context-menu");
+    for (control, menu) in [("tab-count", "tab-list"), ("profile-menu-button", "profile-menu")] {
+        let mut h = window((900., 600.), sample(1, 3));
+        h.runtime_mut().activate(control).unwrap();
+        h.draw();
+        assert_eq!(background(&h, menu), color, "{menu}");
+    }
+}
