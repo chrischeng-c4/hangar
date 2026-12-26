@@ -441,8 +441,9 @@ fn take_back(shown: &mut Shown) {
         .expect("a press taken back");
 }
 
-/// Presses the mouse on the control. The press is taken back afterwards, so
-/// that no test stops or restarts anything.
+/// Presses the mouse on the control. No test here lets the mouse go on a
+/// control: that would activate it, and a control can stop all tabs or open a
+/// panel of macOS. The activation by the mouse does not show a ring either.
 fn press_on(shown: &mut Shown, id: &str) -> bool {
     let Some(node) = shown.dom().by_id(id) else {
         return false;
@@ -466,13 +467,13 @@ fn press_on(shown: &mut Shown, id: &str) -> bool {
 /// What is wrong when the mouse, and then the keyboard, is at the control.
 fn mouse_then_key(shown: &mut Shown, clock: &mut f64, id: &str) -> Option<String> {
     render(shown, clock);
-    // A segment of Surface takes the focus when the mouse lets go, which is a
-    // choice too. Surface draws its ring for the keyboard only.
+    // A component of Surface has a face of its own, and Surface says when its
+    // ring shows. It is not pressed here.
+    if shown.dom().by_id(&format!("{id}-face")).is_some() {
+        return None;
+    }
     if !press_on(shown, id) {
-        let face = shown.dom().by_id(&format!("{id}-face"));
-        return face
-            .is_none()
-            .then(|| "a press of the mouse does not reach it".to_owned());
+        return Some("a press of the mouse does not reach it".to_owned());
     }
     let ops = render(shown, clock);
     if rings_around(shown, &ops, id, false) > 0 {
@@ -621,6 +622,8 @@ fn live(open: impl FnOnce(&mut Window)) -> Window {
     window.resize(SIZE.0, SIZE.1);
     window.see("ready");
     open(&mut window);
+    // What a dialog reads from the disk comes with a wake, and moves it.
+    window.settle(std::time::Duration::from_millis(200));
     window.draw();
     window.draw();
     window
@@ -764,6 +767,8 @@ fn the_rings_of_a_window_with_programs_can_be_seen() {
             live(|window| {
                 if let Some(id) = press {
                     window.press(id);
+                    // The list of the new tab is read from the disk.
+                    window.wait(own, |w| w.has(own));
                 }
             })
         };
